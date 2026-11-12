@@ -295,6 +295,20 @@ class InternalProfessionalEmailsOut(BaseModel):
     items: list[InternalProfessionalEmailOut]
 
 
+class InternalProfessionalAccountOut(BaseModel):
+    """One linked professional's person key, as secretarIA needs to share their agenda.
+
+    `professional_id` is the SECRETARIA-side id of this tenant membership
+    (`users.professional_id`); `account_id` is the personal account behind it
+    (`users.account_id` -> `staff_accounts.id`), the same for every clinic the person
+    works in. Both serialised as strings. Deliberately NO e-mail, name or user id: the
+    agenda link is keyed on the person, never on anything a person types.
+    """
+
+    professional_id: str
+    account_id: str
+
+
 class InternalStaffRolesOut(BaseModel):
     """`GET /internal/tenants/{tenant_id}/staff-roles` response (TASK-052 Task 16).
 

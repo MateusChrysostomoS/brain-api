@@ -39,6 +39,7 @@ from brain_api.schemas.internal import (
     InternalOnboardingEventOut,
     InternalOnboardingListOut,
     InternalOnboardingTenantOut,
+    InternalProfessionalAccountOut,
     InternalProfessionalEmailOut,
     InternalProfessionalEmailsOut,
     InternalStaffRolesOut,
@@ -337,6 +338,46 @@ async def internal_professional_emails(
             if email
         ]
     )
+
+
+@router.get(
+    "/tenants/{tenant_id}/professional-accounts",
+    response_model=list[InternalProfessionalAccountOut],
+    summary="Personal account per linked professional (internal)",
+    responses=_INTERNAL_RESPONSES,
+)
+async def internal_professional_accounts(
+    tenant_id: Annotated[UUID, Path(description="Tenant UUID — the only scope.")],
+    session: AsyncSession = Depends(get_session),
+) -> list[InternalProfessionalAccountOut]:
+    """Which person (personal account) stands behind each of a tenant's professionals.
+
+    secretarIA shares one agenda across the clinics where the SAME person works
+    (TASK-083). Identity is brain-api's alone, so the person key is read here: a
+    membership's `users.professional_id` paired with its `users.account_id`. The same
+    person has the same `account_id` in every clinic and a different `professional_id`
+    in each.
+
+    Same tenant scope and professional filter as `professional-emails`, restricted to
+    users with a personal account (a user with no account has no person key to link on).
+    Only the two ids are returned — never an e-mail or a name — and an unknown tenant
+    answers an empty list.
+    """
+    rows = (
+        await session.execute(
+            select(User.professional_id, User.account_id).where(
+                User.tenant_id == tenant_id,
+                User.professional_id.is_not(None),
+                User.account_id.is_not(None),
+            )
+        )
+    ).all()
+    return [
+        InternalProfessionalAccountOut(
+            professional_id=str(professional_id), account_id=str(account_id)
+        )
+        for professional_id, account_id in rows
+    ]
 
 
 @router.get(

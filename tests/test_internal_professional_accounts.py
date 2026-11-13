@@ -9,6 +9,7 @@ membership keeps its own `users.professional_id`. This read hands secretarIA the
 Same pair-key gate and tenant filter as `professional-emails` (api/internal.py).
 """
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -200,3 +201,87 @@ async def test_tenant_isolation(world, monkeypatch):
 async def test_a_malformed_tenant_id_is_a_422(world, monkeypatch):
     _set_pair_key(monkeypatch)
     assert (await _get(world, "not-a-uuid")).status_code == 422
+
+
+# --- Only ACCEPTED, live memberships link (final wave C1) ---------------------------------
+#
+# Inviting an existing e-mail writes a `User` row with the person's `account_id` at once
+# (`services/staff_invitations.invite_existing`, `membership_pending=True`). Returning that
+# row would let a clinic join another clinic's doctor's agenda just by typing his e-mail —
+# the spec forbids it ("never by typed e-mail"). A pending invite, a revoked member or a
+# disabled personal account therefore never appears here.
+
+
+async def _member(world, tenant_id, account, professional_id, **state) -> None:
+    async with world.sessionmaker() as session, session.begin():
+        session.add(
+            User(
+                tenant_id=tenant_id,
+                account_id=account.id,
+                email=f"{uuid4().hex[:10]}@clinica.example",
+                name="Pessoa Sintética Nome",
+                password_hash="!account-managed",
+                role="doctor",
+                professional_id=professional_id,
+                **state,
+            )
+        )
+
+
+async def _shared_account(world, **state) -> StaffAccount:
+    async with world.sessionmaker() as session, session.begin():
+        account = await _account(session)
+        for key, value in state.items():
+            setattr(account, key, value)
+    return account
+
+
+async def test_a_pending_membership_invite_is_never_returned(world, monkeypatch):
+    """Clinic C invited a doctor who works at clinic P: until he accepts, C gets nothing."""
+    _set_pair_key(monkeypatch)
+    shared = await _shared_account(world)
+    pro_p, pro_c = uuid4(), uuid4()
+    clinic_p, _ = await _tenant(world, (shared, pro_p))
+    clinic_c, _ = await _tenant(world)
+    await _member(world, clinic_c.id, shared, pro_c, membership_pending=True)
+
+    assert (await _get(world, clinic_c.id)).json() == []
+    # P's accepted membership is untouched by C's pending invite.
+    assert (await _get(world, clinic_p.id)).json() == [
+        {"professional_id": str(pro_p), "account_id": str(shared.id)}
+    ]
+
+
+async def test_a_revoked_member_is_never_returned(world, monkeypatch):
+    _set_pair_key(monkeypatch)
+    shared = await _shared_account(world)
+    tenant, _ = await _tenant(world)
+    await _member(world, tenant.id, shared, uuid4(), access_revoked_at=datetime.now(UTC))
+
+    assert (await _get(world, tenant.id)).json() == []
+
+
+async def test_a_disabled_personal_account_is_never_returned(world, monkeypatch):
+    _set_pair_key(monkeypatch)
+    disabled = await _shared_account(world, disabled_at=datetime.now(UTC))
+    tenant, _ = await _tenant(world, (disabled, uuid4()))
+
+    assert (await _get(world, tenant.id)).json() == []
+
+
+async def test_an_accepted_membership_is_returned_in_each_clinic(world, monkeypatch):
+    """Accepted in both clinics (pending flipped to False) -> both answer the pair."""
+    _set_pair_key(monkeypatch)
+    shared = await _shared_account(world)
+    pro_a, pro_b = uuid4(), uuid4()
+    clinic_a, _ = await _tenant(world)
+    clinic_b, _ = await _tenant(world)
+    await _member(world, clinic_a.id, shared, pro_a, membership_pending=False)
+    await _member(world, clinic_b.id, shared, pro_b, membership_pending=False)
+
+    assert (await _get(world, clinic_a.id)).json() == [
+        {"professional_id": str(pro_a), "account_id": str(shared.id)}
+    ]
+    assert (await _get(world, clinic_b.id)).json() == [
+        {"professional_id": str(pro_b), "account_id": str(shared.id)}
+    ]

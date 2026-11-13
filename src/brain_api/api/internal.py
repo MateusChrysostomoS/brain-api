@@ -30,7 +30,7 @@ from brain_api.config import get_settings
 from brain_api.core.database import get_session
 from brain_api.core.logging import get_logger
 from brain_api.core.security import decode_hub_token
-from brain_api.models import Entitlement, Tenant, User
+from brain_api.models import Entitlement, StaffAccount, Tenant, User
 from brain_api.schemas.internal import (
     HubTokenVerifyIn,
     HubTokenVerifyOut,
@@ -362,13 +362,26 @@ async def internal_professional_accounts(
     users with a personal account (a user with no account has no person key to link on).
     Only the two ids are returned — never an e-mail or a name — and an unknown tenant
     answers an empty list.
+
+    Only a membership the PERSON accepted and still holds is returned: not
+    `membership_pending` (inviting an existing e-mail writes the user row with the
+    person's `account_id` before he accepts — `services/staff_invitations.invite_existing`),
+    not revoked (`access_revoked_at`), and the personal account not disabled. Otherwise a
+    clinic could join another clinic's doctor's agenda just by typing his e-mail
+    (TASK-083 final wave C1). A member who drops out of this list is unlinked by
+    secretarIA's next reconciliation.
     """
     rows = (
         await session.execute(
-            select(User.professional_id, User.account_id).where(
+            select(User.professional_id, User.account_id)
+            .join(StaffAccount, StaffAccount.id == User.account_id)
+            .where(
                 User.tenant_id == tenant_id,
                 User.professional_id.is_not(None),
                 User.account_id.is_not(None),
+                User.membership_pending.is_(False),
+                User.access_revoked_at.is_(None),
+                StaffAccount.disabled_at.is_(None),
             )
         )
     ).all()

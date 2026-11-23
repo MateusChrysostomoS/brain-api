@@ -97,6 +97,8 @@ class UserOut(BaseModel):
     is_manager: bool = False
     requires_password_change: bool = False
     credential_version: int = 0
+    # Relative URL of the user's own photo (GET needs login); None when unset.
+    avatar_url: str | None = None
 
 
 class TenantOut(BaseModel):

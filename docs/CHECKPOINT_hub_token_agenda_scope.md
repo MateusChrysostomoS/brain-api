@@ -71,3 +71,25 @@ o seletor "Todos / Só os meus". Nenhuma etapa de produção foi executada.
   para os papéis aceitos por `require_doctor`; esta regra vale para o hub da secretarIA.
   A eventual aplicação nessas listas depende de decisão separada do dono.
 - Execução do consumidor R7 e do front R5; revisão e publicação da cadeia nas etapas próprias.
+
+## TASK-093 — o token do hub não trava mais por pagamento (2026-11-24, LOCAL)
+
+Branch `task/TASK-093-pagamento-portal` (worktree `BRAIN-worktrees/TASK-093/brain-api`), sem push/deploy.
+
+- `active` mudou de sentido: "token e usuário válidos **e** a clínica tem secretarIA" (comprou, ou
+  escolheu no cadastro), **seja qual for o pagamento**. Regra única em
+  `services/secretaria_access.py::secretaria_access`, usada pelo mint
+  (`api/doctor.py::secretaria_hub_token`) e pela verificação (`api/internal.py::verify_hub_token`).
+- Clínica sem secretarIA (só PreCheck, comprado ou só escolhido no cadastro; ou nada) continua 403
+  `secretaria_not_entitled` / `active=false` → `agenda_scope="own"`.
+- Campo aditivo `payment_state` (`paid | overdue | canceled | never_paid`,
+  `services/payment_state.py`), `null` para token recusado.
+- A trava de resposta ao paciente **não** é esta rota: os workers da secretarIA leem
+  `GET /internal/tenants/{id}/entitlements` (inalterado; `active` = status active/trialing).
+  Teste: `tests/test_hub_token_unpaid.py::test_reply_gate_summary_still_closed_for_unpaid_clinics`.
+- Risco aceito pelo dono (2026-11-24, "hoje não tenho cliente pagante"): a secretarIA atual abre o
+  hub inteiro com `active=true`; ações do médico no hub que avisam pacientes sem checar pagamento
+  (vagas liberadas: sinal devolvido / manter vaga; mudança de preço → e-mail) passam a ser
+  alcançáveis por clínica sem pagamento. Fechar isso é trabalho da secretarIA (fora deste plano).
+- Contas de teste (`is_test`, criadas pelo admin) nascem ativas: não precisam de pagamento.
+- Detalhes, contrato e ordem de deploy: `docs/CHECKPOINT_pagamento_sem_bloqueio_portal.md`.

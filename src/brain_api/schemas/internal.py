@@ -55,6 +55,15 @@ class HubTokenVerifyOut(BaseModel):
 
     `agenda_scope` tells secretarIA whose appointments the session may see;
     "own" whenever brain-api cannot prove more, including refused sessions.
+
+    TASK-093 — `active` no longer depends on the payment: it means "valid token, valid
+    user, and the clinic HAS secretarIA (bought or chosen at signup)", so a doctor of a
+    clinic that is overdue / canceled / never paid keeps using the hub to configure. A
+    clinic without secretarIA (PreCheck only) is still `active=false`. The payment travels
+    in `payment_state` (`paid | overdue | canceled | never_paid`, `services/payment_state.py`),
+    `null` when the token itself was refused. Whether the secretary answers PATIENTS is NOT
+    decided here: secretarIA's workers read `GET /internal/tenants/{id}/entitlements`
+    (unchanged). An older secretarIA ignores `payment_state` and opens the hub on `active`.
     """
 
     active: bool
@@ -65,6 +74,8 @@ class HubTokenVerifyOut(BaseModel):
     is_manager: bool | None = None
     # Read live from the acting user's row; older secretarIA versions ignore this key.
     agenda_scope: Literal["clinic", "own"] = "own"
+    # TASK-093, additive: the clinic's payment state when the token was valid, else null.
+    payment_state: str | None = None
 
 
 class InternalEntitlementOut(BaseModel):

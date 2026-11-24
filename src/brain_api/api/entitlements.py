@@ -45,11 +45,13 @@ async def get_entitlements(
     ent = await resolve_entitlement(session, principal.tenant_id)
     tenant = await session.get(Tenant, principal.tenant_id)
     is_test = tenant is not None and tenant.is_test
+    has_secretaria = await secretaria_access(session, principal.tenant_id, ent)
     return EntitlementReadOut(
         **ent.model_dump(),
-        payment_state=payment_state(ent),
+        # a clinic without secretarIA (e.g. PreCheck only) reads its payment through PreCheck
+        payment_state=payment_state(ent, has_secretaria=has_secretaria),
         can_manage_billing=is_billing_manager(principal) and not is_test,
-        secretaria_access=await secretaria_access(session, principal.tenant_id, ent),
+        secretaria_access=has_secretaria,
     )
 
 

@@ -59,6 +59,33 @@ def test_cancel_at_period_end_still_active_reads_paid() -> None:
     assert payment_state(_ent("active", secretaria=True)) == "paid"
 
 
+@pytest.mark.parametrize(
+    ("status", "precheck", "expected"),
+    [
+        ("active", True, "paid"),
+        ("trialing", True, "paid"),
+        ("active", False, "never_paid"),
+        ("past_due", True, "overdue"),
+        ("unpaid", False, "overdue"),
+        ("canceled", False, "canceled"),
+        ("inactive", False, "never_paid"),
+    ],
+)
+def test_clinic_without_secretaria_reads_its_payment_through_precheck(
+    status: str, precheck: bool, expected: str
+) -> None:
+    """TASK-093 follow-up (owner, 2026-11-24): a PreCheck-only clinic that pays reads `paid`
+    — its payment is about the product it has, not about a secretary it never bought."""
+    ent = _ent(status, secretaria=False, precheck=precheck)
+    assert payment_state(ent, has_secretaria=False) == expected
+
+
+def test_secretaria_clinic_still_reads_through_the_secretary() -> None:
+    """PreCheck paid but the secretarIA it chose never paid: still `never_paid` for it."""
+    ent = _ent("active", secretaria=False, precheck=True)
+    assert payment_state(ent, has_secretaria=True) == "never_paid"
+
+
 def test_overdue_and_canceled_do_not_depend_on_the_product_flag() -> None:
     """The billing problem is about the subscription, whatever product flags it left."""
     assert payment_state(_ent("past_due", secretaria=False)) == "overdue"

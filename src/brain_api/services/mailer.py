@@ -111,6 +111,20 @@ TEMPLATES: dict[str, EmailTemplate] = {
             "— Equipe Brain"
         ),
     ),
+    # TASK-093 follow-up (owner, 2026-11-24) — the same notice for a clinic that has PreCheck
+    # but not the secretary (services/payment_notices.py). Same two variables, nothing else.
+    "payment_attention_precheck": EmailTemplate(
+        subject="O pagamento da {clinic_name} não está em dia — Brain",
+        body=(
+            "Olá!\n\n"
+            "O pagamento da assinatura da {clinic_name} na Brain não está em dia.\n\n"
+            "Para manter ou retomar as anamneses (PreCheck), regularize o pagamento. Você e "
+            "sua equipe continuam podendo entrar no Portal.\n\n"
+            "Para regularizar o pagamento, acesse:\n"
+            "{link}\n\n"
+            "— Equipe Brain"
+        ),
+    ),
 }
 
 

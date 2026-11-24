@@ -35,6 +35,11 @@ CALLER_VARIABLES = {
         "clinic_name": "Clínica X",
         "link": "https://brain.example.com/app/billing",
     },
+    # TASK-093 follow-up — the same notice for a PreCheck-only clinic.
+    "payment_attention_precheck": {
+        "clinic_name": "Clínica X",
+        "link": "https://brain.example.com/app/billing",
+    },
 }
 
 

@@ -183,16 +183,67 @@ async def test_test_clinic_is_never_mailed(db_session, mail_spy):
     assert _recipients(mail_spy) == []
 
 
-async def test_precheck_only_clinic_is_not_mailed_about_the_secretary(db_session, mail_spy):
-    """The mail talks about the secretary; a clinic without secretarIA never gets it."""
+PRECHECK_TEMPLATE = "payment_attention_precheck"
+
+
+def _precheck_recipients(mail_spy) -> list[str]:
+    return [to for to, _template, _vars in mail_spy.of(PRECHECK_TEMPLATE)]
+
+
+async def _make_precheck_only(session, tenant, *, status="active", flags_on=True) -> None:
+    ent = await session.get(Entitlement, tenant.id)
+    ent.plan, ent.status = "precheck_basic", status
+    ent.secretaria_enabled, ent.precheck_enabled = False, flags_on
+    await session.commit()
+
+
+async def test_precheck_only_clinic_gets_the_precheck_mail(db_session, mail_spy):
+    """TASK-093 follow-up (owner, 2026-11-24): a PreCheck-only clinic is warned too — with
+    the PreCheck text, never the secretary one."""
     tenant, _ = await _clinic(db_session)
-    ent = await db_session.get(Entitlement, tenant.id)
-    ent.plan, ent.secretaria_enabled, ent.precheck_enabled = "precheck_basic", False, True
-    await db_session.commit()
+    await _make_precheck_only(db_session, tenant)
 
     await _event(db_session, "evt_fail_pre", "invoice.payment_failed", {"customer": CUSTOMER})
 
     assert _recipients(mail_spy) == []
+    assert sorted(_precheck_recipients(mail_spy)) == sorted(EXPECTED_RECIPIENTS)
+
+
+async def test_canceled_precheck_only_clinic_still_gets_the_precheck_mail(db_session, mail_spy):
+    """Billing turns the flags off on cancel but keeps the plan: still a PreCheck clinic."""
+    tenant, _ = await _clinic(db_session)
+    await _make_precheck_only(db_session, tenant, status="canceled", flags_on=False)
+
+    sent = await notify_managers_payment_problem(db_session, tenant.id, "canceled")
+
+    assert sent == len(EXPECTED_RECIPIENTS)
+    assert sorted(_precheck_recipients(mail_spy)) == sorted(EXPECTED_RECIPIENTS)
+
+
+async def test_clinic_with_no_product_at_all_is_not_mailed(db_session, mail_spy):
+    tenant, _ = await _clinic(db_session)
+    ent = await db_session.get(Entitlement, tenant.id)
+    ent.plan, ent.secretaria_enabled, ent.precheck_enabled = "free", False, False
+    await db_session.commit()
+
+    assert await notify_managers_payment_problem(db_session, tenant.id, "overdue") == 0
+    assert _recipients(mail_spy) == [] and _precheck_recipients(mail_spy) == []
+
+
+async def test_precheck_mail_carries_only_clinic_name_and_link(db_session, mail_spy):
+    tenant, users = await _clinic(db_session)
+    await _make_precheck_only(db_session, tenant)
+
+    await notify_managers_payment_problem(db_session, tenant.id, "overdue")
+
+    _to, template, variables = mail_spy.of(PRECHECK_TEMPLATE)[0]
+    link = f"{get_settings().FRONTEND_BASE_URL.strip().rstrip('/')}/app/billing"
+    assert variables == {"clinic_name": "Clinica Aviso", "link": link}
+    subject, body = mailer.render(template, variables)
+    assert "Clinica Aviso" in body and link in body
+    assert "secretária" not in (subject + body).lower()
+    for user in users.values():
+        assert user.name not in subject + body
 
 
 async def test_notifier_counts_what_it_handed_to_the_mailer(db_session, mail_spy):

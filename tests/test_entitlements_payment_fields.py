@@ -102,7 +102,28 @@ async def test_precheck_only_clinic_has_no_secretaria_access(db_session):
     out = await _read(db_session, _caller(tenant, is_owner=True, is_manager=True))
 
     assert out.secretaria_access is False
-    assert out.payment_state == "never_paid"
+    assert out.payment_state == "paid"  # read through PreCheck, the product it has
+
+
+# TASK-093 follow-up (owner, 2026-11-24): the payment banner works for PreCheck clinics too.
+PRECHECK_ONLY = {
+    "paid": dict(
+        status="active", plan="precheck_basic", precheck=True, chosen=["precheck_basic"]
+    ),
+    "overdue": dict(status="past_due", plan="precheck_basic", precheck=True),
+    "canceled": dict(status="canceled", plan="precheck_basic"),
+    "never_paid": dict(status="inactive", chosen=["precheck_basic"]),
+}
+
+
+@pytest.mark.parametrize("state", sorted(PRECHECK_ONLY))
+async def test_precheck_only_clinic_reads_its_payment_through_precheck(db_session, state):
+    tenant = await _clinic(db_session, **PRECHECK_ONLY[state])
+
+    out = await _read(db_session, _caller(tenant, is_owner=True, is_manager=True))
+
+    assert out.payment_state == state
+    assert out.secretaria_access is False
 
 
 async def test_precheck_signup_never_paid_has_no_secretaria_access(db_session):
@@ -166,7 +187,7 @@ async def test_route_carries_the_new_fields_on_the_wire(client):
 
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body["payment_state"] == "never_paid"
+    assert body["payment_state"] == "paid"  # PreCheck-only and paying
     assert body["can_manage_billing"] is True
     assert body["secretaria_access"] is False
     for old in ("products", "channels", "plan", "status", "addons", "limits", "usage"):

@@ -392,6 +392,53 @@ async def refresh_config_status(session: AsyncSession, tenant: Tenant) -> None:
         await session.rollback()
 
 
+# --- "WhatsApp became connected" (TASK-093 Plano 3) ---------------------------------------
+
+
+async def mark_whatsapp_connected(
+    session: AsyncSession, tenant: Tenant, *, attempt_id: UUID
+) -> tuple[SignupAttempt, bool]:
+    """Everything brain-api does once a clinic's WhatsApp is connected - ONE place for it.
+
+    Extracted (not copied) from `POST /doctor/onboarding/attempts` so the secretarIA's
+    `POST /internal/tenants/{id}/whatsapp-connected` runs exactly the same thing:
+    `onboarding.record_attempt(result='pass')` ('conectado', connected_at, blocker cleared),
+    commit, then - only for a NEW attempt - `billing.harden_charge` (the Stripe trial covers
+    the Meta acceptance window, so the billing cycle anchors at 'conectado'; idempotent through
+    `charge_hardened_at`), the fire-and-forget `connection_success` email to the owner and a
+    `refresh_config_status` pull. Idempotent on `attempt_id`: a replay returns the existing row
+    and `False` and fires nothing again. Commits.
+    """
+    row, is_new = await onboarding.record_attempt(
+        session,
+        tenant,
+        attempt_id=attempt_id,
+        source=onboarding.ATTEMPT_SOURCE_USER,
+        result=onboarding.ATTEMPT_RESULT_PASS,
+        blocker_reason=tenant.blocker_reason,
+        error_code=None,
+        day_offset=None,
+    )
+    await session.commit()
+    if not is_new:
+        return row, False
+
+    if tenant.onboarding_state == onboarding.STATE_CONECTADO:
+        # Same local import as refresh_config_status above.
+        from brain_api.services import billing as billing_service
+
+        await billing_service.harden_charge(session, tenant)
+
+    owner = await get_owner(session, tenant.id)
+    if owner is not None:
+        # Fire-and-forget: send_notification_email never raises (CONTRACT_onboarding_v1 scope C).
+        await secretaria_provisioning.send_notification_email(
+            owner.email, "connection_success", {"clinic_name": tenant.clinic_name}
+        )
+    await refresh_config_status(session, tenant)
+    return row, True
+
+
 # --- Last attempt (GET /doctor/onboarding) -----------------------------------------------
 
 

@@ -1229,7 +1229,8 @@ token via `core/subscription.py::verify_subscription_token`. That seam is now RE
    (`services/secretaria_access.py`). A clinic without secretarIA (PreCheck only, or
    nothing) stays `active:false` (and the mint stays `403 secretaria_not_entitled`). The
    answer gains the additive `payment_state`: `paid|overdue|canceled|never_paid`, `null`
-   for a refused token. Whether the secretary answers PATIENTS is the separate summary
+   when the token or its user is refused (a valid session of a clinic without secretarIA
+   still carries it). Whether the secretary answers PATIENTS is the separate summary
    `GET /internal/tenants/{id}/entitlements` (unchanged). An older secretarIA ignores
    `payment_state` and opens the hub on `active` — risk accepted by the owner, see
    `docs/CHECKPOINT_pagamento_sem_bloqueio_portal.md`.

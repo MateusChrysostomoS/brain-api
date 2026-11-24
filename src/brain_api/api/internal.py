@@ -53,8 +53,8 @@ from brain_api.services import onboarding_sync
 from brain_api.services.entitlements import ACTIVE_STATUSES, resolve_entitlement
 from brain_api.services.hub_scope import AGENDA_SCOPE_OWN, resolve_agenda_scope
 from brain_api.services.payment_state import payment_state
-from brain_api.services.secretaria_access import secretaria_access
 from brain_api.services.precheck_handoff import request_handoff, request_portal_handoff
+from brain_api.services.secretaria_access import secretaria_access
 from brain_api.services.staff_first_access import aware
 from brain_api.services.team import active_staff_roles
 from brain_api.services.usage import record_usage
@@ -150,7 +150,8 @@ async def verify_hub_token(
     authenticated service caller (the refusal is data, not an HTTP error).
 
     `payment_state` (TASK-093, additive): `paid | overdue | canceled | never_paid` for a
-    valid token, null for a refused one. The patient-reply gate is NOT this route: it is
+    valid token and user (also when `active=false`), null when either is refused. The
+    patient-reply gate is NOT this route: it is
     `GET /internal/tenants/{id}/entitlements` (below), unchanged.
 
     `agenda_scope`: "clinic" or "own", read live from the user named by the token's

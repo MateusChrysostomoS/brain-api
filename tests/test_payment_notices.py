@@ -114,6 +114,30 @@ async def test_another_event_in_the_same_state_does_not_mail_again(db_session, m
     assert _recipients(mail_spy) == []
 
 
+@pytest.mark.parametrize("event_type", ["invoice.payment_failed", "invoice.paid"])
+async def test_invoice_events_compare_the_state_under_the_row_lock(
+    db_session, mail_spy, monkeypatch, event_type
+):
+    """Stripe sends `invoice.payment_failed` and `customer.subscription.updated` almost
+    together. The subscription path already re-reads the row FOR UPDATE; the invoice path
+    must too, or on Postgres both handlers see "paid" before the change and the gestores get
+    the mail twice. SQLite ignores FOR UPDATE, so this pins the lock request itself."""
+    tenant, _ = await _clinic(db_session)
+    locked = []
+    original_get = db_session.get
+
+    async def spy(model, ident, **kwargs):
+        if model is Entitlement and kwargs.get("with_for_update"):
+            locked.append(ident)
+        return await original_get(model, ident, **kwargs)
+
+    monkeypatch.setattr(db_session, "get", spy)
+
+    await _event(db_session, "evt_lock", event_type, {"customer": CUSTOMER})
+
+    assert tenant.id in locked
+
+
 async def test_recovery_to_paid_sends_nothing(db_session, mail_spy):
     await _clinic(db_session)
     await _event(db_session, "evt_fail_1", "invoice.payment_failed", {"customer": CUSTOMER})

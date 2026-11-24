@@ -2349,6 +2349,12 @@ async def apply_stripe_event(
         "customer.subscription.created",
         "customer.subscription.updated",
         "customer.subscription.deleted",
+        # TASK-093: the invoice events change `status` too, and Stripe sends
+        # `invoice.payment_failed` together with `customer.subscription.updated`; both must
+        # read the state under the same row lock or both would see the change as theirs
+        # and mail the gestores twice (FOR UPDATE: real lock on Postgres, no-op on SQLite).
+        "invoice.payment_failed",
+        "invoice.paid",
     ):
         ent = await session.get(
             Entitlement, ent.tenant_id, with_for_update=True, populate_existing=True

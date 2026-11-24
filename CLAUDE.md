@@ -1,5 +1,7 @@
 # brain-api
 
+TASK-093 Plano 3 (2026-11-24): `POST /internal/tenants/{id}/whatsapp-connected` — a secretarIA avisa que conectou o WhatsApp pelo caminho novo; reusa a lógica "virou conectado" (`onboarding_sync.mark_whatsapp_connected`, extraída de `post_attempt`), idempotente. LOCAL, sem migração, sem deploy; esta rota vai ANTES da secretarIA: [checkpoint](docs/CHECKPOINT_whatsapp_backend.md). Contrato em `CONTRACTS.md` §16.5.
+
 TASK-083 (2026-11-13): `GET /internal/tenants/{id}/professional-accounts` → lista nua `[{professional_id, account_id}]` só de vínculos aceitos e ativos (pendente/revogado/conta desativada ficam de fora); a secretarIA usa para dividir a agenda da mesma pessoa entre clínicas. LOCAL, sem migração, sem deploy; esta rota vai ANTES da secretarIA: [checkpoint](docs/CHECKPOINT_agenda_multi_unidades.md) (feature completa: `secretarIA/docs/CHECKPOINT_agenda_multi_unidades.md`). Contrato em `CONTRACTS.md` §16.6.
 
 Separação de produtos (2026-10-19, decisão do fundador: "secretarIA e PreCheck compartilham o Portal e nada mais"): a perna Portal do `POST /internal/precheck-handoff` fica desligada por padrão (`PORTAL_PRECHECK_HANDOFF_ENABLED=false` → `403 precheck_portal_handoff_disabled`, nada vai ao PreCheck); WhatsApp intacto. Contrato em `CONTRACTS.md` §12.3.2 e `docs/PORTAL_MESSAGING_API.md` §8.6. Par no Brain-Message-Frontend. Branch `fix/portal-product-separation`, sem deploy, sem migração.

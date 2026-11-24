@@ -2021,13 +2021,14 @@ second token type.
 
 ### 16.5 Internal onboarding surface — secretaria's crons pull/push this
 
-Two internal endpoints on the existing pair-key-gated `api/internal.py` router (§12.1's
+Three internal endpoints on the existing pair-key-gated `api/internal.py` router (§12.1's
 `SECRETARIA_API_KEY` invariant — same secret, same fail-closed-on-mismatch behavior):
 
 | method | path | notes |
 |---|---|---|
 | `GET` | `/internal/onboarding/tenants` | secretaria's `run_onboarding_nudges` cron pulls this hourly. `{items: [{tenant_id, onboarding_state, blocker_reason, config_status, onboarding_anchor_at, next_retry_at, retry_paused, config_reminder_paused, config_reminder_anchor_at, last_config_reminder_at, closing_email_sent_at, manual_review_flagged_at, owner_email, owner_name, clinic_name, subscription_active}]}`. Includes every tenant where `onboarding_state != 'ativo'` OR `config_status != 'completa'` (`onboarding_sync.list_onboarding_tenants`). `subscription_active` = entitlement status in `ACTIVE_STATUSES` (§13). Batched owner + entitlement lookups (avoids N+1, mirrors `services/admin.py::list_tenants`'s style) |
 | `POST` | `/internal/onboarding/tenants/{tenant_id}/events` | Body `{event: retry_nudge_sent\|config_reminder_sent\|closing_email_sent\|manual_review_flagged, at, next_retry_at?}`. `retry_nudge_sent` updates `next_retry_at`; `config_reminder_sent` updates `last_config_reminder_at`; the other two are ONE-SHOT (no-op, `applied:false`, once their `*_at` column is already set) — `closing_email_sent`/`manual_review_flagged` update their own timestamp. `404` unknown tenant. `200 {applied: bool}`, never an HTTP error for an already-applied one-shot |
+| `POST` | `/internal/tenants/{tenant_id}/whatsapp-connected` | TASK-093 Plano 3 (LOCAL, flag da secretarIA desligada por padrão). secretarIA avisa que conectou o WhatsApp da clínica pelo caminho novo. Body `{attempt_id (1–64), phone_number_id (1–64), waba_id?}` (extra forbid). Roda `onboarding_sync.mark_whatsapp_connected` — a mesma lógica "virou conectado" do `POST /doctor/onboarding/attempts` (tentativa `pass` → `conectado`; só tentativa nova: `billing.harden_charge`, e-mail `connection_success`, `refresh_config_status`). Idempotente: id do `signup_attempts` = `uuid5(namespace fixo, "tenant:attempt_id")`, repetir devolve `replayed:true` sem cobrar/enviar de novo. `200 {onboarding_state, replayed}`; `404` clínica desconhecida. Ver `docs/CHECKPOINT_whatsapp_backend.md` |
 
 **`services/secretaria_provisioning.py`** is the outbound half of this integration — the
 WRITE-side sibling of the existing READ-only `services/secretaria_internal.py` (§12.1).

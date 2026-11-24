@@ -29,10 +29,16 @@ OVERDUE_STATUSES = ("past_due", "unpaid", "incomplete", "incomplete_expired")
 
 def payment_state(ent: EntitlementOut) -> PaymentState:
     """Map a resolved entitlement to `paid | overdue | canceled | never_paid`."""
-    if ent.status in ACTIVE_STATUSES:
-        return "paid" if ent.products.secretaria else "never_paid"
-    if ent.status in OVERDUE_STATUSES:
+    return payment_state_for(ent.status, ent.products.secretaria)
+
+
+def payment_state_for(status: str | None, secretaria_enabled: bool | None) -> PaymentState:
+    """The same mapping from the two raw values — for callers holding the ORM row (the
+    Stripe webhook compares the state before and after applying an event)."""
+    if status in ACTIVE_STATUSES:
+        return "paid" if secretaria_enabled else "never_paid"
+    if status in OVERDUE_STATUSES:
         return "overdue"
-    if ent.status == "canceled":
+    if status == "canceled":
         return "canceled"
     return "never_paid"

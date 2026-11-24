@@ -96,6 +96,21 @@ TEMPLATES: dict[str, EmailTemplate] = {
             "— Equipe Brain"
         ),
     ),
+    # Payment overdue or canceled — services/payment_notices.py (TASK-093), to each active
+    # gestor of the clinic. ONLY the clinic name and the link to Brain's billing screen.
+    "payment_attention": EmailTemplate(
+        subject="O pagamento da {clinic_name} não está em dia — Brain",
+        body=(
+            "Olá!\n\n"
+            "O pagamento da assinatura da {clinic_name} na Brain não está em dia.\n\n"
+            "Enquanto ele não for regularizado, a secretária fica desligada e não responde "
+            "aos pacientes. Você e sua equipe continuam podendo entrar no Portal e "
+            "configurar tudo.\n\n"
+            "Para regularizar o pagamento, acesse:\n"
+            "{link}\n\n"
+            "— Equipe Brain"
+        ),
+    ),
 }
 
 

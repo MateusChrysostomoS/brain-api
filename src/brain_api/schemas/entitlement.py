@@ -82,3 +82,26 @@ class EntitlementOut(BaseModel):
     addons: dict = Field(default_factory=dict)
     limits: dict = Field(default_factory=dict)
     usage: dict = Field(default_factory=dict)
+
+
+class EntitlementReadOut(EntitlementOut):
+    """`GET /entitlements` payload: `EntitlementOut` plus three ADDITIVE fields (TASK-093).
+
+    Kept off `EntitlementOut` itself because that model is also embedded elsewhere (doctor
+    profile, billing confirmations, patient access) and `can_manage_billing` belongs to the
+    CALLER, not to the clinic.
+
+    - `payment_state`: `paid | overdue | canceled | never_paid` — Brain is the only
+      authority (`services/payment_state.py`). A consumer must treat an unknown value as
+      "not in order" without hiding anything, and a missing field (older brain-api) as `paid`.
+    - `can_manage_billing`: this caller may fix the payment — the rule of the billing routes
+      (`api/billing.py::require_billing_manager`): a gestor (manager, or a doctor owner/
+      manager), never a secretary, never inside a test clinic.
+    - `secretaria_access`: the clinic HAS secretarIA (bought or chosen at signup), whatever
+      the payment — the hub-token rule (`services/secretaria_access.py`). False (PreCheck
+      only, or nothing) = the Portal shows only what the clinic has (anamneses).
+    """
+
+    payment_state: str
+    can_manage_billing: bool
+    secretaria_access: bool

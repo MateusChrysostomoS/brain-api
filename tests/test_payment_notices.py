@@ -13,7 +13,9 @@ import pytest
 from brain_api.config import get_settings
 from brain_api.models import Entitlement, Tenant, User
 from brain_api.services import billing, mailer, payment_notices
+from brain_api.services.entitlements import resolve_entitlement
 from brain_api.services.payment_notices import notify_managers_payment_problem
+from brain_api.services.payment_state import payment_state
 
 CUSTOMER = "cus_notice"
 
@@ -136,6 +138,30 @@ async def test_invoice_events_compare_the_state_under_the_row_lock(
     await _event(db_session, "evt_lock", event_type, {"customer": CUSTOMER})
 
     assert tenant.id in locked
+
+
+async def test_stripe_giving_up_reads_as_overdue_and_mails_the_gestores(db_session, mail_spy):
+    """Stripe `unpaid` (every retry failed) on a clinic that was paying: the row keeps
+    `unpaid`, the clinic reads `overdue` — not "never paid" — and the gestores hear of it."""
+    tenant, _ = await _clinic(db_session)
+
+    await _event(
+        db_session,
+        "evt_unpaid_1",
+        "customer.subscription.updated",
+        {
+            "id": "sub_notice",
+            "customer": CUSTOMER,
+            "status": "unpaid",
+            "items": {"data": [{"price": {"id": "price_ferro"}, "quantity": 1}]},
+            "metadata": {"tenant_id": str(tenant.id)},
+        },
+    )
+
+    ent = await db_session.get(Entitlement, tenant.id, populate_existing=True)
+    assert ent.status == "unpaid"
+    assert payment_state(await resolve_entitlement(db_session, tenant.id)) == "overdue"
+    assert sorted(_recipients(mail_spy)) == sorted(EXPECTED_RECIPIENTS)
 
 
 async def test_recovery_to_paid_sends_nothing(db_session, mail_spy):

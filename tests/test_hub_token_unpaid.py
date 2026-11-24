@@ -113,6 +113,8 @@ async def _verify(session, token: str):
 SECRETARIA_CLINICS = {
     "paid": dict(status="active", plan="secretaria_basico", secretaria=True),
     "overdue": dict(status="past_due", plan="secretaria_basico", secretaria=True),
+    # Stripe gave up retrying (owner, 2026-11-24): flags off, plan kept, row says `unpaid`
+    "stripe_unpaid": dict(status="unpaid", plan="secretaria_basico", secretaria=False),
     # billing turns the flags off on cancel but keeps the plan anchor
     "canceled": dict(status="canceled", plan="secretaria_basico", secretaria=False),
     "never_paid_signup": dict(status="inactive", chosen=["secretaria_basico"]),
@@ -122,6 +124,7 @@ SECRETARIA_CLINICS = {
 EXPECTED_STATE = {
     "paid": "paid",
     "overdue": "overdue",
+    "stripe_unpaid": "overdue",
     "canceled": "canceled",
     "never_paid_signup": "never_paid",
     "never_paid_combo_signup": "never_paid",
@@ -240,7 +243,7 @@ async def test_token_of_another_clinics_user_is_refused(db_session):
 # --- the secretary's reply gate is a different route and stays closed ------------------
 
 
-@pytest.mark.parametrize("case", ["overdue", "canceled", "never_paid_signup"])
+@pytest.mark.parametrize("case", ["overdue", "stripe_unpaid", "canceled", "never_paid_signup"])
 async def test_reply_gate_summary_still_closed_for_unpaid_clinics(db_session, case):
     """secretarIA's workers answer patients only when THIS summary says active AND
     secretaria_enabled (services/entitlements_client.py on their side). Opening the hub

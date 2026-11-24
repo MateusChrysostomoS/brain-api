@@ -85,13 +85,17 @@ from brain_api.services.payment_state import payment_state_for
 logger = get_logger(__name__)
 
 # Stripe subscription statuses -> our entitlement statuses. Anything unknown or
-# not-yet-paid (incomplete / incomplete_expired / paused / unpaid) maps to "inactive"
-# so gates fail closed.
+# not-yet-paid (incomplete / incomplete_expired / paused) maps to "inactive" so gates fail
+# closed. `unpaid` (Stripe gave up retrying a subscription that WAS paying) keeps its own
+# value since TASK-093 (owner, 2026-11-24) so the clinic reads `overdue`, not "never paid"
+# (services/payment_state.py). It is NOT live: the gates stay closed and the flags go off
+# exactly as they did under "inactive".
 _STATUS_MAP = {
     "active": "active",
     "trialing": "trialing",
     "past_due": "past_due",
     "canceled": "canceled",
+    "unpaid": "unpaid",
 }
 
 
@@ -1738,7 +1742,7 @@ def _resolve_status(*, live: bool, deleted: bool, sub_status: str, has_manual: b
         return "active"  # a manual product is still switched on: the row stays usable
     if deleted or sub_status == "canceled":
         return "canceled"
-    return sub_status  # "inactive" (incomplete/unpaid/paused...): fail closed, as before
+    return sub_status  # "unpaid" / "inactive" (incomplete/paused...): fail closed, as before
 
 
 def _manual_secretaria_plan(ent: Entitlement) -> str:

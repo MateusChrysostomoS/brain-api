@@ -152,9 +152,19 @@ def test_non_live_subscription_never_converts_a_manual_product():
 def test_unpaid_without_manual_switches_flags_off_and_keeps_the_plan():
     ent = _clinic("secretaria_basico", status="active", sub_id="sub_1")
     apply_subscription_state(ent, make_sub(*SEC_PRICES, status="unpaid"))
-    assert not ent.precheck_enabled and not ent.secretaria_enabled
-    assert ent.status == "inactive"  # fail closed, exactly as before
+    assert not ent.precheck_enabled and not ent.secretaria_enabled  # fail closed, as before
+    # TASK-093 (owner, 2026-11-24): Stripe gave up retrying a clinic that WAS paying — the
+    # row keeps that fact ("unpaid", read as `overdue`), no longer the "never paid" `inactive`.
+    assert ent.status == "unpaid"
     assert ent.plan == "secretaria_basico"
+
+
+def test_incomplete_first_payment_still_reads_as_never_started():
+    """`incomplete`: the FIRST payment never went through — still the inert `inactive`."""
+    ent = _clinic("secretaria_basico", status="inactive", sub_id="sub_1")
+    apply_subscription_state(ent, make_sub(*SEC_PRICES, status="incomplete"))
+    assert not ent.precheck_enabled and not ent.secretaria_enabled
+    assert ent.status == "inactive"
 
 
 def test_deleted_without_manual_keeps_the_plan_and_the_subscription_id():

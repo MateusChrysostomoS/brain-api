@@ -352,17 +352,18 @@ the token's `tenant_id` (never from a client-supplied id).
 | `secretaria_tier` | string \| null | derived from the plan via the catalog: `basico` \| null |
 | `addons` | object | the **full formalized keyset** (§3.2): every add-on id → bool. Normalized through the catalog, so pre-catalog rows still read complete |
 | `limits` | object | the **full formalized keyset** (§3.2): every limit key → int ≥ 0 |
-| `status` | string | `active` \| `trialing` \| `past_due` \| `canceled` \| `inactive` |
+| `status` | string | `active` \| `trialing` \| `past_due` \| `unpaid` \| `canceled` \| `inactive` (`unpaid` since TASK-093: Stripe gave up retrying a subscription that was paying; not live, gates closed) |
 | `usage` | object | usage counters scaffold (metering round), e.g. `{}` or `{"messages": 0}` |
-| `payment_state` | string | **TASK-093, additive.** `paid` \| `overdue` \| `canceled` \| `never_paid` (`services/payment_state.py`): `paid` = status active/trialing AND `products.secretaria`; `overdue` = past_due/unpaid/incomplete/incomplete_expired; `canceled` = canceled; anything else = `never_paid`. Brain is the only authority. Consumers: missing field (older brain-api) → treat as `paid`; unknown value → generic "not in order" notice, never hide the portal |
+| `payment_state` | string | **TASK-093, additive.** `paid` \| `overdue` \| `canceled` \| `never_paid` (`services/payment_state.py`): `paid` = status active/trialing AND the clinic's product on — `products.secretaria` for a clinic with `secretaria_access`, `products.precheck` for one without (PreCheck only; TASK-093 follow-up, owner 2026-11-24); `overdue` = past_due/unpaid/incomplete/incomplete_expired; `canceled` = canceled; anything else = `never_paid`. Brain is the only authority. Consumers: missing field (older brain-api) → treat as `paid`; unknown value → generic "not in order" notice, never hide the portal |
 | `can_manage_billing` | bool | **TASK-093, additive, per CALLER.** Same rule as `require_billing_manager`: a gestor (`manager`, or a `doctor` with `is_owner`/`is_manager`), never a `secretary`, and `false` inside a test clinic (its billing routes answer 403) |
 | `secretaria_access` | bool | **TASK-093, additive.** The clinic HAS secretarIA — bought, or chosen at signup — whatever its payment (`services/secretaria_access.py`, the same rule as the hub token, §12). `false` (PreCheck only, or nothing) → the Portal shows only what the clinic has (anamneses); `true` + `payment_state` ≠ `paid` → doctor enters and configures, secretary silent |
 
 > **TASK-093:** `payment_state`, `can_manage_billing` and `secretaria_access` exist ONLY on
 > this route (`schemas/entitlement.py::EntitlementReadOut`); `EntitlementOut` embedded
-> elsewhere (doctor profile, billing confirmations) is unchanged. Note: billing writes
-> Stripe `unpaid`/`incomplete` as `status: "inactive"` in our row, so those read as
-> `never_paid`, not `overdue`.
+> elsewhere (doctor profile, billing confirmations) is unchanged. Since the TASK-093 follow-up
+> (owner, 2026-11-24) billing keeps Stripe `unpaid` as `status: "unpaid"` (reads `overdue`);
+> `incomplete` (first payment never went through) is still written `inactive` (reads
+> `never_paid`).
 
 **Resolution rules**
 - If no `entitlements` row exists for the tenant, return a **default**: `products` both
@@ -1508,7 +1509,7 @@ form-encoded; the `stripe` SDK is used solely for webhook signature verification
 | event | effect on the tenant's `entitlements` row |
 |---|---|
 | `checkout.session.completed` | link `stripe_customer_id` + `stripe_subscription_id` (tenant from `metadata.tenant_id`/`client_reference_id`). Plan/status recompute rides the sibling `customer.subscription.*` events |
-| `customer.subscription.created` / `.updated` | **full recompute**: items' price ids → catalog ids (one plan + N add-ons; add-on `quantity` scales its additive limit grants); `compute_entitlement_state` writes plan, products, full-keyset `addons`/`limits`; Stripe status maps `active/trialing/past_due/canceled` → same, anything else → `inactive` (fail closed); `period_start/end` from `current_period_*`. Unknown price ids are logged + ignored; a subscription with NO recognized plan updates status/period only (never guesses a plan) |
+| `customer.subscription.created` / `.updated` | **full recompute**: items' price ids → catalog ids (one plan + N add-ons; add-on `quantity` scales its additive limit grants); `compute_entitlement_state` writes plan, products, full-keyset `addons`/`limits`; Stripe status maps `active/trialing/past_due/canceled/unpaid` → same (`unpaid` since TASK-093; not live), anything else → `inactive` (fail closed); `period_start/end` from `current_period_*`. Unknown price ids are logged + ignored; a subscription with NO recognized plan updates status/period only (never guesses a plan) |
 | `customer.subscription.deleted` | `status=canceled`, **both product flags off** (billing-managed access ends with the subscription; admin PATCH can manually re-enable) |
 | `customer.subscription.trial_will_end` | after a row-locked re-read + a LIVE `GET /v1/subscriptions/{id}` verify, schedules a Stripe `cancel_at` (using the LIVE `trial_end`) for a secretarIA-bearing subscription still genuinely trialing that never activated, stamping `cancel_scheduled_at`; no-op once hardened/already scheduled/plan doesn't enable secretarIA/not still trialing locally OR live (§13.6) |
 | `invoice.payment_failed` | `status=past_due` (tenant resolved by `customer` id) |

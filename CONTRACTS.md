@@ -356,7 +356,7 @@ the token's `tenant_id` (never from a client-supplied id).
 | `usage` | object | usage counters scaffold (metering round), e.g. `{}` or `{"messages": 0}` |
 | `payment_state` | string | **TASK-093, additive.** `paid` \| `overdue` \| `canceled` \| `never_paid` (`services/payment_state.py`): `paid` = status active/trialing AND the clinic's product on — `products.secretaria` for a clinic with `secretaria_access`, `products.precheck` for one without (PreCheck only; TASK-093 follow-up, owner 2026-11-24); `overdue` = past_due/unpaid/incomplete/incomplete_expired; `canceled` = canceled; anything else = `never_paid`. Brain is the only authority. Consumers: missing field (older brain-api) → treat as `paid`; unknown value → generic "not in order" notice, never hide the portal |
 | `can_manage_billing` | bool | **TASK-093, additive, per CALLER.** Same rule as `require_billing_manager`: a gestor (`manager`, or a `doctor` with `is_owner`/`is_manager`), never a `secretary`, and `false` inside a test clinic (its billing routes answer 403) |
-| `secretaria_access` | bool | **TASK-093, additive.** The clinic HAS secretarIA — bought, or chosen at signup — whatever its payment (`services/secretaria_access.py`, the same rule as the hub token, §12). `false` (PreCheck only, or nothing) → the Portal shows only what the clinic has (anamneses); `true` + `payment_state` ≠ `paid` → doctor enters and configures, secretary silent |
+| `secretaria_access` | bool | **TASK-093, additive.** The clinic HAS secretarIA — paid for it at least once — whatever its payment now (`services/secretaria_access.py`, the same rule as the hub token, §12). Only CHOSEN at signup and never paid = `false` (review H2, owner 2026-11-25). `false` (PreCheck only, or nothing) → the Portal shows only what the clinic has (anamneses); `payment_state=never_paid` → the Portal does not open at all ("no Brain product yet" + link to the plans); `true` + `payment_state` ≠ `paid` → doctor enters and configures, secretary silent |
 
 > **TASK-093:** `payment_state`, `can_manage_billing` and `secretaria_access` exist ONLY on
 > this route (`schemas/entitlement.py::EntitlementReadOut`); `EntitlementOut` embedded
@@ -1158,7 +1158,7 @@ gates on `principal.is_owner` (legacy fallback: `role == "tenant_owner"`; altern
 | `GET` | `/doctor/patients` | **proxy** → secretaria `GET /internal/tenants/{tenant_id}/patients` (§12.1) (same auth/scope/fallback as appointments) |
 | `GET` | `/doctor/anamneses` | **proxy** → PreCheck `GET /api/v1/doctor/anamneses` (§11.1); tenant-scoped by the forwarded token. `403 secretary_precheck_not_allowed` for a `secretary` (clinical data — see the secretary round note above) |
 | `GET` | `/doctor/anamneses/{id}` | **proxy** → PreCheck `GET /api/v1/doctor/anamneses/{id}`; PreCheck enforces the record belongs to the token's tenant/clinic. Same `403` for a `secretary` |
-| `POST` | `/doctor/secretaria/hub-token` | mint the tenant-scoped secretarIA **hub token** (§12.2). Gated on the clinic HAVING secretarIA (TASK-093: bought or chosen at signup, whatever the payment — `services/secretaria_access.py`): `403 secretaria_not_entitled` for a clinic without secretarIA (PreCheck only, or nothing). Before TASK-093: status active/trialing AND secretaria enabled. `200 {hub_token, token_type, expires_in}` |
+| `POST` | `/doctor/secretaria/hub-token` | mint the tenant-scoped secretarIA **hub token** (§12.2). Gated on the clinic HAVING secretarIA (TASK-093: paid for it at least once, whatever the payment now — `services/secretaria_access.py`; only chosen at signup and never paid = no): `403 secretaria_not_entitled` for a clinic without secretarIA (PreCheck only, or nothing). Before TASK-093: status active/trialing AND secretaria enabled. `200 {hub_token, token_type, expires_in}` |
 
 ### 12.1 brain-api → secretaria internal data connection (service-to-service)
 
@@ -1226,7 +1226,8 @@ token via `core/subscription.py::verify_subscription_token`. That seam is now RE
    **TASK-093 (2026-11-24, local, supersedes the `active` rule above):** `active` no
    longer depends on the payment. It requires: valid signature/expiry/scope, a live
    non-revoked actor of this tenant on the token's credential version, and a clinic that
-   HAS secretarIA — bought, or chosen at signup — whatever its payment
+   HAS secretarIA — paid for it at least once — whatever its payment now (only chosen at
+   signup and never paid = no, review H2 2026-11-25)
    (`services/secretaria_access.py`). A clinic without secretarIA (PreCheck only, or
    nothing) stays `active:false` (and the mint stays `403 secretaria_not_entitled`). The
    answer gains the additive `payment_state`: `paid|overdue|canceled|never_paid`, `null`

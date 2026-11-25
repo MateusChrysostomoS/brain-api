@@ -5,8 +5,9 @@ Three ADDITIVE fields on the payload the Portal already reads after login:
 - `can_manage_billing`: may this caller fix the payment? Same rule as the billing routes'
   `require_billing_manager` (a "gestor": manager, or a doctor owner/manager; never a
   secretary; never inside a test clinic, whose billing routes all answer 403);
-- `secretaria_access`: does the clinic have secretarIA (bought or chosen at signup),
-  whatever the payment — the same rule as the hub token. False (e.g. PreCheck only) means
+- `secretaria_access`: does the clinic have secretarIA (paid for it at least once),
+  whatever the payment now — the same rule as the hub token. Merely CHOSEN at signup and
+  never paid is False (review H2, owner 2026-11-25). False (e.g. PreCheck only) means
   the Portal shows only what the clinic has: anamneses (owner answer, 2026-11-24).
 Every pre-existing field keeps its exact value.
 """
@@ -90,7 +91,8 @@ async def test_payment_state_for_each_state(db_session, state):
     out = await _read(db_session, _caller(tenant, is_owner=True, is_manager=True))
 
     assert out.payment_state == state
-    assert out.secretaria_access is True
+    # never paid = no product yet: only chosen at signup (review H2, owner 2026-11-25)
+    assert out.secretaria_access is (state != "never_paid")
 
 
 async def test_precheck_only_clinic_has_no_secretaria_access(db_session):

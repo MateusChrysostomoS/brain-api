@@ -1,8 +1,12 @@
 """TASK-093 Plano 1 Task 2 — the secretarIA hub token no longer locks on payment.
 
-Owner decisions (DESIGN.md 1-2, answers of 2026-11-24):
-- a secretarIA clinic whose payment is not in order (overdue, canceled, never paid) still
-  gets a hub token and a live session: the doctor keeps entering and configuring;
+Owner decisions (DESIGN.md 1-2, answers of 2026-11-24, and 2026-11-25 after the review):
+- a secretarIA clinic that PAID at least once and whose payment is no longer in order
+  (overdue, canceled) still gets a hub token and a live session: the doctor keeps entering
+  and configuring;
+- a clinic that NEVER paid secretarIA (it only chose it at signup) gets no hub: it was never
+  provisioned in secretarIA (review H2) and, in the owner's words (2026-11-25), a clinic
+  that never paid does not even enter the Portal;
 - the secretary stays silent: the reply gate secretarIA's workers read is the OTHER internal
   route (`/internal/tenants/{id}/entitlements`), which is untouched and stays closed;
 - a clinic with PreCheck only (bought, or merely chosen at signup) NEVER gets the secretarIA
@@ -117,8 +121,6 @@ SECRETARIA_CLINICS = {
     "stripe_unpaid": dict(status="unpaid", plan="secretaria_basico", secretaria=False),
     # billing turns the flags off on cancel but keeps the plan anchor
     "canceled": dict(status="canceled", plan="secretaria_basico", secretaria=False),
-    "never_paid_signup": dict(status="inactive", chosen=["secretaria_basico"]),
-    "never_paid_combo_signup": dict(status="inactive", chosen=["complete_clinic_combo"]),
     "test_clinic": dict(status="active", plan="secretaria_basico", secretaria=True, is_test=True),
 }
 EXPECTED_STATE = {
@@ -126,8 +128,6 @@ EXPECTED_STATE = {
     "overdue": "overdue",
     "stripe_unpaid": "overdue",
     "canceled": "canceled",
-    "never_paid_signup": "never_paid",
-    "never_paid_combo_signup": "never_paid",
     "test_clinic": "paid",
 }
 
@@ -139,6 +139,9 @@ NON_SECRETARIA_CLINICS = {
     "precheck_only_overdue": dict(status="past_due", plan="precheck_basic", precheck=True),
     "precheck_only_canceled": dict(status="canceled", plan="precheck_basic"),
     "precheck_signup_never_paid": dict(status="inactive", chosen=["precheck_basic"]),
+    # chose secretarIA at signup but never paid: never provisioned there, no hub (review H2)
+    "never_paid_signup": dict(status="inactive", chosen=["secretaria_basico"]),
+    "never_paid_combo_signup": dict(status="inactive", chosen=["complete_clinic_combo"]),
     "no_row_no_signup": dict(status=None),
     "inert_row_no_signup": dict(status="inactive"),
     # an explicit admin override switching secretarIA off on a paid clinic: unchanged (403)
@@ -248,7 +251,7 @@ async def test_reply_gate_summary_still_closed_for_unpaid_clinics(db_session, ca
     """secretarIA's workers answer patients only when THIS summary says active AND
     secretaria_enabled (services/entitlements_client.py on their side). Opening the hub
     must not open it."""
-    tenant, _ = await _clinic(db_session, **SECRETARIA_CLINICS[case])
+    tenant, _ = await _clinic(db_session, **{**SECRETARIA_CLINICS, **NON_SECRETARIA_CLINICS}[case])
 
     summary = await internal_api.internal_entitlements(tenant.id, session=db_session)
 
@@ -276,7 +279,8 @@ def _signup_body(email: str, catalog_ids: list[str]) -> dict:
     }
 
 
-async def test_fresh_secretaria_signup_mints_through_the_route(client):
+async def test_fresh_secretaria_signup_is_refused_through_the_route(client):
+    """Chose secretarIA but never paid: no hub (review H2, owner 2026-11-25)."""
     signup = await client.post(
         "/public/signup-intents", json=_signup_body("nova.sec@example.com", ["secretaria_basico"])
     )
@@ -285,8 +289,7 @@ async def test_fresh_secretaria_signup_mints_through_the_route(client):
 
     minted = await client.post("/doctor/secretaria/hub-token", headers=_bearer(access))
 
-    assert minted.status_code == 200, minted.text
-    assert minted.json()["hub_token"]
+    assert minted.status_code == 403, minted.text
 
 
 async def test_fresh_precheck_signup_is_refused_through_the_route(client):

@@ -144,7 +144,7 @@ async def verify_hub_token(
     `active=true` requires ALL of: a validly-signed, unexpired token with
     `scope=secretaria_hub` (a user JWT is rejected outright); a live, non-revoked actor of
     this clinic on the token's credential version; and a clinic that HAS secretarIA —
-    bought or chosen at signup, WHATEVER its payment (TASK-093,
+    paid for at least once, WHATEVER its payment now (TASK-093,
     `services/secretaria_access.py`; a PreCheck-only clinic stays `active=false`).
     Everything else is `active=false` — the caller fails closed. Always 200 for an
     authenticated service caller (the refusal is data, not an HTTP error).

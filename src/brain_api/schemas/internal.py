@@ -57,8 +57,9 @@ class HubTokenVerifyOut(BaseModel):
     "own" whenever brain-api cannot prove more, including refused sessions.
 
     TASK-093 — `active` no longer depends on the payment: it means "valid token, valid
-    user, and the clinic HAS secretarIA (bought or chosen at signup)", so a doctor of a
-    clinic that is overdue / canceled / never paid keeps using the hub to configure. A
+    user, and the clinic HAS secretarIA (paid for it at least once)", so a doctor of a
+    clinic that is overdue / canceled keeps using the hub to configure; one that only chose
+    secretarIA at signup and never paid gets no hub (review H2, owner 2026-11-25). A
     clinic without secretarIA (PreCheck only) is still `active=false`. The payment travels
     in `payment_state` (`paid | overdue | canceled | never_paid`, `services/payment_state.py`),
     `null` when the token or its user was refused. Whether the secretary answers PATIENTS is NOT

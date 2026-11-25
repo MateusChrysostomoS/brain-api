@@ -21,13 +21,15 @@ Resultado da execução: `../../tasks/TASK-093/results/plano1-brain-api.md`.
    unpaid, incomplete, incomplete_expired; `canceled` = canceled; qualquer outro caso = `never_paid`.
 2. **"A clínica tem secretarIA?"** — `services/secretaria_access.py::secretaria_access`. Com status
    active/trialing: a regra antiga (produto secretarIA ligado). Fora disso: produto ligado, **ou** plano
-   âncora de secretarIA (a cobrança mantém `plan` ao cancelar), **ou** o último cadastro
-   (`signup_intents.catalog_ids`) escolheu um plano com secretarIA. Só PreCheck (comprado ou escolhido)
-   ou nada = **não**. O gêmeo `precheck_access` responde o mesmo sobre o PreCheck; só escolhe o e-mail
+   âncora de secretarIA (a cobrança só grava `plan` a partir de assinatura viva ou produto manual, e o
+   mantém ao cancelar) — ou seja, **pagou pelo menos uma vez**. Só escolheu no cadastro e nunca pagou =
+   **não** (revisão H2, decisão do dono 2026-11-25: nunca pagou nem entra no Portal; antes a escolha do
+   cadastro contava e o Portal quebrava, porque a clínica não existe na secretarIA). Só PreCheck ou
+   nada = **não**. O gêmeo `precheck_access` responde o mesmo sobre o PreCheck; só escolhe o e-mail
    certo, não abre trava nenhuma.
 3. **Token do hub sem trava de pagamento** — `api/doctor.py::secretaria_hub_token` e
    `api/internal.py::verify_hub_token` usam `secretaria_access`. Clínica com secretarIA atrasada,
-   cancelada ou que nunca pagou recebe o token e a sessão fica `active=true`. Só PreCheck continua 403
+   ou cancelada (que já pagou) recebe o token e a sessão fica `active=true`; a que nunca pagou, não. Só PreCheck continua 403
    `secretaria_not_entitled` / `active=false` (→ `agenda_scope="own"`). A verificação ganha
    `payment_state` (aditivo; `null` quando o token ou o usuário é recusado). Nesta resposta o estado é
    o da secretarIA (só clínica com secretarIA recebe o hub).

@@ -97,7 +97,7 @@ class EntitlementReadOut(EntitlementOut):
     - `can_manage_billing`: this caller may fix the payment — the rule of the billing routes
       (`api/billing.py::require_billing_manager`): a gestor (manager, or a doctor owner/
       manager), never a secretary, never inside a test clinic.
-    - `secretaria_access`: the clinic HAS secretarIA (bought or chosen at signup), whatever
+    - `secretaria_access`: the clinic HAS secretarIA (paid for it at least once), whatever
       the payment — the hub-token rule (`services/secretaria_access.py`). False (PreCheck
       only, or nothing) = the Portal shows only what the clinic has (anamneses).
     """

@@ -79,6 +79,7 @@ from brain_api.services import (
     secretaria_provisioning,
     signup as signup_service,
 )
+from brain_api.services.hub_scope import AGENDA_SCOPE_OWN, agenda_scope_for
 from brain_api.services.team import lock_clinic
 
 logger = get_logger(__name__)
@@ -88,6 +89,21 @@ logger = get_logger(__name__)
 # additionally depends on require_owner (corrections round, 2026-07-22: invites/
 # self used to be owner-only too — see the module docstring).
 router = APIRouter(prefix="/doctor", dependencies=[Depends(require_doctor)])
+
+
+def _is_self_only(principal: Principal) -> bool:
+    """A doctor who is not the clinic's manager (TASK-091): sees only his own agenda, so he
+    gets no colleague's e-mail and no agenda but a new one of his own. The rule is the one
+    the hub agenda uses (`services.hub_scope.agenda_scope_for`): manager, owner, secretary
+    and the legacy owner role see the clinic; anyone else only himself."""
+    return (
+        agenda_scope_for(
+            principal.role or "",
+            is_owner=bool(principal.is_owner),
+            is_manager=bool(principal.is_manager),
+        )
+        == AGENDA_SCOPE_OWN
+    )
 
 
 async def _load_tenant(session: AsyncSession, tenant_id: UUID) -> Tenant:
@@ -424,6 +440,12 @@ async def list_professionals(
         )
     ).all()
     by_professional_id = {str(u.professional_id): u for u in linked_users}
+    if _is_self_only(principal):
+        # TASK-091 review (owner, 2026-11-23): a doctor who is not the manager never receives
+        # a colleague's e-mail. His own row keeps it (and its invite state); the rest are names.
+        by_professional_id = {
+            pid: u for pid, u in by_professional_id.items() if str(u.id) == principal.user_id
+        }
 
     items: list[ProfessionalOut] = []
     for prof in remote_professionals:
@@ -575,6 +597,12 @@ async def bind_self_professional(
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "secretaria_unavailable")
 
     professional_id = UUID(str(professional["professional_id"]))
+    if _is_self_only(principal) and not professional.get("created"):
+        # TASK-091 review: secretarIA attaches by NAME. The manager who says "também atendo"
+        # may land on the row he set up for himself; a doctor who is not the manager only ever
+        # gets a NEW agenda - an existing one with that name is a colleague's. Nothing was
+        # written on either side yet (an attach is a pure lookup in secretarIA).
+        raise HTTPException(status.HTTP_409_CONFLICT, "professional_name_in_use")
     if await session.scalar(
         select(User.id).where(User.professional_id == professional_id, User.id != user.id)
     ):
@@ -605,7 +633,12 @@ async def list_secretaries(
     Purely LOCAL, unlike `GET /doctor/professionals`: a secretary has no row in
     secretaria's `professionals` table, so there is no config-status payload to join and
     no completeness state to report — the brain-api `users` table is the whole truth.
+
+    Refused (403 `forbidden_role`) to a doctor who is not the clinic's manager: the list is
+    names + e-mails of the clinic's staff (TASK-091 review, owner decision 2026-11-23).
     """
+    if _is_self_only(principal):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "forbidden_role")
     rows = (
         await session.scalars(
             select(User)

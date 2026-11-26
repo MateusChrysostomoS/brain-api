@@ -2113,3 +2113,22 @@ the staff login path `/login` is appended in code. Missing/invalid configuration
 
 Implementation, validation, publication order and limits:
 `docs/CHECKPOINT_equipe_primeiro_acesso.md`. Local only; no deployment authorized.
+
+## TASK-091 T5 — User profile photo (local, additive)
+
+`UserOut` (inside `GET /auth/me`) gains `avatar_url: string | null` — the relative path
+`/auth/me/avatar` when the user has a photo, else `null`.
+
+| Route | Auth | Behaviour |
+|---|---|---|
+| `PUT /auth/me/avatar` | bearer (any role) | Body = raw image bytes (not multipart). Accepts png / jpeg / webp, ≤ 200 KB (204 800 bytes). The type is decided by the **magic bytes**; filename and `Content-Type` are ignored. Returns the updated `UserOut` (200). `422` (`avatar_empty` / `avatar_too_large` / `avatar_unsupported_type`) otherwise. |
+| `GET /auth/me/avatar` | bearer | Streams the caller's own image with its detected `Content-Type`, `Cache-Control: private, no-cache`, `X-Content-Type-Options: nosniff`. `404 avatar_not_found` when unset; `401` without login. |
+| `DELETE /auth/me/avatar` | bearer | Clears the photo. `204`, idempotent. |
+
+Only the caller's own photo is reachable (the user id comes from the token; there is no
+id in the path). Storage sits behind `services/avatar_store.py::AvatarStore`
+(`DbAvatarStore` today: `users.avatar_image` bytea, `users.avatar_mime`; the image column is
+`deferred`, never loaded with the user row). Swapping to an external store changes only
+that implementation. No log line carries image bytes or paths. Front end shrinks the photo
+to ≤ 256 px before upload. Migration `0035_user_avatar` (additive, single head); deploy
+migration → API. Not deployed.

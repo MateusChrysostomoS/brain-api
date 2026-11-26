@@ -7,8 +7,18 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, func, text
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    LargeBinary,
+    String,
+    func,
+    text,
+)
+from sqlalchemy.orm import Mapped, deferred, mapped_column
 
 from brain_api.core.database import Base
 
@@ -131,6 +141,18 @@ class User(Base):
     reset_token_expires_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+
+    # Profile photo (TASK-091 T5). Already downscaled by the browser; <= 200 KB, png/jpeg/
+    # webp validated by magic bytes (services/avatar_store.py). `deferred`: never loaded
+    # with the user row (auth hits `users` on every request) - only `AvatarStore.get`
+    # reads it, explicitly. NEVER logged, NEVER on a `*Out` schema.
+    avatar_image: Mapped[bytes | None] = deferred(mapped_column(LargeBinary, nullable=True))
+    avatar_mime: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+    @property
+    def avatar_url(self) -> str | None:
+        """Relative URL of the caller's own avatar, or None when no photo is set."""
+        return "/auth/me/avatar" if self.avatar_mime else None
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(

@@ -69,6 +69,12 @@ from brain_api.services.auth import (
     set_password as _set_password,
     verify_password_reset_code,
 )
+from brain_api.services.avatar_store import (
+    MAX_AVATAR_BYTES,
+    DbAvatarStore,
+    InvalidAvatar,
+    validate_avatar,
+)
 
 logger = get_logger(__name__)
 
@@ -333,6 +339,92 @@ async def me(
         user=UserOut.model_validate(user),
         tenant=TenantOut.model_validate(tenant) if tenant else None,
     )
+
+
+async def _read_avatar_body(request: Request) -> bytes:
+    """Read the raw body, aborting as soon as it exceeds the cap (no unbounded buffering)."""
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > MAX_AVATAR_BYTES:
+        raise HTTPException(422, "avatar_too_large")
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > MAX_AVATAR_BYTES:
+            raise HTTPException(422, "avatar_too_large")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+@router.put(
+    "/me/avatar",
+    response_model=UserOut,
+    summary="Set my profile photo",
+    description=(
+        "Raw image bytes in the body (png/jpeg/webp, <= 200 KB). The type is decided by the "
+        "bytes, never by Content-Type. Only the caller's own photo can be changed."
+    ),
+    responses={
+        401: {"description": "Missing, invalid or expired token."},
+        422: {"description": "Not png/jpeg/webp, empty, or larger than 200 KB."},
+    },
+)
+async def put_my_avatar(
+    request: Request,
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> UserOut:
+    data = await _read_avatar_body(request)
+    try:
+        mime = validate_avatar(data)
+    except InvalidAvatar as exc:
+        raise HTTPException(422, f"avatar_{exc}") from None
+    user_id = UUID(principal.user_id)
+    await DbAvatarStore(session).put(user_id, data, mime)
+    await session.commit()
+    user = await session.get(User, user_id, populate_existing=True)
+    if user is None:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired token")
+    return UserOut.model_validate(user)
+
+
+@router.get(
+    "/me/avatar",
+    summary="Get my profile photo",
+    responses={
+        200: {"content": {"image/png": {}, "image/jpeg": {}, "image/webp": {}}},
+        401: {"description": "Missing, invalid or expired token."},
+        404: {"description": "No photo set."},
+    },
+)
+async def get_my_avatar(
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    found = await DbAvatarStore(session).get(UUID(principal.user_id))
+    if found is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "avatar_not_found")
+    data, mime = found
+    return Response(
+        content=data,
+        media_type=mime,
+        headers={"Cache-Control": "private, no-cache", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+@router.delete(
+    "/me/avatar",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Remove my profile photo",
+    responses={401: {"description": "Missing, invalid or expired token."}},
+)
+async def delete_my_avatar(
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    await DbAvatarStore(session).delete(UUID(principal.user_id))
+    await session.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post(

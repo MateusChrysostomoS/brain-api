@@ -11,13 +11,15 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from brain_api.api.deps import Principal, require_tenant
+from brain_api.api.deps import Principal, is_billing_manager, require_tenant
 from brain_api.core.database import get_session
 from brain_api.core.invite_codes import generate_invite_code, invite_link
 from brain_api.core.logging import get_logger
 from brain_api.models import Tenant
-from brain_api.schemas.entitlement import EntitlementOut, PatientInviteOut
+from brain_api.schemas.entitlement import EntitlementReadOut, PatientInviteOut
 from brain_api.services.entitlements import resolve_entitlement
+from brain_api.services.payment_state import payment_state
+from brain_api.services.secretaria_access import secretaria_access
 
 logger = get_logger(__name__)
 
@@ -25,19 +27,32 @@ logger = get_logger(__name__)
 router = APIRouter()
 
 
-@router.get("/entitlements", response_model=EntitlementOut)
+@router.get("/entitlements", response_model=EntitlementReadOut)
 async def get_entitlements(
     principal: Principal = Depends(require_tenant),
     session: AsyncSession = Depends(get_session),
-) -> EntitlementOut:
+) -> EntitlementReadOut:
     """Return the resolved entitlement state for the authenticated tenant.
 
     `require_tenant` rejects platform `admin` tokens (no tenant_id) with 409. The tenant
     is taken from `principal.tenant_id` (the validated token), never from a query param
     or any client-supplied id. `resolve_entitlement` reads the local DB only.
+
+    TASK-093 adds, additively, `payment_state`, `can_manage_billing` (this caller) and
+    `secretaria_access` — see `schemas/entitlement.py::EntitlementReadOut`.
     """
     logger.info("entitlements_read", tenant_id=str(principal.tenant_id))
-    return await resolve_entitlement(session, principal.tenant_id)
+    ent = await resolve_entitlement(session, principal.tenant_id)
+    tenant = await session.get(Tenant, principal.tenant_id)
+    is_test = tenant is not None and tenant.is_test
+    has_secretaria = await secretaria_access(session, principal.tenant_id, ent)
+    return EntitlementReadOut(
+        **ent.model_dump(),
+        # a clinic without secretarIA (e.g. PreCheck only) reads its payment through PreCheck
+        payment_state=payment_state(ent, has_secretaria=has_secretaria),
+        can_manage_billing=is_billing_manager(principal) and not is_test,
+        secretaria_access=has_secretaria,
+    )
 
 
 @router.get("/entitlements/patient-invite", response_model=PatientInviteOut)

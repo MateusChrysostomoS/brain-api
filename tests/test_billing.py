@@ -347,7 +347,8 @@ async def test_status_transitions(client):
         client, _event("evt_seq_unpaid", "customer.subscription.updated", unpaid_obj)
     )
     assert unpaid.status_code == 200
-    assert (await _admin_entitlements(client, tenant_b))["status"] == "inactive"
+    # TASK-093: Stripe's `unpaid` is kept as such (read as `overdue`), not the inert `inactive`
+    assert (await _admin_entitlements(client, tenant_b))["status"] == "unpaid"
 
 
 # --- Webhook: idempotency -----------------------------------------------------

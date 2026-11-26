@@ -352,8 +352,18 @@ the token's `tenant_id` (never from a client-supplied id).
 | `secretaria_tier` | string \| null | derived from the plan via the catalog: `basico` \| null |
 | `addons` | object | the **full formalized keyset** (§3.2): every add-on id → bool. Normalized through the catalog, so pre-catalog rows still read complete |
 | `limits` | object | the **full formalized keyset** (§3.2): every limit key → int ≥ 0 |
-| `status` | string | `active` \| `trialing` \| `past_due` \| `canceled` \| `inactive` |
+| `status` | string | `active` \| `trialing` \| `past_due` \| `unpaid` \| `canceled` \| `inactive` (`unpaid` since TASK-093: Stripe gave up retrying a subscription that was paying; not live, gates closed) |
 | `usage` | object | usage counters scaffold (metering round), e.g. `{}` or `{"messages": 0}` |
+| `payment_state` | string | **TASK-093, additive.** `paid` \| `overdue` \| `canceled` \| `never_paid` (`services/payment_state.py`): `paid` = status active/trialing AND the clinic's product on — `products.secretaria` for a clinic with `secretaria_access`, `products.precheck` for one without (PreCheck only; TASK-093 follow-up, owner 2026-11-24); `overdue` = past_due/unpaid/incomplete/incomplete_expired; `canceled` = canceled; anything else = `never_paid`. Brain is the only authority. Consumers: missing field (older brain-api) → treat as `paid`; unknown value → generic "not in order" notice, never hide the portal |
+| `can_manage_billing` | bool | **TASK-093, additive, per CALLER.** Same rule as `require_billing_manager`: a gestor (`manager`, or a `doctor` with `is_owner`/`is_manager`), never a `secretary`, and `false` inside a test clinic (its billing routes answer 403) |
+| `secretaria_access` | bool | **TASK-093, additive.** The clinic HAS secretarIA — paid for it at least once — whatever its payment now (`services/secretaria_access.py`, the same rule as the hub token, §12). Only CHOSEN at signup and never paid = `false` (review H2, owner 2026-11-25). `false` (PreCheck only, or nothing) → the Portal shows only what the clinic has (anamneses); `payment_state=never_paid` → the Portal does not open at all ("no Brain product yet" + link to the plans); `true` + `payment_state` ≠ `paid` → doctor enters and configures, secretary silent |
+
+> **TASK-093:** `payment_state`, `can_manage_billing` and `secretaria_access` exist ONLY on
+> this route (`schemas/entitlement.py::EntitlementReadOut`); `EntitlementOut` embedded
+> elsewhere (doctor profile, billing confirmations) is unchanged. Since the TASK-093 follow-up
+> (owner, 2026-11-24) billing keeps Stripe `unpaid` as `status: "unpaid"` (reads `overdue`);
+> `incomplete` (first payment never went through) is still written `inactive` (reads
+> `never_paid`).
 
 **Resolution rules**
 - If no `entitlements` row exists for the tenant, return a **default**: `products` both
@@ -1148,7 +1158,7 @@ gates on `principal.is_owner` (legacy fallback: `role == "tenant_owner"`; altern
 | `GET` | `/doctor/patients` | **proxy** → secretaria `GET /internal/tenants/{tenant_id}/patients` (§12.1) (same auth/scope/fallback as appointments) |
 | `GET` | `/doctor/anamneses` | **proxy** → PreCheck `GET /api/v1/doctor/anamneses` (§11.1); tenant-scoped by the forwarded token. `403 secretary_precheck_not_allowed` for a `secretary` (clinical data — see the secretary round note above) |
 | `GET` | `/doctor/anamneses/{id}` | **proxy** → PreCheck `GET /api/v1/doctor/anamneses/{id}`; PreCheck enforces the record belongs to the token's tenant/clinic. Same `403` for a `secretary` |
-| `POST` | `/doctor/secretaria/hub-token` | mint the tenant-scoped secretarIA **hub token** (§12.2). Entitlement-gated: `403 secretaria_not_entitled` unless status active/trialing AND secretaria enabled. `200 {hub_token, token_type, expires_in}` |
+| `POST` | `/doctor/secretaria/hub-token` | mint the tenant-scoped secretarIA **hub token** (§12.2). Gated on the clinic HAVING secretarIA (TASK-093: paid for it at least once, whatever the payment now — `services/secretaria_access.py`; only chosen at signup and never paid = no): `403 secretaria_not_entitled` for a clinic without secretarIA (PreCheck only, or nothing). Before TASK-093: status active/trialing AND secretaria enabled. `200 {hub_token, token_type, expires_in}` |
 
 ### 12.1 brain-api → secretaria internal data connection (service-to-service)
 
@@ -1213,6 +1223,20 @@ token via `core/subscription.py::verify_subscription_token`. That seam is now RE
    hub within secretarIA's short positive-cache TTL (`SUBSCRIPTION_CACHE_TTL_SECONDS`,
    default 60s). secretarIA FAILS CLOSED on any error/unconfigured mesh.
 
+   **TASK-093 (2026-11-24, local, supersedes the `active` rule above):** `active` no
+   longer depends on the payment. It requires: valid signature/expiry/scope, a live
+   non-revoked actor of this tenant on the token's credential version, and a clinic that
+   HAS secretarIA — paid for it at least once — whatever its payment now (only chosen at
+   signup and never paid = no, review H2 2026-11-25)
+   (`services/secretaria_access.py`). A clinic without secretarIA (PreCheck only, or
+   nothing) stays `active:false` (and the mint stays `403 secretaria_not_entitled`). The
+   answer gains the additive `payment_state`: `paid|overdue|canceled|never_paid`, `null`
+   when the token or its user is refused (a valid session of a clinic without secretarIA
+   still carries it). Whether the secretary answers PATIENTS is the separate summary
+   `GET /internal/tenants/{id}/entitlements` (unchanged). An older secretarIA ignores
+   `payment_state` and opens the hub on `active` — risk accepted by the owner, see
+   `docs/CHECKPOINT_pagamento_sem_bloqueio_portal.md`.
+
    `agenda_scope` (2026-10-09, owner decision A) is read LIVE from the user named by
    the token's `act` claim (`services/hub_scope.py`): `"clinic"` for a secretary,
    a manager, a doctor with `is_owner`/`is_manager`, and the legacy `tenant_owner`;
@@ -1239,7 +1263,7 @@ accepts `SECRETARIA_API_KEY_PREVIOUS` during rotation):
 
 | method | path | notes |
 |---|---|---|
-| `POST` | `/internal/secretaria/hub-token/verify` | introspection above. Always `200` for an authenticated service caller — refusal is `active:false`, not an HTTP error. Answer also carries `professional_id`, `agenda_scope`, `role`, `is_owner` and `is_manager` (see §12.2 step 3). |
+| `POST` | `/internal/secretaria/hub-token/verify` | introspection above. Always `200` for an authenticated service caller — refusal is `active:false`, not an HTTP error. Answer also carries `professional_id`, `agenda_scope`, `role`, `is_owner`, `is_manager` and (TASK-093) `payment_state` (see §12.2 step 3). |
 | `GET` | `/internal/tenants/{tenant_id}/entitlements` | entitlement summary `{tenant_id, status, active, secretaria_enabled, plan, secretaria_tier, addons, limits}` — the gate data secretarIA's plugin registry consumes (same `is_entitled` semantics, §3.2) |
 | `POST` | `/internal/usage-events` | metering leg only (`stripe-billing-entitlements`; NO Stripe call — meter forwarding is a later billing round). Body `{tenant_id, feature, amount, event_id}` — `feature` must be a catalog `LIMIT_KEYS` id (422 otherwise), `amount` `1..10000`, `event_id` is the CALLER's own idempotency key (e.g. `"reminder:24h:<appointment_id>"`). Inserts a `usage_events` row (§6.3d) AND increments `entitlements.usage[feature]` in ONE transaction (upserts the entitlement row if missing). Always `200 {recorded: bool}` — `false` means `event_id` was already applied (replay), no double-count, never an HTTP error |
 | `POST` | `/internal/precheck-handoff` | secretarIA → brain-api → PreCheck patient handoff (§12.3). Body `{tenant_id}` + **exactly one** handle: `phone_number` (digits only, `8..15`) **or** `external_id` (UUID, the Portal patient's `MessagePatient.id` — TASK-003 §5.1); both or neither → `422`. Plus the OPTIONAL booking context `patient_name?` / `booked_service?` (both `str|null`, ≤255 chars — FEAT 38). Entitlement-gated: `403 precheck_not_entitled` unless status active/trialing AND `precheck_enabled`. `phone_number` forwards to PreCheck (full status matrix in §12.3); `external_id` opens the Portal patient's session through PreCheck's `/internal/brain-message/open` — **see §12.3.2**; **off by default since 2026-10-19** (`PORTAL_PRECHECK_HANDOFF_ENABLED=false` → `403 precheck_portal_handoff_disabled`, nothing sent upstream). No DB write |
@@ -1295,8 +1319,10 @@ the tenant's local `entitlements` row (`services/entitlements.py::resolve_entitl
 same resolution as every other gate in this file) must have `status` in
 `active`/`trialing` **AND** `precheck_enabled = true`. Anything else — no row, wrong
 status, or the product flag off — is `403 {"detail": "precheck_not_entitled"}`. This
-mirrors the `secretaria_not_entitled` gate on `POST /doctor/secretaria/hub-token` (§12
-table) but for the PreCheck product flag instead of secretarIA's.
+mirrors the pre-TASK-093 `secretaria_not_entitled` gate on `POST /doctor/secretaria/hub-token`
+(§12 table) but for the PreCheck product flag instead of secretarIA's. (TASK-093 relaxed only
+the hub-token mint to "the clinic has secretarIA, whatever the payment"; this PreCheck gate
+is unchanged.)
 
 **Outbound (brain-api → PreCheck, `services/precheck_handoff.py`):** only reached once
 entitled. `PRECHECK_BASE_URL` or `PRECHECK_INTERNAL_TOKEN` empty ⇒ `503
@@ -1484,7 +1510,7 @@ form-encoded; the `stripe` SDK is used solely for webhook signature verification
 | event | effect on the tenant's `entitlements` row |
 |---|---|
 | `checkout.session.completed` | link `stripe_customer_id` + `stripe_subscription_id` (tenant from `metadata.tenant_id`/`client_reference_id`). Plan/status recompute rides the sibling `customer.subscription.*` events |
-| `customer.subscription.created` / `.updated` | **full recompute**: items' price ids → catalog ids (one plan + N add-ons; add-on `quantity` scales its additive limit grants); `compute_entitlement_state` writes plan, products, full-keyset `addons`/`limits`; Stripe status maps `active/trialing/past_due/canceled` → same, anything else → `inactive` (fail closed); `period_start/end` from `current_period_*`. Unknown price ids are logged + ignored; a subscription with NO recognized plan updates status/period only (never guesses a plan) |
+| `customer.subscription.created` / `.updated` | **full recompute**: items' price ids → catalog ids (one plan + N add-ons; add-on `quantity` scales its additive limit grants); `compute_entitlement_state` writes plan, products, full-keyset `addons`/`limits`; Stripe status maps `active/trialing/past_due/canceled/unpaid` → same (`unpaid` since TASK-093; not live), anything else → `inactive` (fail closed); `period_start/end` from `current_period_*`. Unknown price ids are logged + ignored; a subscription with NO recognized plan updates status/period only (never guesses a plan) |
 | `customer.subscription.deleted` | `status=canceled`, **both product flags off** (billing-managed access ends with the subscription; admin PATCH can manually re-enable) |
 | `customer.subscription.trial_will_end` | after a row-locked re-read + a LIVE `GET /v1/subscriptions/{id}` verify, schedules a Stripe `cancel_at` (using the LIVE `trial_end`) for a secretarIA-bearing subscription still genuinely trialing that never activated, stamping `cancel_scheduled_at`; no-op once hardened/already scheduled/plan doesn't enable secretarIA/not still trialing locally OR live (§13.6) |
 | `invoice.payment_failed` | `status=past_due` (tenant resolved by `customer` id) |

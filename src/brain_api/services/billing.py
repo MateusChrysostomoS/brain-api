@@ -80,17 +80,22 @@ from brain_api.models import (
     Tenant,
 )
 from brain_api.services import catalog, precheck_billing
+from brain_api.services.payment_state import payment_state_for
 
 logger = get_logger(__name__)
 
 # Stripe subscription statuses -> our entitlement statuses. Anything unknown or
-# not-yet-paid (incomplete / incomplete_expired / paused / unpaid) maps to "inactive"
-# so gates fail closed.
+# not-yet-paid (incomplete / incomplete_expired / paused) maps to "inactive" so gates fail
+# closed. `unpaid` (Stripe gave up retrying a subscription that WAS paying) keeps its own
+# value since TASK-093 (owner, 2026-11-24) so the clinic reads `overdue`, not "never paid"
+# (services/payment_state.py). It is NOT live: the gates stay closed and the flags go off
+# exactly as they did under "inactive".
 _STATUS_MAP = {
     "active": "active",
     "trialing": "trialing",
     "past_due": "past_due",
     "canceled": "canceled",
+    "unpaid": "unpaid",
 }
 
 
@@ -1737,7 +1742,7 @@ def _resolve_status(*, live: bool, deleted: bool, sub_status: str, has_manual: b
         return "active"  # a manual product is still switched on: the row stays usable
     if deleted or sub_status == "canceled":
         return "canceled"
-    return sub_status  # "inactive" (incomplete/unpaid/paused...): fail closed, as before
+    return sub_status  # "unpaid" / "inactive" (incomplete/paused...): fail closed, as before
 
 
 def _manual_secretaria_plan(ent: Entitlement) -> str:
@@ -2348,10 +2353,20 @@ async def apply_stripe_event(
         "customer.subscription.created",
         "customer.subscription.updated",
         "customer.subscription.deleted",
+        # TASK-093: the invoice events change `status` too, and Stripe sends
+        # `invoice.payment_failed` together with `customer.subscription.updated`; both must
+        # read the state under the same row lock or both would see the change as theirs
+        # and mail the gestores twice (FOR UPDATE: real lock on Postgres, no-op on SQLite).
+        "invoice.payment_failed",
+        "invoice.paid",
     ):
         ent = await session.get(
             Entitlement, ent.tenant_id, with_for_update=True, populate_existing=True
         )
+
+    # TASK-093: the payment state BEFORE this event — the gestores are mailed once per
+    # CHANGE into overdue/canceled, never per (re)delivery (see the end of this function).
+    payment_before = payment_state_for(ent.status, ent.secretaria_enabled)
 
     if event_type == "checkout.session.completed":
         metadata = obj.get("metadata") or {}
@@ -2497,8 +2512,13 @@ async def apply_stripe_event(
         if ent.status == "past_due":
             ent.status = "active"
 
+    payment_after = payment_state_for(ent.status, ent.secretaria_enabled)
+    tenant_id = ent.tenant_id
     await session.commit()
-    logger.info("stripe_event_applied", event_type=event_type, tenant_id=str(ent.tenant_id))
+    logger.info("stripe_event_applied", event_type=event_type, tenant_id=str(tenant_id))
+
+    if payment_after != payment_before and payment_after in ("overdue", "canceled"):
+        await _notify_payment_problem(session, tenant_id, payment_after)
 
     if event_type in ("customer.subscription.created", "customer.subscription.updated"):
         # Uma troca de plano pode LIGAR um produto que o signup não tinha (só-PreCheck ->
@@ -2508,6 +2528,21 @@ async def apply_stripe_event(
 
         await onboarding_sync.ensure_products_provisioned(session, ent.tenant_id)
     return True
+
+
+async def _notify_payment_problem(session: AsyncSession, tenant_id: UUID, state: str) -> None:
+    """Mail the clinic's gestores (TASK-093, `services/payment_notices.py`). Post-commit and
+    guarded: a mail or DB problem here must never fail the webhook (the state is already
+    saved and Stripe would only redeliver an event we now deduplicate). Local import:
+    payment_notices -> team -> onboarding_sync -> billing would cycle at module level."""
+    from brain_api.services import payment_notices
+
+    try:
+        await payment_notices.notify_managers_payment_problem(session, tenant_id, state)
+    except Exception as exc:  # noqa: BLE001 — never fail the webhook on a notice
+        logger.warning(
+            "payment_attention_failed", tenant_id=str(tenant_id), error_type=type(exc).__name__
+        )
 
 
 # --- Charge hardening (CONTRACT_onboarding_v1.md §8/§9; onboarding round) -----------------

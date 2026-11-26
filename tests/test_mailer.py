@@ -30,6 +30,16 @@ CALLER_VARIABLES = {
         "link": "https://brain.example.com/convite?token=abc",
     },
     "patient_access_otp": {"code": "654321", "ttl_minutes": 10},
+    # TASK-093 — services/payment_notices.py: clinic name + billing link, nothing else.
+    "payment_attention": {
+        "clinic_name": "Clínica X",
+        "link": "https://brain.example.com/app/billing",
+    },
+    # TASK-093 follow-up — the same notice for a PreCheck-only clinic.
+    "payment_attention_precheck": {
+        "clinic_name": "Clínica X",
+        "link": "https://brain.example.com/app/billing",
+    },
 }
 
 

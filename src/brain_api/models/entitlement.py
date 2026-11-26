@@ -57,7 +57,7 @@ class Entitlement(Base):
     manual_products: Mapped[list] = mapped_column(JSON, server_default=text("'[]'"), default=list)
     status: Mapped[str] = mapped_column(
         String(32), server_default="inactive", default="inactive"
-    )  # active | trialing | past_due | canceled | inactive
+    )  # active | trialing | past_due | unpaid | canceled | inactive
 
     # --- Scaffolds (MVP: empty; future billing recompute fills these) ---
     addons: Mapped[dict] = mapped_column(JSON, server_default=text("'{}'"), default=dict)

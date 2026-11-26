@@ -243,6 +243,8 @@ async def test_a_refused_token_is_still_a_200_with_own(client, pair_key):
             "role": None,
             "is_owner": None,
             "is_manager": None,
+            # TASK-093: no payment state for a refused token.
+            "payment_state": None,
         }
 
 
@@ -260,8 +262,16 @@ async def test_professional_id_comes_from_actor_current_link(client, pair_key):
     )
 
 
-@pytest.mark.parametrize("status", ["canceled", "inactive"])
-async def test_inactive_entitlement_is_own_even_for_an_owner(client, pair_key, status):
+@pytest.mark.parametrize(
+    ("status", "payment_state"), [("canceled", "canceled"), ("inactive", "never_paid")]
+)
+async def test_unpaid_secretaria_clinic_keeps_the_owners_scope(
+    client, pair_key, status, payment_state
+):
+    """TASK-093: a secretarIA clinic whose payment is not in order keeps a live hub session
+    (the doctor configures; the secretary stays silent elsewhere), so the owner keeps the
+    clinic-wide scope and the payment travels in `payment_state`. Before TASK-093 this
+    session was refused (`active=false`, "own")."""
     admin, ids = await _clinics(client)
     actor = await _owner_a_id(client, admin)
     professional_id = str(uuid4())
@@ -275,15 +285,33 @@ async def test_inactive_entitlement_is_own_even_for_an_owner(client, pair_key, s
     body = await _verify(client, ids[CLINIC_A], actor, professional_id=professional_id)
 
     assert body == {
-        "active": False,
+        "active": True,
         "tenant_id": ids[CLINIC_A],
         "professional_id": str(OWNER_A_PROFESSIONAL_ID),
-        "agenda_scope": "own",
+        "agenda_scope": "clinic",
         # TASK-020 role claims ride along (null: these tokens carry none).
         "role": None,
         "is_owner": None,
         "is_manager": None,
+        "payment_state": payment_state,
     }
+
+
+async def test_clinic_without_secretaria_is_own_even_for_an_owner(client, pair_key):
+    """A session refused because the clinic has no secretarIA (PreCheck only) still answers
+    "own" whatever the user's role — the pre-TASK-093 guarantee for refused sessions."""
+    admin, ids = await _clinics(client)
+    actor = await _owner_a_id(client, admin)
+    changed = await client.patch(
+        f"/admin/tenants/{ids[CLINIC_A]}/entitlements",
+        headers=_bearer(admin),
+        json={"plan": "precheck_basic", "status": "active"},
+    )
+    assert changed.status_code == 200, changed.text
+
+    body = await _verify(client, ids[CLINIC_A], actor)
+
+    assert (body["active"], body["agenda_scope"]) == (False, "own")
 
 
 async def test_secretaria_disabled_is_own_even_for_an_owner(client, pair_key):

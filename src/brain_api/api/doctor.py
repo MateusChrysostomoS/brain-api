@@ -30,7 +30,8 @@ from brain_api.core.security import create_hub_token
 from brain_api.schemas.doctor import AnamnesisStatusIn, DoctorMeOut, DoctorMeUpdateIn, HubTokenOut
 from brain_api.services import precheck_client, secretaria_internal
 from brain_api.services.doctor import get_doctor_me, update_doctor_me
-from brain_api.services.entitlements import ACTIVE_STATUSES, resolve_entitlement
+from brain_api.services.entitlements import resolve_entitlement
+from brain_api.services.secretaria_access import secretaria_access
 
 logger = get_logger(__name__)
 
@@ -111,18 +112,21 @@ async def secretaria_hub_token(
     """Mint the tenant-scoped, purpose-scoped token the portal presents to secretarIA's
     doctor hub (NOT the doctor's own JWT — no user JWT ever reaches secretarIA).
 
-    Entitlement-gated like the PreCheck SSO mint: the tenant must be active/trialing
-    AND have secretaria enabled, else 403 `secretaria_not_entitled`. The gate is
-    re-checked LIVE on every hub request anyway (secretarIA introspects the token via
-    /internal/secretaria/hub-token/verify), so a cancellation mid-session locks the hub
-    within one request. The minted token is never logged.
+    Gated on the clinic HAVING secretarIA, not on its payment (TASK-093, owner decision:
+    a doctor whose payment is overdue, canceled or never started keeps entering and
+    configuring; the secretary stays silent through the separate reply gate secretarIA's
+    workers read). A clinic without secretarIA — PreCheck only, bought or chosen at
+    signup, or nothing — still gets 403 `secretaria_not_entitled`
+    (`services/secretaria_access.py`). The rule is re-checked LIVE on every hub request
+    (secretarIA introspects the token via /internal/secretaria/hub-token/verify), which
+    also reports the payment state. The minted token is never logged.
 
     The token carries the caller's `role`/`is_owner`/`is_manager` (TASK-020) so secretarIA
     can refuse manager-only actions server-side. A platform `admin` never gets here
     (`require_doctor` -> 403), so no hub token ever carries `role=admin` from this route.
     """
     ent = await resolve_entitlement(session, principal.tenant_id)
-    if ent.status not in ACTIVE_STATUSES or not ent.products.secretaria:
+    if not await secretaria_access(session, principal.tenant_id, ent):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "secretaria_not_entitled")
     token = create_hub_token(
         tenant_id=str(principal.tenant_id),

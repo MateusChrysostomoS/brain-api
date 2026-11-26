@@ -19,7 +19,7 @@ row (stripe-billing-entitlements: never from a token, never from Stripe).
 import secrets
 from datetime import UTC, datetime
 from typing import Annotated, Any
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response, Security, status
 from fastapi.security import APIKeyHeader
@@ -43,6 +43,8 @@ from brain_api.schemas.internal import (
     InternalProfessionalEmailOut,
     InternalProfessionalEmailsOut,
     InternalStaffRolesOut,
+    InternalWhatsAppConnectedIn,
+    InternalWhatsAppConnectedOut,
     PrecheckHandoffIn,
     PrecheckHandoffOut,
     StaffDeliveryUpdate,
@@ -644,3 +646,52 @@ async def post_onboarding_event(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "tenant_not_found")
     applied = await onboarding_sync.apply_onboarding_event(session, tenant, payload)
     return InternalOnboardingEventOut(applied=applied)
+
+
+# --- WhatsApp connected by the secretarIA backend (TASK-093 Plano 3) ----------------------
+
+# Namespace for brain-api's own `signup_attempts.id` derived from the secretarIA's attempt id:
+# the same (tenant, attempt) always maps to the same row, so a resend is a replay.
+_SECRETARIA_WHATSAPP_ATTEMPT_NS = UUID("6f0b3c2e-9a4d-4e7b-8c1f-2d5a7e9b0c34")
+
+
+def secretaria_whatsapp_attempt_uuid(tenant_id: UUID, attempt_id: str) -> UUID:
+    """brain-api's `signup_attempts.id` for one secretarIA WhatsApp attempt (deterministic)."""
+    return uuid5(_SECRETARIA_WHATSAPP_ATTEMPT_NS, f"{tenant_id}:{attempt_id}")
+
+
+@router.post(
+    "/tenants/{tenant_id}/whatsapp-connected",
+    response_model=InternalWhatsAppConnectedOut,
+    summary="The secretarIA connected this clinic's WhatsApp (internal)",
+    responses={**_INTERNAL_RESPONSES, 404: {"description": "Unknown tenant."}},
+)
+async def whatsapp_connected(
+    tenant_id: Annotated[UUID, Path(description="Tenant UUID.")],
+    payload: InternalWhatsAppConnectedIn,
+    session: AsyncSession = Depends(get_session),
+) -> InternalWhatsAppConnectedOut:
+    """Run brain-api's "became connected" logic for a connection the secretarIA made itself.
+
+    The SAME function the doctor's `POST /doctor/onboarding/attempts` runs
+    (`onboarding_sync.mark_whatsapp_connected`): 'conectado', the `harden_charge` hook, the
+    connection_success email, the config-status pull. Idempotent on (tenant, attempt_id): a
+    resend (the secretarIA retries until it gets a 200) fires nothing again.
+    """
+    tenant = await session.get(Tenant, tenant_id)
+    if tenant is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "tenant_not_found")
+    _row, is_new = await onboarding_sync.mark_whatsapp_connected(
+        session,
+        tenant,
+        attempt_id=secretaria_whatsapp_attempt_uuid(tenant_id, payload.attempt_id),
+    )
+    logger.info(
+        "internal_whatsapp_connected",
+        tenant_id=str(tenant_id),
+        replayed=not is_new,
+        onboarding_state=tenant.onboarding_state,
+    )
+    return InternalWhatsAppConnectedOut(
+        onboarding_state=tenant.onboarding_state, replayed=not is_new
+    )

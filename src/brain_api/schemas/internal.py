@@ -281,6 +281,28 @@ class InternalOnboardingEventOut(BaseModel):
     applied: bool
 
 
+class InternalWhatsAppConnectedIn(BaseModel):
+    """`POST /internal/tenants/{tenant_id}/whatsapp-connected` body (TASK-093 Plano 3).
+
+    The secretarIA connected the clinic's WhatsApp itself; `attempt_id` is ITS attempt id
+    (the idempotency key - brain-api derives its own `signup_attempts` id from it). The ids
+    are informational only: the number/token live in the secretarIA, never here.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    attempt_id: str = Field(min_length=1, max_length=64)
+    phone_number_id: str = Field(min_length=1, max_length=64)
+    waba_id: str | None = Field(default=None, max_length=64)
+
+
+class InternalWhatsAppConnectedOut(BaseModel):
+    """`replayed=True`: this attempt was already recorded - nothing fired again."""
+
+    onboarding_state: str
+    replayed: bool
+
+
 class InternalProfessionalEmailOut(BaseModel):
     """One professional's contact address, as secretarIA needs to reach them.
 

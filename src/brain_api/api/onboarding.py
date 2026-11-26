@@ -306,36 +306,13 @@ async def post_attempt(
             blocker_reason=tenant.blocker_reason,
         )
 
-    # Only a successful secretaria connection ever reaches record_attempt(result="pass").
-    row, is_new = await onboarding.record_attempt(
-        session,
-        tenant,
-        attempt_id=payload.attempt_id,
-        source=onboarding.ATTEMPT_SOURCE_USER,
-        result=onboarding.ATTEMPT_RESULT_PASS,
-        blocker_reason=tenant.blocker_reason,
-        error_code=None,
-        day_offset=None,
+    # Only a successful secretaria connection ever reaches the 'pass' record. Everything that
+    # follows "became connected" ('conectado', the harden_charge hook anchoring the billing
+    # cycle at the Meta acceptance, the connection_success email, the config-status pull)
+    # lives in ONE function, shared with the secretarIA's internal notification (TASK-093).
+    row, is_new = await onboarding_sync.mark_whatsapp_connected(
+        session, tenant, attempt_id=payload.attempt_id
     )
-    await session.commit()
-
-    if tenant.onboarding_state == onboarding.STATE_CONECTADO:
-        # Task 2 (test-window reframe): the Stripe trial exists to cover the Meta/WABA
-        # acceptance test window, not general onboarding friction — a tenant reaching
-        # 'conectado' has cleared that bar, so the billing cycle anchors HERE rather than
-        # waiting for 'ativo'. Same call `onboarding_sync.refresh_config_status` makes
-        # later at its own 'ativo' transition; `harden_charge` is idempotent
-        # (`charge_hardened_at` guard), so the two can never double-charge.
-        await billing.harden_charge(session, tenant)
-
-    owner = await onboarding_sync.get_owner(session, tenant.id)
-    if owner is not None:
-        # Fire-and-forget: send_notification_email never raises and its result is not
-        # awaited-into-a-decision here (CONTRACT_onboarding_v1.md scope C).
-        await secretaria_provisioning.send_notification_email(
-            owner.email, "connection_success", {"clinic_name": tenant.clinic_name}
-        )
-    await onboarding_sync.refresh_config_status(session, tenant)
 
     return AttemptOut(
         attempt_id=row.id,

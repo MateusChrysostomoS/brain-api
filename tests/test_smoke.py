@@ -8,9 +8,9 @@ honeypot). Asserts the never-leak rule (no password_hash in /auth/me).
 
 from uuid import UUID
 
+import jwt
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from jose import jwt
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -301,7 +301,7 @@ async def test_demo_request_honeypot_drops_silently(client):
 def _decode_like_precheck(token: str) -> dict:
     """Validate the token EXACTLY as PreCheck does — not a mock.
 
-    Mirrors PreCheck `app/core/security.py: decode_token` (the same jose call, the same
+    Mirrors PreCheck `app/core/security.py: decode_token` (the same PyJWT call, the same
     pinned HS256) and `app/core/deps.py` (`User.id == int(payload["sub"])`). It uses the
     shared SECRET_KEY from settings — the mesh-secret contract both services rely on. If
     this decode succeeds and the sub maps to the linked id, PreCheck's real auth accepts it.

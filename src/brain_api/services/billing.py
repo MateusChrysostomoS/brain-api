@@ -63,9 +63,8 @@ from typing import Any, NoReturn
 from uuid import UUID
 
 import httpx
+import jwt
 from fastapi import HTTPException, status
-from jose import JWTError, jwt
-from jose.exceptions import ExpiredSignatureError
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -881,9 +880,9 @@ def _issue_quote(
 def _read_quote(tenant_id: UUID, pre: AddProductPreflight, req: AddProductRequest) -> dict:
     try:
         claims = jwt.decode(req.quote_token, _quote_signing_key(), algorithms=["HS256"])
-    except ExpiredSignatureError as exc:
+    except jwt.ExpiredSignatureError as exc:
         raise HTTPException(422, "preview_quote_expired") from exc
-    except JWTError as exc:
+    except jwt.PyJWTError as exc:
         raise HTTPException(422, "preview_quote_invalid") from exc
     date = claims.get("proration_date")
     if (

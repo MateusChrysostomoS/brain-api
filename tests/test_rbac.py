@@ -19,9 +19,9 @@ import pathlib
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+import jwt as pyjwt
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from jose import jwt as jose_jwt
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
@@ -599,7 +599,7 @@ async def test_legacy_tenant_owner_token_passes_doctor_and_owner_gates(client):
         "role": "tenant_owner",  # LEGACY role string, no is_owner/is_manager claims at all
         "exp": datetime.now(UTC) + timedelta(minutes=5),
     }
-    legacy_token = jose_jwt.encode(legacy_claims, settings.SECRET_KEY, algorithm="HS256")
+    legacy_token = pyjwt.encode(legacy_claims, settings.SECRET_KEY, algorithm="HS256")
 
     doctor_resp = await client.get("/doctor/me", headers=_bearer(legacy_token))
     assert doctor_resp.status_code == 200, doctor_resp.text
@@ -619,7 +619,7 @@ async def test_legacy_tenant_staff_unknown_user_is_rejected(client):
         "role": "tenant_staff",
         "exp": datetime.now(UTC) + timedelta(minutes=5),
     }
-    legacy_token = jose_jwt.encode(legacy_claims, settings.SECRET_KEY, algorithm="HS256")
+    legacy_token = pyjwt.encode(legacy_claims, settings.SECRET_KEY, algorithm="HS256")
 
     pause_resp = await client.post(
         "/doctor/onboarding/pause", headers=_bearer(legacy_token), json={"retries": True}

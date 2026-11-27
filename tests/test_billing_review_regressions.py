@@ -236,7 +236,7 @@ async def test_quote_is_scoped_and_pins_identical_update_payload_across_retries(
 
 @pytest.mark.parametrize("kind", ["tampered", "expired", "tenant", "selection"])
 async def test_bad_quote_never_mutates_stripe(db_session, monkeypatch, kind):
-    from jose import jwt
+    import jwt
 
     ent = await make_clinic(db_session, "secretaria_basico", None)
     stripe = FakeStripe(live=make_sub(*SEC_PRICES), preview=invoice()).install(monkeypatch)
@@ -249,7 +249,7 @@ async def test_bad_quote_never_mutates_stripe(db_session, monkeypatch, kind):
     if kind == "tampered":
         token = token[:-3] + "xyz"
     else:
-        claims = jwt.get_unverified_claims(token)
+        claims = jwt.decode(token, options={"verify_signature": False})
         claims[{"expired": "exp", "tenant": "tenant", "selection": "plan"}[kind]] = {
             "expired": 1,
             "tenant": str(uuid4()),

@@ -17,7 +17,7 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from jose import JWTError, jwt
+import jwt
 from passlib.context import CryptContext
 
 from brain_api.config import get_settings
@@ -41,7 +41,7 @@ def decode_staff_token(token: str, scope: str, *, allow_legacy: bool = False) ->
             continue
         try:
             claims = jwt.decode(token, staff_token_key(scope, secret), algorithms=[ALGORITHM])
-        except JWTError:
+        except jwt.PyJWTError:
             continue
         if claims.get("scope") == scope:
             return claims
@@ -120,7 +120,7 @@ def create_access_token(
 def create_precheck_token(precheck_user_id: int) -> str:
     """Mint a token that PreCheck's OWN auth will accept (the SSO handoff).
 
-    PreCheck validates with `jose.jwt.decode(token, SECRET_KEY, algorithms=["HS256"])`
+    PreCheck validates with `jwt.decode(token, SECRET_KEY, algorithms=["HS256"])` (PyJWT)
     and then does `User.id == int(payload["sub"])` (see PreCheck `app/core/security.py`
     + `app/core/deps.py`). So the token must:
 
@@ -158,7 +158,7 @@ def decode_token(token: str) -> dict[str, Any] | None:
             continue
         try:
             return jwt.decode(token, key, algorithms=[ALGORITHM])
-        except JWTError:
+        except jwt.PyJWTError:
             continue
     return None
 

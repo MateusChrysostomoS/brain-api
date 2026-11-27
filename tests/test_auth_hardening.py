@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
-from jose import jwt as jose_jwt
+import jwt as pyjwt
 
 import brain_api.api.auth as auth_api
 import brain_api.api.internal as internal_api
@@ -336,8 +336,8 @@ async def test_secret_key_previous_rotation(monkeypatch):
         "role": "tenant_owner",
         "exp": datetime.now(UTC) + timedelta(minutes=5),
     }
-    token_current = jose_jwt.encode(claims, current_secret, algorithm="HS256")
-    token_old = jose_jwt.encode(claims, old_secret, algorithm="HS256")
+    token_current = pyjwt.encode(claims, current_secret, algorithm="HS256")
+    token_old = pyjwt.encode(claims, old_secret, algorithm="HS256")
 
     monkeypatch.setattr(
         security,
@@ -426,7 +426,7 @@ def test_principal_treats_invalid_professional_id_claim_as_none():
         "professional_id": "not-a-uuid",
         "exp": datetime.now(UTC) + timedelta(minutes=5),
     }
-    token = jose_jwt.encode(claims, settings.SECRET_KEY, algorithm="HS256")
+    token = pyjwt.encode(claims, settings.SECRET_KEY, algorithm="HS256")
     principal = get_current_principal(f"Bearer {token}")
     assert principal.professional_id is None
     assert principal.role == "tenant_owner"  # the rest of the token is still valid
@@ -561,7 +561,7 @@ async def test_internal_hub_token_verify_invalid_professional_id_claim_is_safe(c
         "professional_id": "not-a-uuid",
         "exp": datetime.now(UTC) + timedelta(minutes=5),
     }
-    token = jose_jwt.encode(claims, settings.SECRET_KEY, algorithm="HS256")
+    token = pyjwt.encode(claims, settings.SECRET_KEY, algorithm="HS256")
 
     resp = await client.post(
         "/internal/secretaria/hub-token/verify",

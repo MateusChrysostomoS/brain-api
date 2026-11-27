@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
-from jose import jwt as jose_jwt
+import jwt as pyjwt
 
 from brain_api.config import get_settings
 from brain_api.core.security import ALGORITHM, HUB_TOKEN_SCOPE, create_hub_token
@@ -62,7 +62,7 @@ def forge_hub_token(
     claims.update(overrides or {})
     for key in drop:
         claims.pop(key, None)
-    return jose_jwt.encode(claims, secret or get_settings().SECRET_KEY, algorithm=ALGORITHM)
+    return pyjwt.encode(claims, secret or get_settings().SECRET_KEY, algorithm=ALGORITHM)
 
 
 def tamper_hub_token(token: str, **claim_changes: Any) -> str:

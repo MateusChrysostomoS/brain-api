@@ -206,7 +206,12 @@ async def request_pending_otp_internal(
     if not _pending_otp_request_limiter.allow(str(pending.id)):
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests")
 
-    code = await patient_access.issue_pending_otp(session, pending)
+    try:
+        code = await patient_access.issue_pending_otp(session, pending)
+    except patient_access.OtpThrottled:
+        # TASK-098: the ADDRESS spent its persisted budget, whichever visit asked — the 429
+        # secretarIA already handles for the per-visit bucket above.
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests") from None
     if code is None:  # state changed between lookup and issue
         raise HTTPException(status.HTTP_404_NOT_FOUND, "pending_session_not_found")
     queued = await mailer.send_email(
@@ -292,7 +297,10 @@ async def verify_pending_otp_internal(
     if not _pending_otp_verify_limiter.allow(str(pending.id)):
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests")
     address = pending.email
-    verified = await patient_access.verify_pending_identity(session, pending, payload.code)
+    try:
+        verified = await patient_access.verify_pending_identity(session, pending, payload.code)
+    except patient_access.OtpThrottled:
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests") from None
     if verified is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid_or_expired_code")
     return await _verified_out(session, address)

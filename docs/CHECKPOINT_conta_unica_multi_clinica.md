@@ -231,6 +231,13 @@ um endereço-alvo, se os baldes por IP forem contornados: 3 desafios/min × 5 te
 palpites/min ≈ 21.600/dia num espaço de 10⁶ ≈ **2% ao dia**. Mitigações baratas estão no §10, para o
 dono decidir.
 
+> **REVOGADO em 2026-11-27 (TASK-098, achado S2-01 da auditoria TASK-095).** Esta aceitação de risco não
+> vale mais. Agora há teto POR ENDEREÇO, persistido no banco, que não zera com código novo nem com
+> restart: 5 códigos/h e 10/dia; 10 palpites errados/h e 20/dia somando todos os códigos (o acerto zera
+> só os errados). Vale em todas as pernas (`request-otp`, `verify-otp`, `pending/*`, `/internal/…
+> /pending-otp/request|verify`). Teto contra um endereço-alvo: 20 palpites/dia em 10⁶ ≈ **0,002% ao
+> dia**. Detalhes: `docs/CHECKPOINT_TASK098_tetos_seguranca.md`.
+
 ## §8 — Riscos residuais de desenho (não são bugs; decisões em aberto para o dono)
 
 1. **E-mail compartilhado ou reatribuído**: a confirmação registra a escolha e evita vínculo acidental,
@@ -288,6 +295,7 @@ com outro tenant (agora com `sid` real) e o logout antigo (o `access_token` tamb
 - **Ordem**: brain-api primeiro — o corpo só ganhou campos, e o portal atual os ignora (tokens
   pré-deploy → 401 → novo código). Depois o frontend (`PROMPT_…_FRONTEND.md`, já com o adendo de
   contrato). Commit é decisão do dono; `git add` só com caminhos explícitos (sessões paralelas).
+- (a) e (b) abaixo foram FEITOS na TASK-098 (`docs/CHECKPOINT_TASK098_tetos_seguranca.md`).
 - **Fora do escopo, recomendado**: (a) `client_ip` confiável (hop fixo da direita ou header do proxy
   externo) para TODOS os limitadores; (b) orçamento diário de falhas de OTP por endereço; (c) aviso por
   e-mail no primeiro vínculo (template novo na secretarIA); (d) rota de desvincular; (e) índice em

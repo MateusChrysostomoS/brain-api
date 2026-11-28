@@ -48,6 +48,7 @@ from brain_api.config import get_settings
 from brain_api.core.email_mask import mask_email
 from brain_api.core.invite_codes import parse_invite
 from brain_api.core.logging import get_logger
+from brain_api.core.ratelimit import PersistentWindowLimiter
 from brain_api.core.security import generate_refresh_token, hash_refresh_token
 from brain_api.models import Tenant
 from brain_api.models.patient_access import (
@@ -117,6 +118,31 @@ async def channel_open_tenant(session: AsyncSession, tenant_id: UUID) -> Tenant 
 # --- The code: it opens the ACCOUNT ------------------------------------------------------
 
 
+class OtpThrottled(Exception):
+    """The address spent its persisted code budget (TASK-098). Raised by `issue_account_otp`
+    and `verify_account_otp` — the one choke point every leg goes through. Public routes
+    answer it exactly as they answer success/wrong code (nothing about the address leaks);
+    the internal secretarIA leg answers 429."""
+
+
+# Persisted per-ADDRESS ceilings (core/ratelimit.py). Keyed by the normalized address, stored
+# hashed; they are NOT reset by re-issuing a code, unlike the per-challenge `attempts`.
+_issue_ceiling = PersistentWindowLimiter(
+    "patient_otp_issue",
+    lambda: (
+        get_settings().PATIENT_OTP_ISSUE_MAX_PER_HOUR,
+        get_settings().PATIENT_OTP_ISSUE_MAX_PER_DAY,
+    ),
+)
+_fail_ceiling = PersistentWindowLimiter(
+    "patient_otp_fail",
+    lambda: (
+        get_settings().PATIENT_OTP_FAIL_MAX_PER_HOUR,
+        get_settings().PATIENT_OTP_FAIL_MAX_PER_DAY,
+    ),
+)
+
+
 async def issue_account_otp(session: AsyncSession, email: str) -> str:
     """Mint a code for the address, persisting only its hash; return the RAW code to e-mail.
 
@@ -126,6 +152,11 @@ async def issue_account_otp(session: AsyncSession, email: str) -> str:
     old one taught nothing about it. No account is created here; only a verified code does.
     """
     address = normalize_email(email)
+    if not await _issue_ceiling.spend(session, address):
+        # TASK-098: the per-address budget survives re-issues and restarts. No challenge is
+        # written, so the code already in the inbox (if any) stays the live one.
+        logger.info("patient_otp_issue_throttled")
+        raise OtpThrottled
     code = generate_otp_code()
     fresh = {
         "code_hash": _hash_code(code),
@@ -167,6 +198,13 @@ async def verify_account_otp(session: AsyncSession, email: str, code: str) -> bo
         return False
     challenge_id, expected = challenge.id, challenge.code_hash
 
+    # TASK-098: the guess is spent against the ADDRESS too, before the comparison, so a fresh
+    # code (which resets `attempts`) buys no fresh guesses. Over the ceiling, even the right
+    # code is refused — that is what makes the bound a bound.
+    if not await _fail_ceiling.spend(session, address):
+        logger.info("patient_otp_verify_throttled")
+        raise OtpThrottled
+
     spent = await session.execute(
         update(MessagePatientAccountOtp)
         .where(
@@ -196,7 +234,11 @@ async def verify_account_otp(session: AsyncSession, email: str, code: str) -> bo
         .execution_options(synchronize_session=False)
     )
     await session.commit()
-    return burned.rowcount == 1
+    if burned.rowcount != 1:
+        return False
+    # A right guess clears only the WRONG guesses of this address; the issue budget stays.
+    await _fail_ceiling.clear(session, address)
+    return True
 
 
 # --- The account -------------------------------------------------------------------------

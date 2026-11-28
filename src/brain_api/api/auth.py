@@ -35,7 +35,11 @@ from brain_api.core.cookies import (
 )
 from brain_api.core.database import get_session
 from brain_api.core.logging import get_logger
-from brain_api.core.ratelimit import SlidingWindowLimiter, client_ip
+from brain_api.core.ratelimit import (
+    PersistentWindowLimiter,
+    SlidingWindowLimiter,
+    client_ip,
+)
 from brain_api.core.security import create_access_token
 from brain_api.models import User
 from brain_api.schemas.auth import (
@@ -85,12 +89,50 @@ router = APIRouter(prefix="/auth")
 _limiter = SlidingWindowLimiter("auth", lambda: get_settings().AUTH_RATE_LIMIT_PER_MIN)
 
 
-def _check_auth_rate_limit(request: Request) -> None:
-    """429 when the client IP exceeds the per-minute auth budget (fail-open inside)."""
+# Persisted per-ADDRESS ceiling on failed logins (TASK-098, S1-02): the per-IP bucket alone
+# is walked around by an attacker with many IPs. Spent only by a FAILED login, cleared by a
+# successful one; checked before the password is even compared.
+_login_fail_ceiling = PersistentWindowLimiter(
+    "staff_login_fail",
+    lambda: (
+        get_settings().STAFF_LOGIN_FAIL_MAX_PER_HOUR,
+        get_settings().STAFF_LOGIN_FAIL_MAX_PER_DAY,
+    ),
+)
+
+
+def _login_key(email: str) -> str:
+    return str(email).strip().lower()
+
+
+async def record_login_failure(session: AsyncSession, email: str) -> None:
+    """Spend one unit of the address's persisted failed-login budget."""
+    await _login_fail_ceiling.record(session, _login_key(email))
+
+
+async def clear_login_failures(session: AsyncSession, email: str) -> None:
+    """A successful login forgets the address's failures."""
+    await _login_fail_ceiling.clear(session, _login_key(email))
+
+
+async def _check_auth_rate_limit(
+    request: Request, session: AsyncSession | None = None, email: str | None = None
+) -> None:
+    """429 when the client IP exceeds the per-minute auth budget (fail-open inside), or —
+    when `email` is given — when that address already spent its persisted failure budget."""
     if not _limiter.allow(client_ip(request)):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many attempts. Try again in a minute.",
+        )
+    if (
+        email is not None
+        and session is not None
+        and await _login_fail_ceiling.is_blocked(session, _login_key(email))
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many attempts. Try again later.",
         )
 
 
@@ -191,14 +233,16 @@ async def login(
     session: AsyncSession = Depends(get_session),
 ) -> TokenResponse:
     """Authenticate the credentials and mint the access + refresh session pair."""
-    _check_auth_rate_limit(request)
+    await _check_auth_rate_limit(request, session, payload.email)
     user = await authenticate(session, payload.email, payload.password)
     if user is None:
+        await record_login_failure(session, payload.email)
         # Same message for unknown email and bad password — do not distinguish.
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Credenciais inválidas",
         )
+    await clear_login_failures(session, payload.email)
     if user.requires_password_change:
         from brain_api.api.staff_first_access import setup_response
 
@@ -242,7 +286,7 @@ async def refresh(
     preflight. The body leg needs no such check (anyone able to put a valid refresh
     token in a request body already has the token).
     """
-    _check_auth_rate_limit(request)
+    await _check_auth_rate_limit(request)
     from_cookie = read_refresh_cookie(request)
     if from_cookie is not None:
         require_client_header(request)
@@ -447,7 +491,7 @@ async def exchange_onboarding_token(
     session: AsyncSession = Depends(get_session),
 ) -> TokenResponse:
     """Mint the SAME session pair a password login would, for the provisioned owner."""
-    _check_auth_rate_limit(request)
+    await _check_auth_rate_limit(request)
     result = await signup_service.exchange_onboarding_token(session, payload.token)
     if result is None:
         raise HTTPException(
@@ -486,7 +530,7 @@ async def exchange_invite_token(
     session: AsyncSession = Depends(get_session),
 ) -> TokenResponse:
     """Mint the SAME session pair a password login would, for the invited professional."""
-    _check_auth_rate_limit(request)
+    await _check_auth_rate_limit(request)
     user = await _exchange_invite_token(session, payload.token)
     if user is None:
         raise HTTPException(
@@ -585,7 +629,7 @@ async def password_reset_request(
     one extra database write — a documented, accepted limitation.
     """
     _no_store(response)
-    _check_auth_rate_limit(request)
+    await _check_auth_rate_limit(request)
     if not _reset_email_limiter.allow(str(payload.email).strip().lower()):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -625,7 +669,7 @@ async def password_reset_verify_code(
     session: AsyncSession = Depends(get_session),
 ) -> PasswordResetTokenOut:
     _no_store(response)
-    _check_auth_rate_limit(request)
+    await _check_auth_rate_limit(request)
     token = await verify_password_reset_code(session, str(payload.email), payload.code)
     if token is None:
         logger.info("password_reset_code_rejected")
@@ -654,7 +698,7 @@ async def password_reset_confirm(
     session: AsyncSession = Depends(get_session),
 ) -> MessageOut:
     _no_store(response)
-    _check_auth_rate_limit(request)
+    await _check_auth_rate_limit(request)
     user = await _complete_password_reset(session, payload.token, payload.new_password)
     if user is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, _RESET_TOKEN_INVALID)

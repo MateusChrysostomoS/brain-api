@@ -163,6 +163,17 @@ _pending_attachment_limiter = SlidingWindowLimiter(
     "patient_pending_attachment",
     lambda: get_settings().PATIENT_PENDING_ATTACHMENT_RATE_LIMIT_PER_MIN,
 )
+# Two for TEXT messages (TASK-098, S2-03): each one is an AI turn upstream. Same shape as the
+# two upload budgets above — per handle, plus one per-CLINIC budget shared by every unverified
+# visitor, because `POST /pending` mints a fresh handle (and so a fresh per-handle budget) per
+# call. Spent inside `_relay_send`, so an idempotent replay never reaches them.
+_message_limiter = SlidingWindowLimiter(
+    "patient_message", lambda: get_settings().PATIENT_MESSAGE_RATE_LIMIT_PER_MIN
+)
+_pending_message_limiter = SlidingWindowLimiter(
+    "patient_pending_message",
+    lambda: get_settings().PATIENT_PENDING_MESSAGE_RATE_LIMIT_PER_MIN,
+)
 # An eighth, for the paged lists (TASK-082). Keyed by the patient HANDLE — the identity the session
 # names, so it holds for a pending visitor and a verified patient alike — and spent by every
 # request that reaches the route with valid input, scroll and search both.
@@ -529,7 +540,11 @@ async def request_otp(
         logger.info("patient_otp_requested_no_channel")
         return MessageOut(detail=_OTP_REQUEST_MESSAGE)
 
-    code = await patient_access.issue_account_otp(session, address)
+    try:
+        code = await patient_access.issue_account_otp(session, address)
+    except patient_access.OtpThrottled:
+        # TASK-098: the address spent its persisted budget. Same body, no e-mail.
+        return MessageOut(detail=_OTP_REQUEST_MESSAGE)
     # Fail-soft and AFTER the response (TASK-056): brain-api's own SMTP takes seconds, and
     # an in-request send would let timing tell which branch mailed.
     background.add_task(
@@ -579,7 +594,11 @@ async def verify_otp(
         if legacy_clinic is None:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, _OTP_INVALID)
 
-    if not await patient_access.verify_account_otp(session, payload.email, payload.code):
+    try:
+        proven = await patient_access.verify_account_otp(session, payload.email, payload.code)
+    except patient_access.OtpThrottled:
+        proven = False  # TASK-098: the same 400 as a wrong code — nothing about the address
+    if not proven:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, _OTP_INVALID)
     account = await patient_access.open_account(session, payload.email)
 
@@ -1236,6 +1255,11 @@ async def _relay_send(
     if _media_type(request) == "multipart/form-data":
         return await _relay_attachment(request, product, patient, verified)
 
+    if not _message_limiter.allow(str(patient.id)) or (
+        not verified and not _pending_message_limiter.allow(str(patient.tenant_id))
+    ):
+        logger.info("patient_message_throttled", tenant_id=str(patient.tenant_id), product=product)
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests")
     payload = await _read_json_message(request)
     result = await message_switchboard.send_message(
         product,
@@ -2189,7 +2213,11 @@ async def request_pending_otp(
     if not _ip_limiter.allow(client_ip(request)) or not _email_limiter.allow(address):
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests")
 
-    code = await patient_access.issue_pending_otp(session, pending)
+    try:
+        code = await patient_access.issue_pending_otp(session, pending)
+    except patient_access.OtpThrottled:
+        # TASK-098: same body as a sent code, and nothing is mailed.
+        return MessageOut(detail=_OTP_REQUEST_MESSAGE)
     if code is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, _OTP_INVALID)
     # Fail-soft and AFTER the response (TASK-056), like request_otp above.
@@ -2251,7 +2279,10 @@ async def verify_pending_otp(
         raise HTTPException(status.HTTP_409_CONFLICT, _PENDING_EMAIL_MISSING)
 
     if pending.verified_at is None:
-        verified = await patient_access.verify_pending_identity(session, pending, payload.code)
+        try:
+            verified = await patient_access.verify_pending_identity(session, pending, payload.code)
+        except patient_access.OtpThrottled:
+            verified = None  # TASK-098: the wrong-code 400, indistinguishable
     else:
         verified = None
     if pending.verified_at is None and verified is None:

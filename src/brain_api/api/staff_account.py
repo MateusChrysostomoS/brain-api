@@ -148,12 +148,18 @@ async def login(
 ):
     if not get_settings().STAFF_ACCOUNT_CREDENTIALS_ENABLED:
         raise HTTPException(503, "staff_account_not_enabled")
-    from brain_api.api.auth import _check_auth_rate_limit
+    from brain_api.api.auth import (
+        _check_auth_rate_limit,
+        clear_login_failures,
+        record_login_failure,
+    )
 
-    _check_auth_rate_limit(request)
+    await _check_auth_rate_limit(request, session, payload.email)
     account = await service.authenticate_account(session, payload.email, payload.password)
     if account is None:
+        await record_login_failure(session, payload.email)
         raise HTTPException(401, "Credenciais inválidas")
+    await clear_login_failures(session, payload.email)
     if account.requires_password_change:
         from brain_api.api.staff_first_access import setup_response
         from brain_api.models import User
@@ -266,7 +272,7 @@ async def resume(
     require_client_header(request)
     from brain_api.api.auth import _check_auth_rate_limit
 
-    _check_auth_rate_limit(request)
+    await _check_auth_rate_limit(request)
     try:
         account, row, raw = await service.rotate_account_session(
             session, request.cookies.get(COOKIE, "")

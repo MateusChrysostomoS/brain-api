@@ -405,10 +405,16 @@ async def test_a_confirmed_link_from_before_rides_the_first_refresh(pclient):
 # --- The code under concurrency ----------------------------------------------------------
 
 
-async def test_parallel_wrong_guesses_cannot_outrun_the_attempts_ceiling(pclient):
+async def test_parallel_wrong_guesses_cannot_outrun_the_attempts_ceiling(pclient, monkeypatch):
     """Both reviews' high finding: a burst of wrong guesses fired together gets at most the
     ceiling of comparisons, and the right code is dead after it. Incrementing a count read in
-    Python let the burst overwrite itself (19 guesses left `attempts=1`)."""
+    Python let the burst overwrite itself (19 guesses left `attempts=1`).
+
+    TASK-098: the per-ADDRESS ceiling is lifted here so this proves the per-CHALLENGE one in
+    isolation (with it on, the burst is refused even earlier — fewer comparisons, not more;
+    tests/test_security_ceilings.py covers the address ceiling)."""
+    monkeypatch.setattr(get_settings(), "PATIENT_OTP_FAIL_MAX_PER_HOUR", 999)
+    monkeypatch.setattr(get_settings(), "PATIENT_OTP_FAIL_MAX_PER_DAY", 999)
     client, sessionmaker, seed = pclient
     await _request(client)
     code = await _peek_code(sessionmaker, None)

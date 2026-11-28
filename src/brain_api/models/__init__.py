@@ -21,6 +21,7 @@ from brain_api.models.precheck_topup_credit import PrecheckTopupCredit
 from brain_api.models.privacy_request import PrivacyRequest
 from brain_api.models.processed_stripe_event import ProcessedStripeEvent
 from brain_api.models.refresh_token import RefreshToken
+from brain_api.models.security_rate_event import SecurityRateEvent
 from brain_api.models.signup_attempt import SignupAttempt
 from brain_api.models.signup_intent import SignupIntent
 from brain_api.models.staff_account import (
@@ -51,6 +52,7 @@ __all__ = [
     "PrivacyRequest",
     "ProcessedStripeEvent",
     "RefreshToken",
+    "SecurityRateEvent",
     "SignupAttempt",
     "SignupIntent",
     "StaffPasswordResetCode",

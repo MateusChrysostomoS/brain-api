@@ -65,6 +65,20 @@ class Settings(BaseSettings):
     # (in-process sliding window, same machinery as the demo limiter; fail-open).
     # 0 disables (hermetic tests set 0; production keeps the default).
     AUTH_RATE_LIMIT_PER_MIN: int = 10
+    # Persisted per-ADDRESS ceiling on FAILED staff logins (TASK-098): the per-IP bucket
+    # above is walked around by an attacker with many IPs; this one is not. A successful
+    # login clears it. <=0 disables.
+    STAFF_LOGIN_FAIL_MAX_PER_HOUR: int = 10
+    STAFF_LOGIN_FAIL_MAX_PER_DAY: int = 30
+    # Which direct peers may speak for the client in `X-Forwarded-For` (TASK-098, S2-02).
+    # `client_ip` walks the header from the RIGHT, skipping every hop inside these networks,
+    # and answers the first one outside them — so whatever a client wrote at the left end is
+    # never read. Default: the private and loopback ranges, i.e. the Docker network that
+    # Traefik and the Portal nginx live on (both paths: Traefik -> brain-api and Traefik ->
+    # nginx -> brain-api). Empty string = trust nobody: the TCP peer is the client.
+    TRUSTED_PROXY_CIDRS: str = (
+        "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,::1/128,fc00::/7"
+    )
     # Lifetime of the tenant-scoped secretarIA HUB token minted by
     # POST /doctor/secretaria/hub-token (scope="secretaria_hub"; NOT a user JWT).
     # secretarIA introspects it against /internal/secretaria/hub-token/verify.
@@ -394,6 +408,19 @@ class Settings(BaseSettings):
     # a client legitimately requests once and verifies once, and sharing a bucket would
     # let a burst of requests lock a patient out of finishing their own login.
     PATIENT_VERIFY_RATE_LIMIT_PER_MIN: int = 10
+    # --- Persisted per-ADDRESS ceilings (TASK-098, revokes the S2-01 risk acceptance) -----
+    # Stored in the database (`security_rate_events`), so neither a restart nor a second
+    # worker resets them, and re-issuing a code does NOT reset them (the per-challenge
+    # `PATIENT_OTP_MAX_ATTEMPTS` does reset; this is what bounds the guesses across codes).
+    # Every leg that issues or verifies the account code spends them: request-otp,
+    # pending/request-otp, pending/verify-otp, verify-otp and the internal pending-otp pair.
+    # Reference: PASSWORD_RESET_CODE_MAX_PER_HOUR (the staff recovery code). <=0 disables.
+    PATIENT_OTP_ISSUE_MAX_PER_HOUR: int = 5
+    PATIENT_OTP_ISSUE_MAX_PER_DAY: int = 10
+    # Wrong guesses for one address, summed over every code it was sent. A right guess clears
+    # them; while either window is full every guess — right or wrong — is refused.
+    PATIENT_OTP_FAIL_MAX_PER_HOUR: int = 10
+    PATIENT_OTP_FAIL_MAX_PER_DAY: int = 20
     # Per-ACCOUNT budget for the authenticated routes that hand out a clinic session without
     # a code: POST /patient-access/clinics (the invite) and the transition-only
     # POST /patient-access/siblings/{tenant_id}/confirm. Keyed by the account, not the IP
@@ -463,6 +490,12 @@ class Settings(BaseSettings):
     # its upload rate by minting visits. Verified patients never spend it. Per process and
     # fail-open, like every limiter here; 0 disables it.
     PATIENT_PENDING_ATTACHMENT_RATE_LIMIT_PER_MIN: int = 20
+    # TEXT messages to a product thread (TASK-098, S2-03): every one becomes an AI turn
+    # upstream. Per identity, plus — for visitors whose e-mail is not verified — one budget
+    # shared by the whole clinic, because `POST /pending` mints a fresh identity per call
+    # (same shape as the two attachment budgets above). An idempotent replay spends nothing.
+    PATIENT_MESSAGE_RATE_LIMIT_PER_MIN: int = 20
+    PATIENT_PENDING_MESSAGE_RATE_LIMIT_PER_MIN: int = 60
     # Per-PATIENT budget for the paged-list route `.../messages/{id}/options` (TASK-082: the
     # Portal's scroll and search through a long list). Keyed by the identity, for the reason
     # `PATIENT_ATTACHMENT_RATE_LIMIT_PER_MIN` is (an IP key fails behind the portal proxy). One

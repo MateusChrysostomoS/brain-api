@@ -14,12 +14,8 @@ PAYMENT lifecycle. One row per attempt:
   `failure_reason` records why. The webhook STILL acks and marks the Stripe event
   processed; nothing here ever blocks Stripe.
 
-The onboarding token is minted by `GET /public/onboarding-status` (never the webhook)
-because only that synchronous poll can hand the PLAINTEXT back to the browser — only its
-SHA-256 hash is ever stored here (same scheme as `RefreshToken.token_hash`). Each poll
-while `onboarding_token_used_at` is NULL rotates it (overwrites hash + expiry); redeeming
-it (`POST /auth/exchange-onboarding-token`) sets `onboarding_token_used_at` and nulls the
-hash, burning it for good.
+The onboarding token columns are retained for schema compatibility. Checkout no
+longer grants a session, and migration 0036 clears credentials issued before it.
 """
 
 import uuid
@@ -69,6 +65,7 @@ class SignupIntent(Base):
     #: ativo e sem `stripe_subscription_id` seria indistinguível de uma falha de
     #: cobrança que ativou por engano.
     courtesy_coupon_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    courtesy_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
     # pending_payment | completed | failed
     status: Mapped[str] = mapped_column(

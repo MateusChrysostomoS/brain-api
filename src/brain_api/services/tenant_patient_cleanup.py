@@ -22,6 +22,8 @@ from brain_api.models.patient_access import (
     MessagePatientAccount,
     MessagePatientAccountOtp,
     MessagePatientOtp,
+    MessagePatientOtpBudget,
+    MessagePatientScopedOtp,
     MessagePatientSession,
     MessagePendingSession,
     PatientConsentEvent,
@@ -116,6 +118,8 @@ async def _brain_scope(session: AsyncSession, tenant_id: UUID, *, lock_accounts:
             session_scope & ~shared_scope, MessagePatientSession.account_id.in_(orphans)
         ),
         MessagePatientAccountOtp: MessagePatientAccountOtp.email.in_(safe_emails),
+        MessagePatientOtpBudget: MessagePatientOtpBudget.email.in_(safe_emails),
+        MessagePatientScopedOtp: MessagePatientScopedOtp.email.in_(safe_emails),
         MessagePatient: MessagePatient.tenant_id == tenant_id,
         MessagePatientAccount: MessagePatientAccount.id.in_(orphans),
     }

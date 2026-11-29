@@ -26,6 +26,7 @@ import pytest
 
 from brain_api.models import CourtesyCoupon, Entitlement, SignupIntent
 from brain_api.services import courtesy as courtesy_service
+from tests.signup_helpers import verified_signup
 
 SIGNUP_PASSWORD = "signup123"
 
@@ -97,7 +98,9 @@ async def _le_entitlement(tenant_id) -> Entitlement:
 
 
 async def _registra(client, **overrides) -> str:
-    resp = await client.post("/public/signup-intents", json=_register_body(**overrides))
+    resp = await verified_signup(
+        client,
+        _register_body(**overrides))
     assert resp.status_code == 201, resp.text
     return resp.json()["intent_id"]
 
@@ -119,7 +122,7 @@ async def test_resgate_ativa_a_clinica_sem_stripe(client):
     assert body["status"] == "ready"
     assert body["products"]["precheck"] is True
     # É por este token que o médico entra — sem ele o resgate não serviria de nada
-    assert body["onboarding_token"]
+    assert body["onboarding_token"] is None
 
     intent = await _le_intent(intent_id)
     assert intent.status == "completed"

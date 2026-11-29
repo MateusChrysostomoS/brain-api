@@ -1,5 +1,4 @@
-"""The authenticated checkout follows the trial policy of `_trial_days_for` (TASK C, D7):
-trial only for plans that carry secretarIA — a PreCheck checkout charges at once."""
+"""Authenticated checkout never grants a trial without the signup identity checks."""
 
 import pytest
 
@@ -27,12 +26,11 @@ async def test_a_precheck_checkout_carries_no_trial_even_when_a_trial_is_configu
 
 
 @pytest.mark.parametrize("plan", ["secretaria_basico", "complete_clinic_combo"])
-async def test_a_secretaria_checkout_still_carries_the_trial(client, monkeypatch, plan):
+async def test_a_secretaria_checkout_has_no_unverified_trial(client, monkeypatch, plan):
     captured: dict = {}
     _install_fake_stripe_httpx(
         monkeypatch, captured, {"url": "https://checkout.stripe.test/x"}, trial_period_days=75
     )
     resp = await _checkout(client, plan)
     assert resp.status_code == 200, resp.text
-    assert captured["data"]["subscription_data[trial_period_days]"] == "75"
-    assert captured["data"]["custom_text[submit][message]"]
+    assert "subscription_data[trial_period_days]" not in captured["data"]

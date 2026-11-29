@@ -19,6 +19,13 @@ class LoginRequest(BaseModel):
     # rather than silently compared against its first 72 bytes.
     password: str = Field(min_length=1, max_length=72)
 
+    @field_validator("password")
+    @classmethod
+    def _password_length(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 72:
+            raise ValueError("password must not exceed 72 bytes")
+        return value
+
 
 class TokenResponse(BaseModel):
     """The brain-api session pair. Shape mirrors PreCheck's `TokenResponse` and the
@@ -131,8 +138,7 @@ class ExchangeOnboardingTokenIn(BaseModel):
 
 class ExchangeInviteTokenIn(BaseModel):
     """`POST /auth/exchange-invite-token` body — redeem the professional-invite token
-    minted by `POST /doctor/professionals/invites` for a real session pair. Mirrors
-    `ExchangeOnboardingTokenIn` exactly (CONTRACT_onboarding_v1.md §6)."""
+    minted by `POST /doctor/professionals/invites` for scoped password setup proof."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -144,15 +150,22 @@ class SetPasswordIn(BaseModel):
 
     Used by the professional-invite accept flow (`/convite`): an invited `doctor`
     (non-owner) user starts on a random, never-communicated password and sets a real one
-    here right after redeeming the invite token. (Cold-signup OWNERS no longer need this —
-    they choose a real password at registration, `services/signup.register_signup`.) Same
-    composition policy as admin-created users (`schemas/admin.py` `AdminUserCreateIn`):
+    here right after redeeming the invite token. Established credentials require the
+    current password. Same composition policy as admin-created users:
     8-72 chars (bcrypt's ceiling), at least one letter and one digit.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     new_password: str = Field(min_length=8, max_length=72)
+    current_password: str | None = Field(default=None, min_length=1, max_length=72)
+
+    @field_validator("current_password")
+    @classmethod
+    def _current_password_length(cls, v: str | None) -> str | None:
+        if v is not None and len(v.encode("utf-8")) > 72:
+            raise ValueError("password must not exceed 72 bytes")
+        return v
 
     @field_validator("new_password")
     @classmethod

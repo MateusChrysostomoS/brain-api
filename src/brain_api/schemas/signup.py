@@ -83,6 +83,7 @@ class SignupIntentCreate(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     clinic_name: str = Field(min_length=1, max_length=255)
     email: EmailStr = Field(max_length=320)
+    email_code: str = Field(default="", pattern=r"^(?:[0-9]{8})?$")
     whatsapp_phone: str = Field(min_length=1, max_length=32)
     # bcrypt truncates at 72 bytes; reject longer (422) rather than silently truncate.
     password: str = Field(min_length=8, max_length=72)

@@ -36,7 +36,7 @@ from brain_api.models.patient_access import (
     CONSENT_LEGAL_BASIS_PENDING,
     MessagePatient,
     MessagePatientAccount,
-    MessagePatientAccountOtp,
+    MessagePatientScopedOtp,
     MessagePatientSession,
     PatientConsentEvent,
 )
@@ -221,7 +221,7 @@ async def test_an_open_account_adds_a_clinic_without_a_code_and_only_once(pclien
     client, sessionmaker, seed = pclient
     login = (await _email_login(client, sessionmaker)).json()
     async with sessionmaker() as session:
-        challenge = (await session.scalar(select(MessagePatientAccountOtp))).code_hash
+        challenge = (await session.scalar(select(MessagePatientScopedOtp))).code_hash
     code = await _invite_code(sessionmaker, seed.only_secretaria)
 
     first = await _add(client, login["account_token"], code)
@@ -241,7 +241,7 @@ async def test_an_open_account_adds_a_clinic_without_a_code_and_only_once(pclien
     )
     assert await _count(sessionmaker, PatientConsentEvent, *consent) == 1
     async with sessionmaker() as session:
-        assert (await session.scalar(select(MessagePatientAccountOtp))).code_hash == challenge
+        assert (await session.scalar(select(MessagePatientScopedOtp))).code_hash == challenge
     assert await _count(sessionmaker, MessagePatientSession) == 1, "no row per clinic"
     renewed = (await _refresh(client)).json()
     assert [c["tenant_id"] for c in renewed["clinics"]] == [str(seed.only_secretaria)]
@@ -424,7 +424,7 @@ async def test_parallel_wrong_guesses_cannot_outrun_the_attempts_ceiling(pclient
     burst = await asyncio.gather(*(_verify(client, wrong) for _ in range(ceiling * 3)))
     assert {r.status_code for r in burst} == {400}
     async with sessionmaker() as session:
-        assert (await session.scalar(select(MessagePatientAccountOtp))).attempts == ceiling
+        assert (await session.scalar(select(MessagePatientScopedOtp))).attempts == ceiling
     assert (await _verify(client, code)).status_code == 400
 
 
@@ -445,8 +445,8 @@ async def test_an_account_created_mid_login_does_not_break_the_old_body(pclient,
     client, sessionmaker, seed = pclient
     real_verify = patient_access.verify_account_otp
 
-    async def _verify_then_a_concurrent_account(session, email, code):
-        verified = await real_verify(session, email, code)
+    async def _verify_then_a_concurrent_account(session, email, code, **kwargs):
+        verified = await real_verify(session, email, code, **kwargs)
         async with sessionmaker() as other, other.begin():
             other.add(MessagePatientAccount(email=patient_access.normalize_email(email)))
         return verified

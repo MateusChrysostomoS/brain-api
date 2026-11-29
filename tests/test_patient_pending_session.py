@@ -30,6 +30,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import pytest
 from sqlalchemy import func, select
 
 from brain_api.core.cookies import PATIENT_PENDING_COOKIE_NAME, PATIENT_SESSION_COOKIE_NAME
@@ -43,7 +44,7 @@ from brain_api.models.patient_access import (
     CONSENT_KIND_CHANNEL_ACCESS,
     MessagePatient,
     MessagePatientAccount,
-    MessagePatientAccountOtp,
+    MessagePatientScopedOtp,
     MessagePendingSession,
     PatientConsentEvent,
 )
@@ -53,6 +54,7 @@ from tests.test_patient_access import (
     PATIENT_EMAIL,
     _bearer,
     _configure_mesh,
+    _login,
     _peek_code,
     _seed_identity,
     _spy_transport,
@@ -280,6 +282,52 @@ async def test_internal_inline_contract_promotes_only_on_the_browser_leg(
     assert probe.json() == {"status": "verified"}
 
 
+async def test_account_logout_revokes_a_verified_unexchanged_visit(pclient, monkeypatch):
+    client, sessionmaker, seed = pclient
+    logged_in = await _login(client, sessionmaker, seed.both)
+    assert logged_in.status_code == 200
+    opened = (await _open(client, sessionmaker, seed.both)).json()
+    handle = opened["patient_ref"]
+    assert (await _claim(client, monkeypatch, seed.both, handle)).status_code == 200
+    assert (
+        await _identity_call(client, monkeypatch, "pending-otp/request", seed.both, handle)
+    ).status_code == 200
+    code = await _peek_code(sessionmaker, None)
+    verified = await _identity_call(
+        client, monkeypatch, "pending-otp/verify", seed.both, handle, code=code
+    )
+    assert verified.status_code == 200
+
+    logout = await client.post(
+        "/patient-access/logout", headers=_bearer(logged_in.json()["account_token"])
+    )
+    assert logout.status_code == 200
+    assert "__Host-patient_pending" in logout.headers.get_list("set-cookie")[0]
+    headers = _bearer(opened["pending_token"])
+    assert (await client.get("/patient-access/threads", headers=headers)).status_code == 401
+    completed = await client.post("/patient-access/pending/complete", headers=headers)
+    assert completed.status_code == 401
+
+
+async def test_the_internal_and_browser_routes_share_the_durable_send_limit(pclient, monkeypatch):
+    from brain_api.config import get_settings
+
+    client, sessionmaker, seed = pclient
+    monkeypatch.setattr(get_settings(), "PATIENT_OTP_EMAIL_RATE_LIMIT_PER_MIN", 1)
+    assert (
+        await client.post("/patient-access/request-otp", json={"email": PATIENT_EMAIL})
+    ).status_code == 200
+    opened = (await _open(client, sessionmaker, seed.both)).json()
+    handle = opened["patient_ref"]
+    assert (await _claim(client, monkeypatch, seed.both, handle)).status_code == 200
+
+    blocked = await _identity_call(client, monkeypatch, "pending-otp/request", seed.both, handle)
+    assert blocked.status_code == 429
+    assert (
+        await client.get("/patient-access/pending/status", headers=_bearer(opened["pending_token"]))
+    ).json() == {"state": "pending_claimed"}
+
+
 async def test_pending_otp_cancel_drops_the_composer_out_of_code_mode(pclient, monkeypatch):
     """`identity_change_email`'s leg: the Portal input must not stay locked to 6 digits.
 
@@ -419,13 +467,7 @@ async def test_the_handle_is_the_same_id_from_the_first_message_to_the_code(pcli
 
     claimed = await _claim(client, monkeypatch, seed.both, handle)
     assert claimed.status_code == 200, claimed.text
-    # An address nobody has an account for yet, so both 2026-09-21 fields sit at their
-    # defaults here; the branch that fills them has its own tests at the end of this file.
-    assert claimed.json() == {
-        "status": "claimed",
-        "account_exists": False,
-        "email_masked": None,
-    }
+    assert claimed.json() == {"status": "claimed"}
 
     verified = await _prove(client, sessionmaker, opened["pending_token"])
     assert verified.status_code == 200, verified.text
@@ -583,16 +625,16 @@ async def test_the_browser_cannot_name_the_address_a_code_goes_to(pclient, monke
     assert (
         await _count(
             sessionmaker,
-            MessagePatientAccountOtp,
-            MessagePatientAccountOtp.email == _OTHER_EMAIL,
+            MessagePatientScopedOtp,
+            MessagePatientScopedOtp.email == _OTHER_EMAIL,
         )
         == 0
     ), "a code was minted for an inbox the conversation never named"
     assert (
         await _count(
             sessionmaker,
-            MessagePatientAccountOtp,
-            MessagePatientAccountOtp.email == PATIENT_EMAIL,
+            MessagePatientScopedOtp,
+            MessagePatientScopedOtp.email == PATIENT_EMAIL,
         )
         == 1
     )
@@ -1036,42 +1078,18 @@ async def test_a_visit_with_no_address_still_409s_rather_than_masking_nothing(
 
 # --- The address that already belongs to an account (2026-09-21) --------------------------
 #
-# The owner's ask: a visitor who types an address the platform already knows must be told so
-# and sent straight to the code — "seu e-mail ja esta no nosso sistema, digite o codigo que
-# mandamos para p***e@exemplo.com" — instead of being asked their name like a newcomer. The
-# claim could not tell the two apart before, so secretarIA had no way to choose the question.
-
-
-async def test_a_first_time_address_is_claimed_without_naming_an_account(pclient, monkeypatch):
-    """Today's answer, unchanged. Nobody is being recognised, so there is nothing to describe,
-    and the mask is `None` rather than `***`: absent, not redacted."""
+@pytest.mark.parametrize("known", [False, True])
+async def test_claim_response_is_uniform(pclient, monkeypatch, known):
     client, sessionmaker, seed = pclient
+    if known:
+        async with sessionmaker() as session:
+            await patient_access.open_account(session, PATIENT_EMAIL)
     handle = (await _open(client, sessionmaker, seed.both)).json()["patient_ref"]
 
     resp = await _claim(client, monkeypatch, seed.both, handle)
     assert resp.status_code == 200, resp.text
-    assert resp.json() == {"status": "claimed", "account_exists": False, "email_masked": None}
-
-
-async def test_an_address_that_already_has_an_account_comes_back_masked(pclient, monkeypatch):
-    """The branch the owner asked for, on the route secretarIA actually calls."""
-    client, sessionmaker, seed = pclient
-    async with sessionmaker() as session:
-        await patient_access.open_account(session, PATIENT_EMAIL)
-    handle = (await _open(client, sessionmaker, seed.both)).json()["patient_ref"]
-
-    resp = await _claim(client, monkeypatch, seed.both, handle)
-    assert resp.status_code == 200, resp.text
-    assert resp.json() == {
-        "status": "claimed",
-        "account_exists": True,
-        "email_masked": "p***e@exemplo.com",
-    }
-
-    # ONE inbox, ONE spelling: the notice that asks for the code must not show a second mask
-    # of the same address. Both sides mask the normalized value, and this proves it stays so.
-    asked = await _request_code_internally(client, monkeypatch, seed.both, handle)
-    assert asked.json()["email_masked"] == resp.json()["email_masked"]
+    assert resp.json() == {"status": "claimed"}
+    assert sessionmaker.otp_mailer.of("patient_access_otp") == []
 
 
 async def test_a_known_address_is_still_claimed_and_no_account_is_created_or_linked(

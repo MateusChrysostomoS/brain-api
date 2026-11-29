@@ -1,5 +1,9 @@
 # CHECKPOINT — abertura do Portal: e-mail já cadastrado é detectado e volta mascarado (2026-09-21)
 
+TASK-100 substitui este comportamento. O registro de um e-mail no chat agora
+tem resposta uniforme até a verificação do endereço. Consulte
+[segurança do portal do paciente](CHECKPOINT_portal_security_otp.md).
+
 Origem: `TECH/BRAIN/z_prompts/PROMPT_BRAIN_MESSAGE_ABERTURA_EMAIL_NOME_1_BRAIN_API.md` (parte 1 de
 2 do item 2 da Prioridade 1 de `PLANO_PORTAL_COMO_WHATSAPP.md`). A parte 2 (secretarIA) consome o
 contrato descrito no §3 e é quem de fato manda a mensagem ao paciente. Irmão da mesma superfície:

@@ -36,16 +36,12 @@ id AND its full payload (the `status`/period the entitlement is activated with) 
 `provision_tenant_from_intent`. This module still writes no Stripe subscription of its
 own, and `provision_tenant_from_intent` remains the sole activator, unchanged.
 
-The onboarding token (`get_onboarding_status`) is now a FALLBACK for resuming in a
-different browser/tab that never got the registration session: only that synchronous poll
-can hand the plaintext back, and only its SHA-256 hash
-(`core.security.hash_refresh_token`) is persisted, rotated per poll until exchanged once
-(`POST /auth/exchange-onboarding-token`, `api/auth.py`).
+Checkout status is public and carries no session credential. Customers resume with
+their registration session or sign in with their own credentials.
 """
 
-import secrets
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from uuid import UUID
 
 from fastapi import HTTPException, status
@@ -55,8 +51,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from brain_api.config import get_settings
 from brain_api.core.logging import get_logger
-from brain_api.core.security import hash_password, hash_refresh_token
-from brain_api.models import Entitlement, SignupIntent, Tenant, User
+from brain_api.core.security import hash_password
+from brain_api.models import Entitlement, SignupIntent, StripeSubscriptionEventOrder, Tenant, User
 from brain_api.models.user import ROLE_DOCTOR
 from brain_api.schemas.signup import (
     AccountClinicCreate,
@@ -65,6 +61,7 @@ from brain_api.schemas.signup import (
     SignupIntentCreate,
 )
 from brain_api.services import billing, catalog, onboarding
+from brain_api.services.entitlements import ACTIVE_STATUSES
 
 logger = get_logger(__name__)
 
@@ -426,31 +423,17 @@ async def get_onboarding_status(
 
 
 async def ready_status(session: AsyncSession, intent: SignupIntent) -> OnboardingStatusOut:
-    """O `ready` de um intent já ativado: produtos liberados + token de onboarding.
-
-    Extraído de `get_onboarding_status` para o resgate de cortesia devolver a
-    MESMA resposta — quem resgata cupom não tem Checkout Session para consultar,
-    mas precisa exatamente do mesmo token para entrar. Duas implementações da
-    emissão do token seriam duas chances de divergir num segredo de sessão.
-    """
+    """Read activation status for Stripe Checkout and courtesy redemption."""
     if intent.owner_account_id is not None:
         raise HTTPException(404, "signup_intent_not_found")
-    plan = catalog.get_plan(_plan_id_of(intent.catalog_ids))
+    ent = await session.get(Entitlement, intent.tenant_id) if intent.tenant_id else None
+    if ent is None or ent.status not in ACTIVE_STATUSES:
+        return OnboardingStatusOut(status="failed", products=None, onboarding_token=None)
     products = {
-        "secretaria": bool(plan and plan.secretaria),
-        "precheck": bool(plan and plan.precheck),
+        "secretaria": ent.secretaria_enabled,
+        "precheck": ent.precheck_enabled,
     }
-
-    token: str | None = None
-    if intent.onboarding_token_used_at is None:
-        token = secrets.token_urlsafe(32)
-        intent.onboarding_token_hash = hash_refresh_token(token)
-        intent.onboarding_token_expires_at = datetime.now(UTC) + timedelta(
-            minutes=get_settings().ONBOARDING_TOKEN_EXPIRE_MINUTES
-        )
-        await session.commit()
-
-    return OnboardingStatusOut(status="ready", products=products, onboarding_token=token)
+    return OnboardingStatusOut(status="ready", products=products, onboarding_token=None)
 
 
 # --- 3. Activation (the SOLE entitlement-activation writer; webhook apply path) ------
@@ -535,25 +518,45 @@ async def provision_tenant_from_intent(
     # Only sellable add-ons: a retired one stored on an older intent was never charged
     # (billing.validate_selection drops it), so it must not switch the flag on either.
     addon_ids = [cid for cid in intent.catalog_ids if cid in catalog.SELLABLE_ADDON_IDS]
-    state = catalog.compute_entitlement_state(plan_id, {aid: True for aid in addon_ids})
-
-    ent = await session.get(Entitlement, tenant.id)
+    ent = await session.get(Entitlement, tenant.id, with_for_update=True, populate_existing=True)
     if ent is None:
         # Defensive: registration creates the inert row, but tolerate its absence (e.g. a
         # pre-split tenant) rather than crash the webhook.
         ent = Entitlement(tenant_id=tenant.id)
         session.add(ent)
+    intent.stripe_customer_id = stripe_customer_id
+    intent.stripe_subscription_id = stripe_subscription_id
+    intent.status = "completed"
+    last_event = (
+        await session.get(StripeSubscriptionEventOrder, stripe_subscription_id)
+        if stripe_subscription_id else None
+    )
+    if last_event is not None:
+        if last_event.deleted:
+            subscription_payload = {**(subscription_payload or {}), "status": "canceled"}
+        elif ent.stripe_subscription_id == stripe_subscription_id:
+            # Subscription webhooks that completed before checkout already reconciled
+            # this row. Keep that state over the earlier subscription-creation response.
+            return
     # Status comes from the subscription we just created when we have it (it reports
     # `trialing`, and the test-window machinery gates on exactly that — see the
     # docstring); unknown Stripe statuses fail CLOSED to "inactive", the same mapping the
     # `customer.subscription.*` handler applies. No payload ⇒ the legacy "active".
-    if subscription_payload and subscription_payload.get("status"):
-        ent.status = billing._STATUS_MAP.get(str(subscription_payload["status"]), "inactive")
+    if subscription_payload is not None:
+        ent.status = billing._STATUS_MAP.get(str(subscription_payload.get("status")), "inactive")
         ent.period_start = billing._period_dt(subscription_payload.get("current_period_start"))
         ent.period_end = billing._period_dt(subscription_payload.get("current_period_end"))
     else:
         ent.status = "active"
-    ent.plan = plan_id
+    active = ent.status in ACTIVE_STATUSES
+    ent.plan = plan_id if active else catalog.PLAN_FREE
+    state = catalog.compute_entitlement_state(
+        ent.plan, {aid: True for aid in addon_ids} if active else {}
+    )
+    if ent.status == "trialing" and state["secretaria_enabled"]:
+        # A WhatsApp connection trial covers only the secretarIA side of the combo.
+        state["precheck_enabled"] = False
+        state["limits"][catalog.LIMIT_PRECHECK_CONSULTATIONS] = 0
     ent.stripe_customer_id = stripe_customer_id
     ent.stripe_subscription_id = stripe_subscription_id
     ent.precheck_enabled = state["precheck_enabled"]
@@ -569,9 +572,6 @@ async def provision_tenant_from_intent(
     # converts it, one that does not never switches it off (billing.apply_subscription_state).
     ent.manual_products = [] if stripe_subscription_id else catalog.families_enabled(ent)
 
-    intent.stripe_customer_id = stripe_customer_id
-    intent.stripe_subscription_id = stripe_subscription_id
-    intent.status = "completed"
     logger.info("signup_activated", intent_id=str(intent.id), tenant_id=str(tenant.id))
 
 
@@ -590,35 +590,5 @@ class OnboardingExchange:
 async def exchange_onboarding_token(
     session: AsyncSession, raw_token: str
 ) -> OnboardingExchange | None:
-    """Redeem a onboarding token minted by `GET /public/onboarding-status`.
-
-    Returns None (caller answers 401 `invalid_onboarding_token`) when the token is
-    unknown, expired, already used, or its intent never finished provisioning. On
-    success: burns the token (sets `used_at`, nulls the hash) and returns the tenant's
-    owner user, in the SAME commit.
-    """
-    intent = await session.scalar(
-        select(SignupIntent).where(
-            SignupIntent.onboarding_token_hash == hash_refresh_token(raw_token)
-        )
-    )
-    if (
-        intent is None
-        or intent.owner_account_id is not None
-        or intent.onboarding_token_used_at is not None
-        or intent.onboarding_token_expires_at is None
-        or _as_utc(intent.onboarding_token_expires_at) <= datetime.now(UTC)
-        or intent.tenant_id is None
-    ):
-        return None
-
-    user = await session.scalar(
-        select(User).where(User.tenant_id == intent.tenant_id, User.is_owner.is_(True))
-    )
-    if user is None:
-        return None
-
-    intent.onboarding_token_used_at = datetime.now(UTC)
-    intent.onboarding_token_hash = None
-    await session.commit()
-    return OnboardingExchange(user=user, intent_id=intent.id)
+    """Reject retired checkout-session login credentials, including outstanding tokens."""
+    return None

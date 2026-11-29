@@ -12,14 +12,18 @@ def _wire(monkeypatch, live: dict):
 
     async def fake_get(path):
         calls["get"].append(path)
-        return live
+        return {**live, "collection_method": "charge_automatically"}
 
     async def fake_post(path, data, *, idempotency_key=None):
         calls["post"].append((path, data))
-        return {"id": "sub_1", "status": "active"}
+        items = [
+            data["items[0][price]"] if item["id"] == data["items[0][id]"] else item["price"]["id"]
+            for item in live["items"]["data"]
+        ]
+        return make_sub(*items, latest_invoice={"status": "paid"})
 
     monkeypatch.setattr(billing_service, "_stripe_get", fake_get)
-    monkeypatch.setattr(billing_service, "_stripe_post", fake_post)
+    monkeypatch.setattr(billing_service, "_stripe_post_or_raise", fake_post)
     return calls
 
 
@@ -52,7 +56,9 @@ async def test_a_dual_clinic_swaps_only_its_precheck_tier(db_session, monkeypatc
     assert path == "/v1/subscriptions/sub_1"
     assert data["items[0][id]"] == "si_price_pc_basic"  # the PreCheck item, found by its price
     assert data["items[0][price]"] == "price_pc_adv"
-    assert data["proration_behavior"] == "create_prorations"
+    assert data["proration_behavior"] == "always_invoice"
+    assert data["payment_behavior"] == "error_if_incomplete"
+    assert data["billing_cycle_anchor"] == "now"
 
     await db_session.refresh(ent)
     assert ent.plan == "secretaria_basico"  # the anchor stays the secretarIA plan

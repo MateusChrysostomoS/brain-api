@@ -66,6 +66,16 @@ class StaffAccountResetCode(Base):
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class StaffRateBucket(Base):
+    """Shared, expiring counters for staff login attempts and invitation delivery."""
+
+    __tablename__ = "staff_rate_buckets"
+
+    key: Mapped[str] = mapped_column(String(88), primary_key=True)
+    hits: Mapped[int] = mapped_column(Integer)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class StaffMembershipInvite(Base):
     __tablename__ = "staff_membership_invites"
     __table_args__ = (UniqueConstraint("account_id", "tenant_id"),)

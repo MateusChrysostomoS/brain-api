@@ -13,7 +13,7 @@ the enum-value constants declared there; nothing on this model is a magic string
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, String, func, text
+from sqlalchemy import Boolean, DateTime, String, false, func, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from brain_api.core.database import Base
@@ -85,6 +85,9 @@ class Tenant(Base):
     # (services/onboarding_sync.py::apply_onboarding_event, event="test_window_email_sent").
     test_window_started_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
+    )
+    test_window_restart_used: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
     )
     test_window_notified_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True

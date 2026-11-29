@@ -6,17 +6,26 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy import or_, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from brain_api.api.deps import Principal
 from brain_api.config import get_settings
 from brain_api.core.security import hash_password, hash_refresh_token
-from brain_api.models import RefreshToken, StaffAccount, StaffMembershipInvite, Tenant, User
+from brain_api.models import (
+    Entitlement,
+    RefreshToken,
+    StaffAccount,
+    StaffMembershipInvite,
+    Tenant,
+    User,
+)
 from brain_api.schemas.team import TeamInviteInput, TeamInviteResult, TeamMember
-from brain_api.services import mailer, onboarding_sync, secretaria_provisioning
+from brain_api.services import mailer, onboarding_sync, secretaria_provisioning, staff_rate_limits
 from brain_api.services.staff_first_access import generate_temporary_password
+
+MAX_PENDING_INVITES = 50
 
 
 def can_manage_team(user: User) -> bool:
@@ -102,6 +111,45 @@ async def target_member(session: AsyncSession, tenant_id: UUID, user_id: UUID) -
     return user
 
 
+async def authorize_invitation(
+    session: AsyncSession, principal: Principal, tenant: Tenant, *, creates_pending: bool = False
+) -> None:
+    """Gate and budget an invitation while its caller holds the clinic lock."""
+    entitlement = await session.get(Entitlement, tenant.id, populate_existing=True)
+    if (
+        entitlement is None
+        or entitlement.status not in ("active", "trialing")
+        or not (entitlement.secretaria_enabled or entitlement.precheck_enabled)
+    ):
+        raise HTTPException(403, "team_invites_require_active_product")
+    if creates_pending:
+        pending = await session.scalar(
+            select(func.count(User.id)).where(
+                User.tenant_id == tenant.id,
+                User.access_revoked_at.is_(None),
+                or_(
+                    User.requires_password_change.is_(True),
+                    User.membership_pending.is_(True),
+                    User.invite_token_hash.is_not(None),
+                ),
+            )
+        )
+        if pending >= MAX_PENDING_INVITES:
+            raise HTTPException(409, "team_pending_invite_limit")
+
+    actor = await session.get(User, UUID(principal.user_id))
+    if actor is None:
+        raise HTTPException(401, "Invalid or expired token")
+    for key, limit in (
+        (f"invite-tenant:{tenant.id}", staff_rate_limits.INVITE_TENANT_LIMIT),
+        (f"invite-actor:{actor.account_id or actor.id}", staff_rate_limits.INVITE_ACTOR_LIMIT),
+    ):
+        if not await staff_rate_limits.consume(
+            session, key, limit=limit, window=staff_rate_limits.INVITE_WINDOW
+        ):
+            raise HTTPException(429, "team_invite_rate_limit")
+
+
 async def require_remaining_manager(session: AsyncSession, tenant_id: UUID, target: User) -> None:
     if target.is_owner:
         raise HTTPException(409, "clinic_owner_protected")
@@ -178,6 +226,7 @@ async def invite_team_member(
 ) -> TeamInviteResult:
     url = staff_login_url()  # fail before remote or local creation
     tenant = await lock_clinic(session, principal)
+    await authorize_invitation(session, principal, tenant, creates_pending=True)
     email = str(payload.email).lower()
     account = await session.scalar(select(StaffAccount).where(StaffAccount.email == email))
     if account and account.disabled_at:
@@ -294,9 +343,11 @@ async def resend_member_first_access(
     if user.membership_pending:
         from brain_api.services.staff_invitations import resend_invitation
 
+        await authorize_invitation(session, principal, tenant)
         return await resend_invitation(session, user, tenant, url)
     if user.access_revoked_at or (not user.requires_password_change and not user.invite_token_hash):
         raise HTTPException(409, "first_access_not_pending")
+    await authorize_invitation(session, principal, tenant)
     password = generate_temporary_password()
     if user.account_id:
         account = await session.scalar(
@@ -381,6 +432,8 @@ async def restore_member_access(
     if user.requires_password_change and account and not account.requires_password_change:
         # Never replace a personal password that has already been established.
         raise HTTPException(409, "first_access_not_pending")
+    if user.requires_password_change or user.membership_pending:
+        await authorize_invitation(session, principal, tenant, creates_pending=True)
     values = {
         "access_revoked_at": None,
         "credential_version": User.credential_version + 1,

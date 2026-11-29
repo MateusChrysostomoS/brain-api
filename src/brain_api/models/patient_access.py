@@ -129,6 +129,33 @@ class MessagePatientAccountOtp(Base):
     )
 
 
+class MessagePatientScopedOtp(Base):
+    """An inbox challenge bound to one browser or one pending visit."""
+
+    __tablename__ = "message_patient_scoped_otps"
+
+    email: Mapped[str] = mapped_column(String(255), primary_key=True)
+    scope_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    code_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    attempts: Mapped[int] = mapped_column(Integer, server_default=text("0"), default=0)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class MessagePatientOtpBudget(Base):
+    """Durable per-inbox issuance accounting shared by all portal entry points."""
+
+    __tablename__ = "message_patient_otp_budgets"
+
+    email: Mapped[str] = mapped_column(String(255), primary_key=True)
+    minute_started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    minute_count: Mapped[int] = mapped_column(Integer)
+    hour_started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    hour_count: Mapped[int] = mapped_column(Integer)
+    day_started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    day_count: Mapped[int] = mapped_column(Integer)
+
+
 class MessagePatient(Base):
     """One patient's stable identity on the Brain-Message channel of ONE clinic.
 

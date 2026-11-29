@@ -1,5 +1,6 @@
 """Account proof and explicit clinical memberships. Never discover by shared email."""
 
+import hmac
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -197,9 +198,10 @@ async def open_account_session(
         or account.credential_version != proved_version
     ):
         raise HTTPException(401, "Invalid or expired token")
-    secret = generate_refresh_token()
+    session_id = uuid4()
+    secret = _issue_cookie_secret(session_id)
     row = StaffAccountSession(
-        id=uuid4(),
+        id=session_id,
         account_id=account.id,
         token_hash=hash_refresh_token(secret),
         credential_version=account.credential_version,
@@ -211,9 +213,32 @@ async def open_account_session(
 
 
 def cookie_value(session_id: UUID, secret: str) -> str:
-    """`<row id>.<secret>`: the cookie names its row, so ANY stale secret for a live row is
-    attributable and reads as reuse (TASK-065 review H1). Only the secret's hash is stored."""
+    """Join the row id and its opaque proof. Only the proof's hash is stored."""
     return f"{session_id}.{secret}"
+
+
+def _cookie_tag(session_id: UUID, nonce: str, key: str) -> str:
+    return hmac.digest(
+        key.encode(), f"brain-api/staff-cookie/v1:{session_id}:{nonce}".encode(), "sha256"
+    ).hex()
+
+
+def _issue_cookie_secret(session_id: UUID) -> str:
+    nonce = generate_refresh_token()
+    tag = _cookie_tag(session_id, nonce, get_settings().SECRET_KEY)
+    return f"{nonce}~{tag}"
+
+
+def _server_issued_cookie(session_id: UUID, secret: str) -> bool:
+    nonce, separator, tag = secret.partition("~")
+    if not separator or not nonce or len(tag) != 64 or not tag.isascii():
+        return False
+    settings = get_settings()
+    return any(
+        hmac.compare_digest(_cookie_tag(session_id, nonce, key), tag)
+        for key in (settings.SECRET_KEY, settings.SECRET_KEY_PREVIOUS)
+        if key
+    )
 
 
 def parse_cookie_value(raw: str) -> tuple[UUID | None, str] | None:
@@ -344,13 +369,7 @@ def _cookie_value_matches(presented: str):
 async def _cookie_row(
     session: AsyncSession, raw: str
 ) -> tuple[StaffAccountSession | None, str | None, bool]:
-    """`(row, presented secret hash, names_row)` for a cookie value.
-
-    New format: the row its id names (whatever the secret is — the caller decides whether the
-    secret is current, previous or stale). Legacy format (no id): only a row whose current or
-    previous hash matches. Malformed: nothing. `names_row` is True only for the new format,
-    where a non-matching secret is attributable to the row (reuse signal).
-    """
+    """Return the matched row, proof hash and whether the server issued the proof."""
     parsed = parse_cookie_value(raw)
     if parsed is None:
         return None, None, False
@@ -363,12 +382,12 @@ async def _cookie_row(
             .execution_options(populate_existing=True)
         )
         return row, presented, False
-    row = await session.scalar(
-        select(StaffAccountSession)
-        .where(StaffAccountSession.id == session_id)
-        .execution_options(populate_existing=True)
-    )
-    return row, presented, True
+    issued = _server_issued_cookie(session_id, secret)
+    query = select(StaffAccountSession).where(StaffAccountSession.id == session_id)
+    if not issued:
+        query = query.where(_cookie_value_matches(presented))
+    row = await session.scalar(query.execution_options(populate_existing=True))
+    return row, presented, issued
 
 
 async def _reuse_detected(session: AsyncSession, row: StaffAccountSession):
@@ -388,24 +407,21 @@ async def rotate_account_session(
     `account_sid` name it, across every tab of the person); what rotates is the SECRET: a
     fresh one replaces `token_hash`, the old hash moves to `previous_token_hash` with
     `rotated_at`, and `expires_at` slides to now + REFRESH_TOKEN_EXPIRE_DAYS (the same sliding
-    lifetime the old new-row-per-resume gave). The cookie is `<row id>.<secret>`, so a
-    presented value is always attributable to its row. Outcomes:
+    lifetime the old new-row-per-resume gave). New cookies authenticate the row id along
+    with their secret, allowing reuse detection even after several rotations. Outcomes:
 
     1. the CURRENT secret of a live row → rotate by compare-and-swap (`UPDATE ... WHERE
        token_hash = <presented>`, only rowcount 1 counts) and return the new cookie value;
     2. the PREVIOUS secret, rotated less than STAFF_ACCOUNT_SESSION_ROTATION_GRACE_SECONDS ago
        (a renewal already in flight, another tab, or the loser of the swap) → accept without
        rotating again; the third element is `None` and the caller sets NO cookie;
-    3. ANY OTHER secret for a row of the live generation — the previous one after the window,
-       one from two or more rotations back, garbage — and the current secret of a revoked row
-       → reuse/theft signal: every session and clinical token of the account ends
-       (`end_account_sessions`) and 401. A thief who rotates twice cannot shake this off.
-    Plain 401 (nothing ends): malformed value, unknown row, expired row, older generation.
-    A legacy cookie (no row id, issued before TASK-065) is found by hash — current or
-    previous — and leaves its first successful rotation in the new format.
+    3. A server-issued retired value, the previous value after grace, or a revoked row's
+       current value → reuse signal, all account sessions end and the request returns 401.
+    Unrecognized proofs return 401. Legacy unsigned cookies work when their proof matches
+    the current or previous hash and leave a successful rotation in the signed format.
     """
     settings = get_settings()
-    row, presented, names_row = await _cookie_row(session, raw)
+    row, presented, issued = await _cookie_row(session, raw)
     if not row:
         raise HTTPException(401, "Invalid or expired token")
     # The account lock serializes this with credential changes and with a concurrent resume
@@ -425,6 +441,7 @@ async def rotate_account_session(
     now = datetime.now(UTC)
     if (
         not account
+        or not row
         or aware(row.expires_at) <= now
         or row.credential_version != account.credential_version
     ):
@@ -433,7 +450,7 @@ async def rotate_account_session(
         if row.revoked_at:
             await _reuse_detected(session, row)
         account, row = await live_session(session, row.id)
-        secret = generate_refresh_token()
+        secret = _issue_cookie_secret(row.id)
         swapped = await session.execute(
             update(StaffAccountSession)
             .where(
@@ -463,7 +480,6 @@ async def rotate_account_session(
         )
         if row is None:
             raise HTTPException(401, "Invalid or expired token")
-        names_row = True  # it was this row's current secret a moment ago
     grace = timedelta(seconds=settings.STAFF_ACCOUNT_SESSION_ROTATION_GRACE_SECONDS)
     if (
         row.previous_token_hash == presented
@@ -475,7 +491,7 @@ async def rotate_account_session(
         await session.commit()  # nothing to write; releases the row/account locks
         logger.info("staff_account_session_grace_accepted", session_id=str(row.id))
         return account, row, None
-    if names_row or row.previous_token_hash == presented:
+    if issued or row.previous_token_hash == presented:
         await _reuse_detected(session, row)
     raise HTTPException(401, "Invalid or expired token")
 

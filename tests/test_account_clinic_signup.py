@@ -9,6 +9,7 @@ from sqlalchemy import select
 from brain_api.core.database import get_session
 from brain_api.main import app
 from brain_api.models import Entitlement, StaffAccount, Tenant, User
+from tests.signup_helpers import verified_signup
 from tests.test_rbac import (
     OWNER_A_EMAIL,
     OWNER_A_PASSWORD,
@@ -130,8 +131,9 @@ async def test_personal_account_creates_only_c(client, role, revoked, count):
         assert not ent.precheck_enabled and not ent.secretaria_enabled
         assert ent.stripe_customer_id is None and ent.stripe_subscription_id is None
     # Public signup continues to refuse takeover, even with the correct old email.
-    anonymous = await client.post(
-        "/public/signup-intents", json=_register_body(email=OWNER_A_EMAIL)
+    anonymous = await verified_signup(
+        client,
+        _register_body(email=OWNER_A_EMAIL)
     )
     assert anonymous.status_code == 409
     assert anonymous.json()["detail"] == "email_already_registered"
@@ -178,7 +180,9 @@ async def test_anonymous_race_keeps_conflict_response(client, monkeypatch):
         return False
 
     monkeypatch.setattr(staff_accounts, "email_registered", raced)
-    response = await client.post("/public/signup-intents", json=_register_body(email=OWNER_A_EMAIL))
+    response = await verified_signup(
+        client,
+        _register_body(email=OWNER_A_EMAIL))
     assert response.status_code == 409
 
 

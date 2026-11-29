@@ -16,7 +16,7 @@ persist in-place edits.
 import uuid
 from datetime import datetime
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, String, func, text
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, func, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from brain_api.core.database import Base
@@ -83,6 +83,8 @@ class Entitlement(Base):
     cancel_scheduled_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    checkout_window: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    checkout_requests: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

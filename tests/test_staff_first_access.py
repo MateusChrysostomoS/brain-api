@@ -7,9 +7,10 @@ import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
 from brain_api.core.database import get_session
-from brain_api.core.security import decode_staff_token, hash_password
+from brain_api.core.security import decode_staff_token, hash_password, hash_refresh_token
 from brain_api.main import create_app
 from brain_api.models import Tenant, User
+from brain_api.services import staff_accounts, staff_rate_limits
 
 
 @pytest_asyncio.fixture
@@ -44,6 +45,92 @@ async def temp_login(c):
     return await c.post(
         "/auth/token", json={"email": "staff@example.com", "password": "TemporaryTest7"}
     )
+
+
+async def test_password_login_budget_is_shared_between_routes(pending_client, monkeypatch):
+    c, user, _ = pending_client
+    from brain_api.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "STAFF_ACCOUNT_CREDENTIALS_ENABLED", True)
+    monkeypatch.setattr(staff_rate_limits, "LOGIN_ATTEMPTS", 2)
+    for path, email in (
+        ("/auth/token", user.email),
+        ("/auth/account/login", user.email.upper()),
+    ):
+        response = await c.post(path, json={"email": email, "password": "Incorrect1"})
+        assert response.status_code == 401
+    response = await temp_login(c)
+    assert response.status_code == 429
+    assert response.headers["Retry-After"]
+
+
+@pytest.mark.parametrize("personal_account", [False, True])
+async def test_established_password_change_requires_credential_and_revokes_sessions(
+    pending_client, personal_account
+):
+    c, user, db = pending_client
+    user.requires_password_change = False
+    user.temporary_password_expires_at = None
+    if personal_account:
+        account = await staff_accounts.adopt_user(db, user)
+        reset_owner = account
+    else:
+        reset_owner = user
+    reset_owner.reset_token_hash = hash_refresh_token("test-recovery-proof")
+    reset_owner.reset_token_expires_at = datetime.now(UTC) + timedelta(minutes=10)
+    await db.commit()
+    first = await temp_login(c)
+    assert first.status_code == 200
+    old = first.json()
+    headers = {"Authorization": f"Bearer {old['access_token']}"}
+    payload = {"new_password": "ChangedTest9"}
+    for current in ({}, {"current_password": "Incorrect1"}):
+        response = await c.post("/auth/set-password", headers=headers, json=payload | current)
+        assert response.status_code == 403
+    result = await c.post(
+        "/auth/set-password",
+        headers=headers,
+        json=payload | {"current_password": "TemporaryTest7"},
+    )
+    assert result.status_code == 204
+    assert not c.cookies.get("__Host-refresh_token")
+    assert (await c.get("/auth/me", headers=headers)).status_code == 401
+    assert (
+        await c.post("/auth/refresh", json={"refresh_token": old["refresh_token"]})
+    ).status_code == 401
+    await db.refresh(reset_owner)
+    assert reset_owner.reset_token_hash is None
+    assert reset_owner.reset_token_expires_at is None
+    assert (
+        await c.post("/auth/token", json={"email": user.email, "password": "ChangedTest9"})
+    ).status_code == 200
+
+
+@pytest.mark.parametrize("personal_account", [False, True])
+async def test_invite_sets_first_password_before_opening_session(pending_client, personal_account):
+    c, user, db = pending_client
+    user.requires_password_change = False
+    user.temporary_password_expires_at = None
+    user.invite_token_hash = hash_refresh_token("test-invitation-proof")
+    user.invite_token_expires_at = datetime.now(UTC) + timedelta(minutes=10)
+    if personal_account:
+        await staff_accounts.adopt_user(db, user)
+    await db.commit()
+    exchange = await c.post("/auth/exchange-invite-token", json={"token": "test-invitation-proof"})
+    assert exchange.status_code == 200
+    proof = exchange.json()
+    assert proof["refresh_token"] is None
+    headers = {"Authorization": f"Bearer {proof['access_token']}"}
+    assert (await c.get("/auth/me", headers=headers)).status_code == 401
+    assert not c.cookies.get("__Host-refresh_token")
+    request = {"new_password": "PersonalTest9"}
+    assert (await c.post("/auth/set-password", headers=headers, json=request)).status_code == 204
+    assert (await c.post("/auth/set-password", headers=headers, json=request)).status_code == 401
+    refreshed = await c.post("/auth/refresh", headers={"X-Brain-Client": "web"})
+    assert refreshed.status_code == 200
+    access = refreshed.json()["access_token"]
+    current = await c.get("/auth/me", headers={"Authorization": f"Bearer {access}"})
+    assert current.status_code == 200
 
 
 async def test_temporary_login_is_restricted_until_password_change(pending_client):

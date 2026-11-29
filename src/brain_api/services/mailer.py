@@ -16,8 +16,10 @@ certificate, and credentials are refused on a connection without TLS.
 """
 
 import asyncio
+import re
 import smtplib
 import ssl
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from email.message import EmailMessage
@@ -35,10 +37,18 @@ class EmailTemplate:
 
 
 TEMPLATES: dict[str, EmailTemplate] = {
+    "signup_email_code": EmailTemplate(
+        subject="Confirme seu e-mail para o cadastro — Brain",
+        body=(
+            "Seu código para continuar o cadastro na Brain é:\n\n{code}\n\n"
+            "Ele expira em {ttl_minutes} minutos e só pode ser usado uma vez. "
+            "Se você não solicitou o código, ignore este e-mail.\n\n— Equipe Brain"
+        ),
+    ),
     "staff_membership_invite": EmailTemplate(
         subject="Convite para a equipe da {clinic_name} — Brain",
         body=(
-            "Olá, {name}!\n\nA clínica {clinic_name} convidou você para sua equipe.\n"
+            "Olá, {name}!\n\nA clínica “{clinic_name}” convidou você para sua equipe.\n"
             "Entre com sua conta pessoal e aceite o convite: {link}\n\n"
             "Sua senha pessoal continua a mesma. Este convite expira em 72 horas "
             "e só pode ser aceito pela sua conta.\n\n— Equipe Brain"
@@ -62,7 +72,7 @@ TEMPLATES: dict[str, EmailTemplate] = {
     "staff_temporary_password": EmailTemplate(
         subject="Bem-vindo(a) à equipe da {clinic_name} — Brain",
         body=(
-            "Olá, {name}!\n\nBem-vindo(a) à equipe da {clinic_name}.\n\n"
+            "Olá, {name}!\n\nBem-vindo(a) à equipe da “{clinic_name}”.\n\n"
             "Seu e-mail de acesso: {email}\nSua senha temporária: {temporary_password}\n\n"
             "Acesse o portal: {login_url}\n\n"
             "No primeiro acesso, você deverá criar sua senha pessoal antes de usar o portal. "
@@ -74,7 +84,7 @@ TEMPLATES: dict[str, EmailTemplate] = {
         subject="Você foi convidado(a) para a equipe da {clinic_name} — Brain",
         body=(
             "Olá, {name}!\n\n"
-            "Você foi adicionado(a) à equipe da {clinic_name} na Brain.\n\n"
+            "Você foi adicionado(a) à equipe da “{clinic_name}” na Brain.\n\n"
             "Para definir sua senha e acessar o painel, abra o link abaixo:\n"
             "{link}\n\n"
             "Este link é de uso único e expira em 72 horas.\n\n"
@@ -137,10 +147,30 @@ def _header(value: str) -> str:
     return " ".join(str(value).splitlines()).strip()
 
 
+def _display_label(value: object, fallback: str) -> str:
+    """Render profile data as a single name, with no address or clickable URL."""
+    label = " ".join(unicodedata.normalize("NFKC", str(value)).split())
+    if (
+        not label
+        or len(label) > 80
+        or re.search(r"\S\.\S", label)
+        or any(
+            unicodedata.category(character)[0] not in ("L", "M", "N")
+            and character not in " .-'’&()"
+            for character in label
+        )
+    ):
+        return fallback
+    return label
+
+
 def render(template: str, variables: Mapping[str, object]) -> tuple[str, str]:
     """(subject, body). Raises KeyError for an unknown template or a missing variable."""
     tpl = TEMPLATES[template]
     values = dict(variables)
+    for key, fallback in (("name", "pessoa convidada"), ("clinic_name", "clínica contratante")):
+        if key in values:
+            values[key] = _display_label(values[key], fallback)
     return _header(tpl.subject.format_map(values)), tpl.body.format_map(values)
 
 

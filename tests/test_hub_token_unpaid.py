@@ -27,13 +27,13 @@ from uuid import uuid4
 import pytest
 from fastapi import HTTPException
 
-from brain_api.api import doctor as doctor_api
-from brain_api.api import internal as internal_api
+from brain_api.api import doctor as doctor_api, internal as internal_api
 from brain_api.api.deps import Principal
 from brain_api.core.security import create_hub_token
 from brain_api.models import Entitlement, SignupIntent, Tenant, User
 from brain_api.schemas.internal import HubTokenVerifyIn
 from tests.hub_tokens import tamper_hub_token
+from tests.signup_helpers import verified_signup
 from tests.test_rbac import _bearer
 
 
@@ -281,8 +281,9 @@ def _signup_body(email: str, catalog_ids: list[str]) -> dict:
 
 async def test_fresh_secretaria_signup_is_refused_through_the_route(client):
     """Chose secretarIA but never paid: no hub (review H2, owner 2026-11-25)."""
-    signup = await client.post(
-        "/public/signup-intents", json=_signup_body("nova.sec@example.com", ["secretaria_basico"])
+    signup = await verified_signup(
+        client,
+        _signup_body("nova.sec@example.com", ["secretaria_basico"])
     )
     assert signup.status_code in (200, 201), signup.text
     access = signup.json()["session"]["access_token"]
@@ -293,8 +294,9 @@ async def test_fresh_secretaria_signup_is_refused_through_the_route(client):
 
 
 async def test_fresh_precheck_signup_is_refused_through_the_route(client):
-    signup = await client.post(
-        "/public/signup-intents", json=_signup_body("nova.pre@example.com", ["precheck_basic"])
+    signup = await verified_signup(
+        client,
+        _signup_body("nova.pre@example.com", ["precheck_basic"])
     )
     assert signup.status_code in (200, 201), signup.text
     access = signup.json()["session"]["access_token"]

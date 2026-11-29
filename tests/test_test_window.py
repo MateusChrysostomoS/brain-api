@@ -16,6 +16,8 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
+import pytest
+
 from brain_api.models import Entitlement, Tenant
 from brain_api.services import (
     billing as billing_service,
@@ -99,9 +101,18 @@ async def _link_and_set_plan(
 # ===========================================================================================
 
 
+def _prove_meta_connection(monkeypatch):
+    from brain_api.services import meta_graph
+
+    monkeypatch.setattr(meta_graph, "exchange_code_for_token", _noop_async("test-meta-token"))
+    monkeypatch.setattr(meta_graph, "token_controls_number", _noop_async(True))
+    monkeypatch.setattr(meta_graph, "subscribe_app_to_waba", _noop_async(True))
+
+
 async def test_attempt_pass_at_conectado_triggers_harden_charge(client, monkeypatch):
     """Task 2's core billing-semantics change: the billing cycle anchors at 'conectado'
     (Meta acceptance), not at the LATER 'ativo' transition."""
+    _prove_meta_connection(monkeypatch)
     monkeypatch.setattr(
         secretaria_provisioning,
         "connect_whatsapp",
@@ -121,7 +132,7 @@ async def test_attempt_pass_at_conectado_triggers_harden_charge(client, monkeypa
 
     captured: dict = {}
 
-    async def fake_stripe_post(path, data):
+    async def fake_stripe_post(path, data, *, idempotency_key=None):
         captured["path"] = path
         captured["data"] = data
         return {}
@@ -132,7 +143,13 @@ async def test_attempt_pass_at_conectado_triggers_harden_charge(client, monkeypa
     resp = await client.post(
         "/doctor/onboarding/attempts",
         headers=_bearer(owner_a_token),
-        json={"attempt_id": str(uuid4()), "result": "pass", "phone_number_id": "5511999990000"},
+        json={
+            "attempt_id": str(uuid4()),
+            "result": "pass",
+            "phone_number_id": "5511999990000",
+            "waba_id": "123",
+            "code": "meta_oauth_code",
+        },
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["onboarding_state"] == "conectado"
@@ -148,8 +165,16 @@ async def test_attempt_pass_at_conectado_triggers_harden_charge(client, monkeypa
 
 
 async def test_attempt_pass_at_conectado_noop_when_not_trialing(client, monkeypatch):
-    """The pre-existing tenant A fixture (plan=precheck, status=active, no subscription)
-    must NOT attempt a Stripe call -- harden_charge's own guards short-circuit quietly."""
+    """A manually entitled clinic with no Stripe subscription never calls Stripe."""
+    admin = await _token(client, ADMIN_EMAIL, ADMIN_PASSWORD)
+    tenant_a = (await _tenant_ids(client, admin))[CLINIC_A]
+    response = await client.patch(
+        f"/admin/tenants/{tenant_a}/entitlements",
+        headers=_bearer(admin),
+        json={"plan": "secretaria_basico", "secretaria_enabled": True, "status": "active"},
+    )
+    assert response.status_code == 200
+    _prove_meta_connection(monkeypatch)
     monkeypatch.setattr(
         secretaria_provisioning,
         "connect_whatsapp",
@@ -170,7 +195,13 @@ async def test_attempt_pass_at_conectado_noop_when_not_trialing(client, monkeypa
     resp = await client.post(
         "/doctor/onboarding/attempts",
         headers=_bearer(owner_a_token),
-        json={"attempt_id": str(uuid4()), "result": "pass", "phone_number_id": "5511999990000"},
+        json={
+            "attempt_id": str(uuid4()),
+            "result": "pass",
+            "phone_number_id": "5511999990000",
+            "waba_id": "123",
+            "code": "meta_oauth_code",
+        },
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["onboarding_state"] == "conectado"
@@ -351,6 +382,35 @@ async def test_get_test_window_default_state_not_applicable(client):
     assert body["onboarding_state"] == "pending"
 
 
+@pytest.mark.parametrize("role", ["doctor", "secretary"])
+async def test_test_window_restart_requires_billing_permission(client, monkeypatch, role):
+    admin = await _token(client, ADMIN_EMAIL, ADMIN_PASSWORD)
+    tenant_b = (await _tenant_ids(client, admin))[CLINIC_B]
+    email = f"billing-{role}@example.com"
+    response = await client.post(
+        "/admin/users",
+        headers=_bearer(admin),
+        json={
+            "tenant_id": tenant_b,
+            "role": role,
+            "email": email,
+            "name": role,
+            "password": "TemporaryFixture1",
+        },
+    )
+    assert response.status_code == 201
+
+    async def stripe_call_must_not_run(*args, **kwargs):
+        raise AssertionError("User has no Stripe permission")
+
+    monkeypatch.setattr(billing_service, "_stripe_get", stripe_call_must_not_run)
+    monkeypatch.setattr(billing_service, "_stripe_post", stripe_call_must_not_run)
+    access = await _token(client, email, "TemporaryFixture1")
+    response = await client.post("/doctor/onboarding/test-window/restart", headers=_bearer(access))
+    assert response.status_code == 403
+    assert response.json()["detail"] == "billing_role_required"
+
+
 async def test_restart_test_window_live_trialing_extends_trial_end(client, monkeypatch):
     import brain_api.api.onboarding as onboarding_api
 
@@ -380,7 +440,7 @@ async def test_restart_test_window_live_trialing_extends_trial_end(client, monke
 
     captured: dict = {}
 
-    async def fake_stripe_post(path, data):
+    async def fake_stripe_post(path, data, *, idempotency_key=None):
         captured["path"] = path
         captured["data"] = data
         return {}
@@ -410,6 +470,12 @@ async def test_restart_test_window_live_trialing_extends_trial_end(client, monke
 
     tw = await client.get("/doctor/onboarding/test-window", headers=_bearer(owner_b_token))
     assert tw.json()["notified"] is False  # reset by the restart
+    assert tw.json()["can_restart"] is False
+    second = await client.post(
+        "/doctor/onboarding/test-window/restart", headers=_bearer(owner_b_token)
+    )
+    assert second.status_code == 409
+    assert second.json()["detail"] == "test_window_restart_already_used"
 
 
 async def test_restart_test_window_canceled_creates_new_subscription(client, monkeypatch):
@@ -449,7 +515,7 @@ async def test_restart_test_window_canceled_creates_new_subscription(client, mon
 
     captured: dict = {}
 
-    async def fake_stripe_post(path, data):
+    async def fake_stripe_post(path, data, *, idempotency_key=None):
         captured["path"] = path
         captured["data"] = data
         return {"id": "sub_restart_dead_NEW"}
@@ -519,6 +585,7 @@ async def test_restart_test_window_three_guards(client, monkeypatch):
     )
 
     # Guard 2: already_connected -- drive tenant B to 'conectado' via a real attempt.
+    _prove_meta_connection(monkeypatch)
     monkeypatch.setattr(
         secretaria_provisioning,
         "connect_whatsapp",
@@ -529,7 +596,13 @@ async def test_restart_test_window_three_guards(client, monkeypatch):
     attempt = await client.post(
         "/doctor/onboarding/attempts",
         headers=_bearer(owner_b_token),
-        json={"attempt_id": str(uuid4()), "result": "pass", "phone_number_id": "5511999990000"},
+        json={
+            "attempt_id": str(uuid4()),
+            "result": "pass",
+            "phone_number_id": "5511999990000",
+            "waba_id": "123",
+            "code": "meta_oauth_code",
+        },
     )
     assert attempt.status_code == 200, attempt.text
     assert attempt.json()["onboarding_state"] == "conectado"

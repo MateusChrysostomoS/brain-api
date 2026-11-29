@@ -57,7 +57,7 @@ from brain_api.models.patient_access import (
     CONSENT_KIND_ACCOUNT_LINK,
     CONSENT_KIND_CHANNEL_ACCESS,
     MessagePatient,
-    MessagePatientAccountOtp,
+    MessagePatientScopedOtp,
     MessagePatientSession,
     PatientConsentEvent,
 )
@@ -83,7 +83,7 @@ class _Seed:
 
 
 @pytest_asyncio.fixture
-async def pclient():
+async def pclient(mail_spy):
     """`(client, sessionmaker, seed)` over a fresh in-memory DB with the three clinics."""
     engine = create_async_engine(
         "sqlite+aiosqlite://",
@@ -120,6 +120,7 @@ async def pclient():
         async with sessionmaker() as session:
             yield session
 
+    sessionmaker.otp_mailer = mail_spy
     app.dependency_overrides[get_session] = _override_get_session
     async with AsyncClient(transport=ASGITransport(app=app), base_url="https://test") as c:
         yield c, sessionmaker, seed
@@ -131,25 +132,9 @@ async def pclient():
 
 
 async def _peek_code(sessionmaker, tenant_id, email=PATIENT_EMAIL) -> str:
-    """Brute-force the code out of its HASH — the test's stand-in for reading the e-mail.
-
-    Deliberately NOT a back door into the service: the only reason this works is that a
-    6-digit space is small, which is exactly the property `PATIENT_OTP_MAX_ATTEMPTS`
-    exists to defend. Recovering it this way (rather than having `issue_otp` hand it back
-    in a test hook) keeps the production path free of any "return the plaintext" branch.
-    """
-    async with sessionmaker() as session:
-        # The challenge is the ACCOUNT's, keyed by address; `tenant_id` stays in the
-        # signature only because callers name the clinic they log in through.
-        row = await session.scalar(
-            select(MessagePatientAccountOtp).where(MessagePatientAccountOtp.email == email)
-        )
-    assert row is not None, "no challenge was issued"
-    for candidate in range(10**6):
-        code = f"{candidate:06d}"
-        if hash_refresh_token(code) == row.code_hash:
-            return code
-    raise AssertionError("code not recoverable — did PATIENT_OTP_LENGTH change?")
+    """Read the code delivered to the test inbox by the mocked mailer."""
+    sent = sessionmaker.otp_mailer.of("patient_access_otp")
+    return next(variables["code"] for to, _, variables in reversed(sent) if to == email)
 
 
 async def _login(client, sessionmaker, tenant_id, email=PATIENT_EMAIL):
@@ -303,7 +288,7 @@ async def test_wrong_code_is_rejected_and_costs_an_attempt(pclient):
 
     async with sessionmaker() as session:
         row = await session.scalar(
-            select(MessagePatientAccountOtp).where(MessagePatientAccountOtp.email == PATIENT_EMAIL)
+            select(MessagePatientScopedOtp).where(MessagePatientScopedOtp.email == PATIENT_EMAIL)
         )
         assert row.attempts == 1, "a failed guess that is not counted is not rate-limited"
         # And no identity was minted for a failed verification.
@@ -320,7 +305,7 @@ async def test_expired_code_is_rejected(pclient):
     code = await _peek_code(sessionmaker, seed.both)
     async with sessionmaker() as session, session.begin():
         row = await session.scalar(
-            select(MessagePatientAccountOtp).where(MessagePatientAccountOtp.email == PATIENT_EMAIL)
+            select(MessagePatientScopedOtp).where(MessagePatientScopedOtp.email == PATIENT_EMAIL)
         )
         row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
 
@@ -408,9 +393,10 @@ async def test_no_plaintext_code_reaches_the_logs(pclient, caplog):
     assert PATIENT_EMAIL not in app_logs, "the patient e-mail leaked into a log line"
     # And it is not in the database in the clear either.
     async with sessionmaker() as session:
-        row = await session.scalar(select(MessagePatientAccountOtp))
+        row = await session.scalar(select(MessagePatientScopedOtp))
         assert row.code_hash != code
-        assert row.code_hash == hash_refresh_token(code)
+        assert row.code_hash != hash_refresh_token(code)
+        assert len(row.code_hash) == 64
 
 
 # --- 2) Enumeration + rate limits --------------------------------------------------------
@@ -429,7 +415,7 @@ async def test_request_otp_never_reveals_whether_the_clinic_is_reachable(pclient
         bodies.append(resp.json())
     # The old body naming a channel-off or unknown clinic issued no challenge at all.
     async with sessionmaker() as session:
-        assert (await session.scalars(select(MessagePatientAccountOtp))).all() == []
+        assert (await session.scalars(select(MessagePatientScopedOtp))).all() == []
     for body in ({"tenant_id": str(seed.both), "email": PATIENT_EMAIL}, {"email": PATIENT_EMAIL}):
         resp = await client.post("/patient-access/request-otp", json=body)
         assert resp.status_code == 200
@@ -450,9 +436,7 @@ async def test_request_otp_rate_limit_trips_per_ip(pclient, monkeypatch):
     # Module-level limiters keep their buckets between tests: start from an empty
     # window, or this test inherits hits from every login above it.
     router_mod._ip_limiter._hits.clear()
-    router_mod._email_limiter._hits.clear()
     monkeypatch.setattr(router_mod._ip_limiter, "_limit_getter", lambda: 2)
-    monkeypatch.setattr(router_mod._email_limiter, "_limit_getter", lambda: 999)
 
     body = {"tenant_id": str(seed.both), "email": PATIENT_EMAIL}
     assert (await client.post("/patient-access/request-otp", json=body)).status_code == 200
@@ -460,7 +444,7 @@ async def test_request_otp_rate_limit_trips_per_ip(pclient, monkeypatch):
     assert (await client.post("/patient-access/request-otp", json=body)).status_code == 429
 
 
-async def test_request_otp_rate_limit_trips_per_address(pclient, monkeypatch):
+async def test_request_otp_rate_limit_trips_per_address(pclient, monkeypatch, mail_spy):
     """A DIFFERENT bucket: one inbox is protected even when every request has a new IP.
 
     The per-IP limiter is left wide open here on purpose — this is precisely the attack
@@ -470,9 +454,8 @@ async def test_request_otp_rate_limit_trips_per_address(pclient, monkeypatch):
 
     client, sessionmaker, seed = pclient
     router_mod._ip_limiter._hits.clear()
-    router_mod._email_limiter._hits.clear()
     monkeypatch.setattr(router_mod._ip_limiter, "_limit_getter", lambda: 999)
-    monkeypatch.setattr(router_mod._email_limiter, "_limit_getter", lambda: 2)
+    monkeypatch.setattr(router_mod.get_settings(), "PATIENT_OTP_EMAIL_RATE_LIMIT_PER_MIN", 2)
 
     body = {"tenant_id": str(seed.both), "email": PATIENT_EMAIL}
     for i in range(2):
@@ -485,7 +468,49 @@ async def test_request_otp_rate_limit_trips_per_address(pclient, monkeypatch):
     resp = await client.post(
         "/patient-access/request-otp", json=body, headers={"X-Forwarded-For": "203.0.113.9"}
     )
-    assert resp.status_code == 429
+    assert resp.status_code == 200
+    assert len(mail_spy.of("patient_access_otp")) == 2
+
+
+async def test_distinct_browsers_keep_their_own_delivered_code(pclient, monkeypatch):
+    from brain_api.config import get_settings
+
+    client, delivery, _ = pclient
+    codes = iter(("892716", "602483"))
+    monkeypatch.setattr(patient_access, "generate_otp_code", lambda: next(codes))
+    monkeypatch.setattr(get_settings(), "PATIENT_OTP_ISSUE_MAX_PER_DAY", 2)
+    body = {"email": PATIENT_EMAIL}
+    first = await client.post("/patient-access/request-otp", json=body)
+    assert first.status_code == 200
+    assert "HttpOnly" in first.headers["set-cookie"]
+    first_code = await _peek_code(delivery, None)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="https://test") as other:
+        assert (await other.post("/patient-access/request-otp", json=body)).status_code == 200
+        limited = await other.post("/patient-access/request-otp", json=body)
+        assert limited.status_code == 200
+        assert "set-cookie" not in limited.headers
+        assert (
+            await other.post("/patient-access/verify-otp", json={**body, "code": first_code})
+        ).status_code == 400
+
+    assert (
+        await client.post("/patient-access/verify-otp", json={**body, "code": first_code})
+    ).status_code == 200
+
+
+async def test_resend_keeps_spent_attempts_on_the_same_browser(pclient):
+    client, sessionmaker, _ = pclient
+    body = {"email": PATIENT_EMAIL}
+    assert (await client.post("/patient-access/request-otp", json=body)).status_code == 200
+    first_code = await _peek_code(sessionmaker, None)
+    wrong = "000000" if first_code != "000000" else "111111"
+    assert (
+        await client.post("/patient-access/verify-otp", json={**body, "code": wrong})
+    ).status_code == 400
+    assert (await client.post("/patient-access/request-otp", json=body)).status_code == 200
+    async with sessionmaker() as session:
+        assert (await session.scalar(select(MessagePatientScopedOtp))).attempts == 1
 
 
 # --- 3) Consent ---------------------------------------------------------------------------

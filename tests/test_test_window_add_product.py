@@ -39,7 +39,7 @@ def _fakes(monkeypatch, *, live_status: str, sub_id: str):
             return {"status": live_status, "id": sub_id}
         raise AssertionError(f"unexpected _stripe_get path: {path}")
 
-    async def fake_post(path, data):
+    async def fake_post(path, data, *, idempotency_key=None):
         posts.append((path, data))
         return {"id": "sub_NEW"}
 

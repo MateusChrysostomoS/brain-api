@@ -30,7 +30,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import StaticPool
 
 from brain_api.core.database import Base, get_session
-from brain_api.core.security import decode_token, hash_password
+from brain_api.core.security import (
+    STAFF_INVITE_PASSWORD_SCOPE,
+    decode_staff_token,
+    decode_token,
+    hash_password,
+)
 from brain_api.main import app
 from brain_api.models import Entitlement, Tenant, User
 from brain_api.models.user import (
@@ -292,13 +297,14 @@ async def test_invited_secretary_completes_the_invite_flow(client, monkeypatch):
 
     exchanged = await client.post("/auth/exchange-invite-token", json={"token": raw_token})
     assert exchanged.status_code == 200, exchanged.text
-    session_token = exchanged.json()["access_token"]
-    assert decode_token(session_token)["role"] == ROLE_SECRETARY
+    setup_token = exchanged.json()["access_token"]
+    assert decode_staff_token(setup_token, STAFF_INVITE_PASSWORD_SCOPE)["role"] == ROLE_SECRETARY
+    assert decode_token(setup_token) is None
 
     set_pw = await client.post(
         "/auth/set-password",
         json={"new_password": "novasenha1"},
-        headers=_bearer(session_token),
+        headers=_bearer(setup_token),
     )
     assert set_pw.status_code == 204, set_pw.text
 

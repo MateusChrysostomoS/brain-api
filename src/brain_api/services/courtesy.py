@@ -19,7 +19,7 @@ códigos existem, e o que está do outro lado é acesso pago de graça.
 from datetime import UTC, datetime
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from brain_api.core.logging import get_logger
@@ -30,6 +30,7 @@ logger = get_logger(__name__)
 
 # Uma recusa é sempre esta. Ver a nota de falha fechada no topo.
 _RECUSA = "coupon_invalid"
+_MAX_ATTEMPTS = 5
 
 
 def normalize(code: str) -> str:
@@ -58,6 +59,21 @@ async def redeem(session: AsyncSession, intent_id, code: str) -> SignupIntent:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "signup_intent_not_found")
     if intent.status != "pending_payment":
         raise HTTPException(status.HTTP_409_CONFLICT, "intent_not_pending")
+
+    # The update also serializes competing guesses/redemptions for this intent. Keep
+    # the counter in the database so changing IP or restarting a worker can't reset it.
+    attempt = await session.scalar(
+        update(SignupIntent)
+        .where(
+            SignupIntent.id == intent.id,
+            SignupIntent.status == "pending_payment",
+            SignupIntent.courtesy_attempts < _MAX_ATTEMPTS,
+        )
+        .values(courtesy_attempts=SignupIntent.courtesy_attempts + 1)
+        .returning(SignupIntent.courtesy_attempts)
+    )
+    if attempt is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, _RECUSA)
 
     normalizado = normalize(code)
     coupon = await session.scalar(
@@ -94,6 +110,7 @@ async def redeem(session: AsyncSession, intent_id, code: str) -> SignupIntent:
                 coupon and coupon.max_uses is not None and coupon.uses >= coupon.max_uses
             ),
         )
+        await session.commit()
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, _RECUSA)
 
     # O cupom decide o plano, não o que o visitante selecionou na vitrine: senão
@@ -113,11 +130,12 @@ async def redeem(session: AsyncSession, intent_id, code: str) -> SignupIntent:
         # "failed") quando o tenant sumiu. No webhook isso é certo — o Stripe
         # precisa do ack. Aqui há alguém esperando na tela: não pode virar sucesso
         # silencioso, e o uso do cupom não pode ser gasto.
+        failure_reason = intent.failure_reason or "activation_failed"
         await session.rollback()
         logger.warning("courtesy_redeem_activation_failed", intent_id=str(intent_id))
         raise HTTPException(
             status.HTTP_409_CONFLICT,
-            intent.failure_reason or "activation_failed",
+            failure_reason,
         )
 
     coupon.uses += 1
@@ -125,7 +143,6 @@ async def redeem(session: AsyncSession, intent_id, code: str) -> SignupIntent:
     logger.info(
         "courtesy_redeemed",
         intent_id=str(intent_id),
-        code=coupon.code,
         plan=coupon.plan_id,
         uses=coupon.uses,
     )

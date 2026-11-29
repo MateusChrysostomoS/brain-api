@@ -468,10 +468,8 @@ async def test_any_patient_uploads_even_unverified_within_the_budgets_and_the_ki
     pclient, monkeypatch
 ):
     """The owner's rule (2026-09-18): a visitor whose e-mail is NOT verified sends files too —
-    as its visit's own handle, at the clinic its link named. What still refuses, before a byte
-    of the file is read: each patient's own budget, a budget shared by the UNVERIFIED uploads
-    of one clinic (a visit is minted per call, so its own budget alone bounds nothing), and
-    the kill switch."""
+    as its visit's own handle, at the clinic its link named. Both the individual budget
+    and the valid-upload budget for the client's address apply."""
     from brain_api.api.portal import patient_access as router_mod
     from brain_api.config import get_settings
 
@@ -489,8 +487,7 @@ async def test_any_patient_uploads_even_unverified_within_the_budgets_and_the_ki
     assert parts["text"]["content"] == b"Meu pedido"
     assert parts["file"]["content"] == image
 
-    # The clinic's shared budget for unverified uploads: a SECOND visit — what a script minting
-    # visits would get — is refused once it is spent...
+    # A second visit from the same client address shares the pending upload budget.
     monkeypatch.setattr(router_mod._pending_attachment_limiter, "_limit_getter", lambda: 1)
     client.cookies.clear()  # otherwise `/pending` resumes the same visit
     other = (await client.post("/patient-access/pending", json={"invite": str(seed.both)})).json()
@@ -510,6 +507,31 @@ async def test_any_patient_uploads_even_unverified_within_the_budgets_and_the_ki
     assert off.status_code == 422
     assert off.json()["detail"]["code"] == "attachment_unsupported_for_product"
     assert len(calls) == 2  # the visitor's upload and the verified patient's first one
+
+
+async def test_pending_upload_budget_is_charged_only_for_valid_files_by_client_address(
+    pclient, monkeypatch
+):
+    from brain_api.api.portal import patient_access as router_mod
+
+    client, _, seed = pclient
+    _configure_mesh(monkeypatch)
+    calls = _mesh(monkeypatch, _queued)
+    first = (await client.post("/patient-access/pending", json={"invite": str(seed.both)})).json()
+    client.cookies.clear()
+    second = (await client.post("/patient-access/pending", json={"invite": str(seed.both)})).json()
+    monkeypatch.setattr(router_mod._pending_attachment_limiter, "_limit_getter", lambda: 1)
+    source = "192.0.2.1"
+    monkeypatch.setattr(router_mod, "client_ip", lambda request: source)
+
+    invalid = await _upload(client, first["pending_token"], "a.png", b"invalid")
+    assert invalid.status_code == 415
+    assert (await _upload(client, first["pending_token"], "a.png", _png())).status_code == 200
+    assert (await _upload(client, second["pending_token"], "a.png", _png())).status_code == 429
+
+    source = "192.0.2.2"
+    assert (await _upload(client, second["pending_token"], "a.png", _png())).status_code == 200
+    assert len(calls) == 2
 
 
 # --- 4) The file comes back only inside its own conversation -----------------------------------

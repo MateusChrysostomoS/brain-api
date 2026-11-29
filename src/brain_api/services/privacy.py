@@ -34,9 +34,8 @@ Idempotent by construction: erasing/exporting an already-erased subject re-runs 
 queries and upstream calls, which naturally yield zero counts / already-empty state.
 """
 
-import hashlib
 from typing import Any, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from fastapi import HTTPException, status
@@ -73,34 +72,6 @@ _FAILED = "failed"
 _SKIPPED_UNCONFIGURED = "skipped_unconfigured"
 _NOT_APPLICABLE = "not_applicable"
 _NON_SUCCESS_STATUSES = (_FAILED, _SKIPPED_UNCONFIGURED)
-
-
-# --- Subject identity: normalize + hash (NEVER store the raw value) -------------------
-
-
-def _normalize_subject_key(
-    subject_type: str, *, email: str | None, wa_id: str | None, tenant_id: UUID | None
-) -> str:
-    """A stable string identifying the subject, built ONLY to be hashed (never stored).
-
-    Distinct subject_type/tenant/identifier combinations must normalize to distinct
-    keys (so the audit hash is a meaningful de-dupe signal) while the SAME subject
-    always re-normalizes to the SAME key (so re-running an erasure/export is traceable
-    as "the same subject" in the audit trail).
-    """
-    if subject_type == "user":
-        assert email is not None  # schema-guaranteed
-        return f"user:{email.strip().lower()}"
-    assert wa_id is not None and tenant_id is not None  # schema-guaranteed
-    key = f"patient:{tenant_id}:{wa_id.strip()}"
-    if email:
-        key += f":{email.strip().lower()}"
-    return key
-
-
-def subject_hash(key: str) -> str:
-    """sha256 hex of the normalized subject key — the ONLY subject reference ever stored."""
-    return hashlib.sha256(key.encode()).hexdigest()
 
 
 # --- Local brain erasure -----------------------------------------------------------
@@ -371,10 +342,7 @@ async def erase_subject(
     it aborts BEFORE any upstream call and before the audit row is written, so refusing
     to erase an admin never gets logged as a (partial) privacy action.
     """
-    subject_key = _normalize_subject_key(
-        payload.subject_type, email=payload.email, wa_id=payload.wa_id, tenant_id=payload.tenant_id
-    )
-    s_hash = subject_hash(subject_key)
+    request_id = uuid4()
 
     if payload.subject_type == "user":
         assert payload.email is not None
@@ -395,9 +363,10 @@ async def erase_subject(
     overall = "completed" if _leg_ok(secretaria_result) and _leg_ok(precheck_result) else "partial"
 
     row = PrivacyRequest(
+        id=request_id,
         kind="erasure",
         subject_type=payload.subject_type,
-        subject_hash=s_hash,
+        subject_hash=str(request_id),
         requested_by=UUID(principal.user_id),
         status=overall,
         result={
@@ -410,13 +379,12 @@ async def erase_subject(
     await session.commit()
     await session.refresh(row)
 
-    # WARNING (this is a destructive, LGPD-relevant action): actor + subject_hash only —
-    # NEVER the raw email/wa_id.
+    # Log the audit row reference without deriving any value from the subject.
     logger.warning(
         "privacy_erasure_executed",
         actor_user_id=principal.user_id,
         subject_type=payload.subject_type,
-        subject_hash=s_hash,
+        request_id=str(request_id),
     )
 
     return {
@@ -434,10 +402,7 @@ async def export_subject(
     """Collect a subject's data across brain + secretaria + precheck; persist ONE audit
     row that stores COUNTS of collected records, NOT the data itself. The response
     (unlike the audit row) carries the full aggregated bundle under each service key."""
-    subject_key = _normalize_subject_key(
-        payload.subject_type, email=payload.email, wa_id=payload.wa_id, tenant_id=payload.tenant_id
-    )
-    s_hash = subject_hash(subject_key)
+    request_id = uuid4()
 
     if payload.subject_type == "user":
         assert payload.email is not None
@@ -458,9 +423,10 @@ async def export_subject(
     overall = "completed" if _leg_ok(secretaria_bundle) and _leg_ok(precheck_bundle) else "partial"
 
     row = PrivacyRequest(
+        id=request_id,
         kind="export",
         subject_type=payload.subject_type,
-        subject_hash=s_hash,
+        subject_hash=str(request_id),
         requested_by=UUID(principal.user_id),
         status=overall,
         result={
@@ -477,7 +443,7 @@ async def export_subject(
         "privacy_export_executed",
         actor_user_id=principal.user_id,
         subject_type=payload.subject_type,
-        subject_hash=s_hash,
+        request_id=str(request_id),
     )
 
     return {

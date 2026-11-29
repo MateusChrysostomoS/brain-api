@@ -22,6 +22,7 @@ from brain_api.services import (
     onboarding,
     signup as signup_service,
 )
+from tests.signup_helpers import signup_email_code, verified_signup
 from tests.test_billing import _event, _install_fake_stripe_httpx, _post_webhook
 from tests.test_rbac import ADMIN_EMAIL, ADMIN_PASSWORD, OWNER_A_EMAIL, _bearer, _token
 
@@ -93,9 +94,9 @@ async def test_signup_intent_requires_password(client):
 
 async def test_signup_intent_existing_email_conflict(client):
     """A user already registered with this email -> 409 (never a second account)."""
-    resp = await client.post(
-        "/public/signup-intents",
-        json=_register_body(email=OWNER_A_EMAIL),
+    resp = await verified_signup(
+        client,
+        _register_body(email=OWNER_A_EMAIL),
     )
     assert resp.status_code == 409
 
@@ -116,9 +117,9 @@ async def test_signup_intent_honeypot_dropped(client):
 
 
 async def test_signup_intent_happy_path_registers_and_returns_session(client):
-    resp = await client.post(
-        "/public/signup-intents",
-        json=_register_body(
+    resp = await verified_signup(
+        client,
+        _register_body(
             name="Dr. Lead", clinic_name="Clinica Nova", email="cold.lead@example.com"
         ),
     )
@@ -138,9 +139,9 @@ async def test_signup_intent_happy_path_registers_and_returns_session(client):
 async def test_register_owner_can_login_immediately_before_payment(client):
     """The core fix: after the first card, the owner can log in normally with the password
     they chose — WITHOUT ever finishing the wizard or paying."""
-    resp = await client.post(
-        "/public/signup-intents",
-        json=_register_body(email="login.now@example.com"),
+    resp = await verified_signup(
+        client,
+        _register_body(email="login.now@example.com"),
     )
     assert resp.status_code == 201, resp.text
 
@@ -155,9 +156,9 @@ async def test_registered_but_unpaid_tenant_is_not_entitled(client):
     """A freshly registered, unpaid tenant resolves cleanly to a coherent "nothing
     purchased yet" entitlement (both products off, status inactive) — never a 404/500 —
     so the /app NoEntitlementsPanel renders."""
-    resp = await client.post(
-        "/public/signup-intents",
-        json=_register_body(email="not.entitled@example.com"),
+    resp = await verified_signup(
+        client,
+        _register_body(email="not.entitled@example.com"),
     )
     assert resp.status_code == 201, resp.text
     access_token = resp.json()["session"]["access_token"]
@@ -175,9 +176,9 @@ async def test_registered_but_unpaid_tenant_is_not_entitled(client):
 
 async def _register(client, *, email: str, catalog_ids: list[str]) -> str:
     """Register a lead (first card) and return its intent_id."""
-    resp = await client.post(
-        "/public/signup-intents",
-        json=_register_body(email=email, catalog_ids=catalog_ids),
+    resp = await verified_signup(
+        client,
+        _register_body(email=email, catalog_ids=catalog_ids),
     )
     assert resp.status_code == 201, resp.text
     return resp.json()["intent_id"]
@@ -216,7 +217,13 @@ def _install_setup_mode_stripe_fakes(
 
     async def fake_stripe_get(path: str) -> dict:
         if path.startswith("/v1/setup_intents/"):
-            return {"id": path.rsplit("/", 1)[-1], "payment_method": payment_method}
+            method = payment_method
+            if "expand" in path and method:
+                method = {
+                    "id": method,
+                    "card": {"fingerprint": "fingerprint_for_signup_test"},
+                }
+            return {"payment_method": method}
         raise AssertionError(f"unexpected _stripe_get path: {path}")
 
     async def fake_stripe_post(
@@ -872,7 +879,7 @@ async def test_onboarding_status_unknown_session_404(client):
     assert resp.status_code == 404
 
 
-async def test_onboarding_status_pending_then_ready_with_token_rotation(client, monkeypatch):
+async def test_onboarding_status_pending_then_ready_without_login_credential(client, monkeypatch):
     intent_id = await _register(
         client, email="status.flow@example.com", catalog_ids=["secretaria_basico"]
     )
@@ -902,84 +909,35 @@ async def test_onboarding_status_pending_then_ready_with_token_rotation(client, 
     body_1 = ready_1.json()
     assert body_1["status"] == "ready"
     assert body_1["products"] == {"secretaria": True, "precheck": False}
-    assert body_1["onboarding_token"]
+    assert body_1["onboarding_token"] is None
 
     ready_2 = await client.get("/public/onboarding-status", params={"session_id": "cs_status_flow"})
-    body_2 = ready_2.json()
-    assert body_2["onboarding_token"]
-    # Every poll before redemption rotates the token.
-    assert body_2["onboarding_token"] != body_1["onboarding_token"]
-
-    # The FIRST (already-rotated) token no longer works.
-    stale_exchange = await client.post(
-        "/auth/exchange-onboarding-token", json={"token": body_1["onboarding_token"]}
-    )
-    assert stale_exchange.status_code == 401
-
-    # The current token exchanges for a real session (the resume-in-another-browser path).
-    exchange = await client.post(
-        "/auth/exchange-onboarding-token", json={"token": body_2["onboarding_token"]}
-    )
-    assert exchange.status_code == 200, exchange.text
-    token_body = exchange.json()
-    assert token_body["access_token"]
-    assert token_body["refresh_token"]
-
-    me = await client.get("/auth/me", headers=_bearer(token_body["access_token"]))
-    assert me.status_code == 200, me.text
-    assert me.json()["user"]["email"] == "status.flow@example.com"
-
-    # Once redeemed, onboarding_token stays null on every subsequent poll.
-    after_use = await client.get(
-        "/public/onboarding-status", params={"session_id": "cs_status_flow"}
-    )
-    after_body = after_use.json()
-    assert after_body["status"] == "ready"
-    assert after_body["onboarding_token"] is None
-
-    # Re-exchanging the now-used token is rejected.
-    reuse = await client.post(
-        "/auth/exchange-onboarding-token", json={"token": body_2["onboarding_token"]}
-    )
-    assert reuse.status_code == 401
-    assert reuse.json()["detail"] == "invalid_onboarding_token"
+    assert ready_2.json() == body_1
 
 
-async def test_onboarding_status_expired_token_rejected(client, monkeypatch):
+async def test_previously_issued_onboarding_token_cannot_be_exchanged(client):
+    from datetime import UTC, datetime, timedelta
+
+    from brain_api.core.database import get_session
+    from brain_api.core.security import hash_refresh_token
+    from brain_api.main import app
+    from brain_api.models import SignupIntent
+
     intent_id = await _register(
-        client, email="status.expired@example.com", catalog_ids=["secretaria_basico"]
+        client, email="status.legacy@example.com", catalog_ids=["precheck_basic"]
     )
-    captured: dict = {}
-    _install_fake_stripe_httpx(
-        monkeypatch, captured, {"id": "cs_status_expired", "url": "https://checkout.stripe.test/z"}
-    )
-    assert (
-        await client.post("/public/checkout-sessions", json={"intent_id": intent_id})
-    ).status_code == 200
+    raw_token = "historical-token-before-remediation"
+    async for session in app.dependency_overrides[get_session]():
+        row = await session.get(SignupIntent, UUID(intent_id))
+        row.status = "completed"
+        row.onboarding_token_hash = hash_refresh_token(raw_token)
+        row.onboarding_token_expires_at = datetime.now(UTC) + timedelta(minutes=10)
+        await session.commit()
 
-    obj = {
-        "customer": "cus_expired",
-        "subscription": "sub_expired",
-        "metadata": {"kind": "signup_intent", "signup_intent_id": intent_id},
-    }
-    assert (
-        await _post_webhook(client, _event("evt_expired", "checkout.session.completed", obj))
-    ).status_code == 200
-
-    # Force the token minted by THIS poll to be already expired.
-    monkeypatch.setattr(
-        signup_service,
-        "get_settings",
-        lambda: SimpleNamespace(ONBOARDING_TOKEN_EXPIRE_MINUTES=-5),
-    )
-    ready = await client.get(
-        "/public/onboarding-status", params={"session_id": "cs_status_expired"}
-    )
-    token = ready.json()["onboarding_token"]
-    assert token
-
-    expired_exchange = await client.post("/auth/exchange-onboarding-token", json={"token": token})
-    assert expired_exchange.status_code == 401
+    exchange = await client.post("/auth/exchange-onboarding-token", json={"token": raw_token})
+    assert exchange.status_code == 401
+    assert exchange.json()["detail"] == "invalid_onboarding_token"
+    assert "set-cookie" not in exchange.headers
 
 
 # --- Webhook activation: inert -> active entitlement ----------------------------------
@@ -1080,10 +1038,11 @@ async def test_signup_intent_rate_limited(client, monkeypatch):
     from brain_api.api import public_signup
     from brain_api.core.ratelimit import SlidingWindowLimiter
 
+    code = await signup_email_code(client, "rate1@example.com")
     monkeypatch.setattr(public_signup, "_limiter", SlidingWindowLimiter("t", lambda: 1))
 
     first = await client.post(
-        "/public/signup-intents", json=_register_body(email="rate1@example.com")
+        "/public/signup-intents", json=_register_body(email="rate1@example.com", email_code=code)
     )
     assert first.status_code == 201
     second = await client.post(
@@ -1107,9 +1066,7 @@ async def test_attach_intake_endpoint_requires_doctor_token(client):
 async def test_attach_intake_endpoint_stores_intake_on_intent(client):
     """The authenticated mid-wizard call attaches the intake to the caller's pending intent,
     which the webhook then reads to seed onboarding state."""
-    reg = await client.post(
-        "/public/signup-intents", json=_register_body(email="intake.http@example.com")
-    )
+    reg = await verified_signup(client, _register_body(email="intake.http@example.com"))
     assert reg.status_code == 201, reg.text
     access_token = reg.json()["session"]["access_token"]
 
@@ -1122,9 +1079,7 @@ async def test_attach_intake_endpoint_stores_intake_on_intent(client):
 
 
 async def test_attach_intake_rejects_invalid_literal(client):
-    reg = await client.post(
-        "/public/signup-intents", json=_register_body(email="intake.badhttp@example.com")
-    )
+    reg = await verified_signup(client, _register_body(email="intake.badhttp@example.com"))
     access_token = reg.json()["session"]["access_token"]
     resp = await client.post(
         "/doctor/onboarding/intake",

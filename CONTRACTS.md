@@ -1,5 +1,7 @@
 # brain-api — API & Data Contracts (Phase 1)
 
+The [security checkpoint](docs/CHECKPOINT_auditoria_seguranca_20261127.md) records the TASK-100 rollout and the controls spanning multiple services.
+
 ## Additive contract: tenant patient cleanup (TASK-029, integrated into local main)
 
 Admin JWT (`require_role("admin")`) gates `GET /admin/tenants/{tenant_id}/patient-cleanup/preview` and `POST /admin/tenants/{tenant_id}/patient-cleanup`. POST body requires strict boolean `confirm=true` and exact `clinic_name`. Response contains `tenant_id`, `clinic_name`, aggregate `status` (`ready/blocked/completed/partial`), `products` with per-product `status/counts/blockers/warnings`, and global `warnings`. No patient content is returned. Brain calls SecretarIA via `X-Internal-Api-Key` and Precheck via `X-Internal-Token`, using existing configuration. A partial operation is retryable; no distributed rollback. Scope, prerequisites and Swagger workflow: [checkpoint](docs/CHECKPOINT_tenant_patient_cleanup.md). Not deployed.
@@ -110,8 +112,8 @@ Exchange email + password for a brain-api access token.
 - `401` `{"detail": "Credenciais inválidas"}` — unknown email OR bad password
   (do **not** distinguish the two; same message, constant-time-ish path)
 - `422` validation error (malformed email, password > 72 bytes)
-- `429` rate limited — per-IP sliding window, `AUTH_RATE_LIMIT_PER_MIN` (default 10/min,
-  in-process, fail-open; see §5). Shared budget with `/auth/refresh`.
+- `429` rate limited. The per-IP budget (`AUTH_RATE_LIMIT_PER_MIN`, 10/min) is shared
+  with `/auth/refresh`. Password attempts also spend the shared per-address budget (§5).
 
 **JWT claims** (HS256, `SECRET_KEY`, pinned `algorithms=["HS256"]`)
 | claim | value |
@@ -542,13 +544,16 @@ deliberately NOT validated against `services/catalog.py`. See
 - `POST /auth/token` + `POST /auth/refresh`: **implemented** — shared per-IP sliding
   window (`AUTH_RATE_LIMIT_PER_MIN`, default 10/min, `core/ratelimit.py`) to blunt
   credential stuffing / token brute force. `0` disables (hermetic tests).
+- `POST /auth/token` and `POST /auth/account/login` share a database-backed budget
+  of 10 password attempts per five minutes, keyed by the normalized address.
+  Current-password checks in `POST /auth/set-password` spend the same budget.
 - `POST /public/launch-waitlist` (§4.2): its OWN bucket
   (`WAITLIST_RATE_LIMIT_PER_MIN`, default 5/min) — deliberately NOT the `/public/*` signup
   bucket, so a pre-launch marketing form can never eat the budget the real checkout funnel
   depends on. One limiter instance per protected surface is the rule here.
 
-These are best-effort and must never 500 if the limiter backend is unavailable
-(fail-open for availability, since no Redis is in play).
+The in-process limits fail open. Password checks depend on a successfully persisted
+attempt. Invitation budgets use the same database enforcement (§16.3).
 
 ---
 
@@ -598,7 +603,7 @@ for `updated_at`). Conventions exactly mirror `secretarIA` models.
 | `created_at` | DateTime(tz) | server_default now() |
 | `updated_at` | DateTime(tz) | server_default now(), onupdate now() |
 | `professional_id` | UUID | nullable, **no FK** — cross-service value reference to `secretaria.professionals.id` (same convention as `tenant_id`-style refs elsewhere, §0 of the onboarding contract). Carried into the JWT (§16.4). **Always NULL for a `secretary`** — the role is defined by not being bookable (§12) |
-| `invite_token_hash` | String(64) | nullable, indexed; sha256 of a professional- **or secretary**-invite token (`hash_refresh_token`), single-use, §16.3. Redemption (`POST /auth/exchange-invite-token`) is role-agnostic: it resolves the user by token hash and mints that user's normal session, so the secretary invite reuses it unchanged |
+| `invite_token_hash` | String(64) | nullable, indexed; sha256 of a professional- or secretary-invite token, single-use (§16.3). Redemption gives the invited user scoped password setup proof. |
 | `invite_token_expires_at` | DateTime(tz) | nullable; `INVITE_TOKEN_EXPIRE_HOURS` from mint, §16.3 |
 | `reset_token_hash` | String(64) | nullable, indexed; sha256 of a password-reset token (`hash_refresh_token`), single-use, §2.6. Deliberately mirrors `invite_token_hash` above — same scheme, no separate table. Added by migration `0014_password_reset` |
 | `reset_token_expires_at` | DateTime(tz) | nullable; `PASSWORD_RESET_TOKEN_EXPIRE_MINUTES` (default 15) from mint, §2.6. Minted only by a correct e-mailed code (TASK-056); one pending per user |
@@ -714,7 +719,7 @@ the only thing that authorizes minting a PreCheck token for a brain login (§10)
 | `id` | UUID | PK |
 | `kind` | String(16) | not null; `erasure` \| `export` |
 | `subject_type` | String(16) | not null; `patient` \| `user` |
-| `subject_hash` | String(64) | not null, indexed; sha256 hex of the **normalized** subject key — NEVER the raw email/wa_id |
+| `subject_hash` | String(64) | not null, indexed; legacy field holding the opaque request ID |
 | `requested_by` | UUID FK → `users.id` `ON DELETE SET NULL` | nullable; the acting admin (the audit row outlives the admin account) |
 | `status` | String(16) | not null; `completed` \| `partial` |
 | `result` | JSON | not null; COUNTS + per-service status ONLY — never personal data |
@@ -750,13 +755,9 @@ the only thing that authorizes minting a PreCheck token for a brain login (§10)
 | `stripe_session_id` | String(255) | nullable, indexed; the latest Checkout Session for this intent (a retry overwrites it) |
 | `stripe_customer_id` / `stripe_subscription_id` | String(64) | nullable |
 | `tenant_id` | UUID FK → `tenants.id` `ON DELETE SET NULL` | nullable in schema, but set at REGISTRATION now (`register_signup` links the tenant immediately — no longer deferred to the webhook) |
-| `onboarding_token_hash` | String(64) | nullable, **unique**, indexed; sha256 of the one-time onboarding token (`hash_refresh_token` — same primitive `RefreshToken` uses). Rotated on every `GET /public/onboarding-status` poll until redeemed |
+| `onboarding_token_hash` | String(64) | Legacy. Migration 0036 clears this field. Checkout no longer issues login credentials. |
 | `onboarding_token_expires_at` / `onboarding_token_used_at` | DateTime(tz) | nullable |
 | `created_at` / `updated_at` | DateTime(tz) | server_default now() (`updated_at` also onupdate now()) |
-
-> The onboarding token's PLAINTEXT is only ever handed back by the synchronous
-> `GET /public/onboarding-status` poll (never the webhook) — only its hash is persisted.
-> §15 has the full lifecycle.
 
 Migration **`0001`** creates `tenants`/`users`/`entitlements`/`demo_requests`; migration
 **`0002`** adds `precheck_account_links`; migration **`0003`** adds `refresh_tokens` +
@@ -889,7 +890,8 @@ it with its existing, **unchanged** auth.
 
 **Flow (`services/sso.py`):**
 1. Resolve entitlements in-process (the same `resolve_entitlement` as §3 — **no Stripe**).
-   If `products.precheck` is false → **`403 {"detail": "precheck_not_entitled"}`**.
+   Require `products.precheck` and status `active` or `trialing`. Otherwise return
+   **`403 {"detail": "precheck_not_entitled"}`**.
 2. Look up `precheck_account_links` by `brain_user_id` (the JWT `sub`). No row →
    **`409 {"detail": "precheck_account_not_linked"}`** (a typed signal, not a crash — the
    portal shows "ask your admin to connect your PreCheck account"). Defense-in-depth: if
@@ -1237,15 +1239,11 @@ token via `core/subscription.py::verify_subscription_token`. That seam is now RE
    `payment_state` and opens the hub on `active` — risk accepted by the owner, see
    `docs/CHECKPOINT_pagamento_sem_bloqueio_portal.md`.
 
-   `agenda_scope` (2026-10-09, owner decision A) is read LIVE from the user named by
-   the token's `act` claim (`services/hub_scope.py`): `"clinic"` for a secretary,
-   a manager, a doctor with `is_owner`/`is_manager`, and the legacy `tenant_owner`;
-   `"own"` for any other doctor and anything that cannot be proven (unknown or
-   malformed actor, user of another tenant, unknown role, refused token).
-   Refused sessions always carry `"own"`, even when their actor is an owner.
-   `professional_id` remains the parse-safe token claim; `active` and id semantics
-   are unchanged. secretarIA R7 enforces this on its hub agenda: `"own"` sees only
-   that professional's appointments, none when `professional_id` is null.
+   `agenda_scope` is read from the current tenant membership named by the token's
+   `act` claim. Secretaries receive `"clinic"`. Doctors and managers receive
+   `"own"`, including owners. With `"own"` and no current `professional_id`,
+   the agenda is empty. Refused or indeterminate tokens receive `"own"`.
+   The secretarIA hub enforces this scope on reads and writes.
    `role` / `is_owner` / `is_manager` (TASK-020) are the acting user's role claims, copied
    parse-safe from the TOKEN (not re-read live, unlike `agenda_scope`): a wrong type or a
    missing claim yields `null`, never a 500. secretarIA uses them to gate manager-only
@@ -1572,16 +1570,21 @@ they differ only in the Stripe form-key prefix and in where the trial is attache
   (silent under-billing). `price_not_configured:{plan.id}` (503) is raised whenever the
   plan has NEITHER a direct price NOR all three companions. Add-ons are unaffected —
   each still requires its own price regardless of how the plan itself is billed.
-- **Subscription trial — same setting, two attachment points.** On the AUTHENTICATED
-  builder, `_apply_trial` adds
-  `subscription_data[trial_period_days]=<STRIPE_TRIAL_PERIOD_DAYS>` to the Checkout
-  payload whenever that setting is `> 0` (default `0`/off, §7; the deployed value is 75),
-  for every subscription-mode Checkout Session regardless of plan. The COLD-SIGNUP path
-  cannot: its session is `mode=setup` and carries no subscription, so
-  `_create_subscription_for_signup` puts the same value on the subscription it creates as
-  a TOP-LEVEL `trial_period_days` instead, and `_apply_setup_custom_text` (not
-  `_apply_trial`) supplies that page's billing wording. Both read the one setting, so the
-  trial length still cannot drift between the two paths.
+- **Connection trial.** Eligibility is checked when the signup webhook retrieves the
+  saved card. Each card fingerprint, normalized e-mail and normalized phone can claim
+  one connection trial. A past claim or unavailable card fingerprint leaves signup
+  unpaid and requires an explicit paid checkout. For the combined plan, secretarIA
+  activates during the connection trial and PreCheck activates after payment.
+- **Authenticated checkout.** All selections are paid. A durable four-per-minute
+  budget applies per tenant, and identical requests share a Stripe idempotency key
+  for two minutes.
+- **PreCheck tier upgrade.** A higher tier starts a new paid cycle with a credit for
+  unused time on the prior plan. Stripe must confirm the invoice payment before the
+  new quota is saved. An active subscription with automatic collection is required.
+  This endpoint refuses tier reductions.
+- **Webhook ordering.** Subscription creation and updates use the signed Stripe
+  event timestamp. A recorded deletion prevents delayed events from reactivating
+  that subscription. Same-second updates are reconciled against the live subscription.
 
 These are pure request-building additions, but the webhook recompute (§13.1) DOES need to
 know about them: with no anchor price, a fully-metered subscription's `items` are ONLY the
@@ -1852,12 +1855,13 @@ writes an *inert* row, never a paid one).
 
 | method | path | auth | notes |
 |---|---|---|---|
-| `POST` | `/public/signup-intents` | public | REGISTERS the lead at the first card. Body: `name`, `clinic_name`, `email`, `whatsapp_phone`, **`password`** (8-72 chars, ≥1 letter + ≥1 digit — same policy as `set-password`, else `422`), `catalog_ids` (exactly one assignable non-free plan id + any number of add-on ids, else `422`), optional `intake` (§15.1a), honeypot `website`. Creates the Tenant + owner User (this password) + INERT Entitlement + linked intent in one transaction (`register_signup`). `201 {intent_id, session}` where `session` is the SAME `TokenResponse` (§2.1) login returns — the caller saves it immediately and is logged in from here on. `409 email_already_registered` (up-front check AND the `users.email` unique constraint). A filled honeypot silently accepts-and-drops (`201` with a synthetic all-zero id + empty session, never persisted — mirrors `POST /demo-requests`, §5) |
+| `POST` | `/public/signup-email-code` | public | Body `{email, website?}`. Uniform `202` with no account lookup. A short-lived, single-use code proves mailbox access before signup. |
+| `POST` | `/public/signup-intents` | public | REGISTERS the lead at the first card. Body: `name`, `clinic_name`, `email`, verified `email_code`, `whatsapp_phone`, **`password`** (8-72 chars, ≥1 letter + ≥1 digit — same policy as `set-password`, else `422`), `catalog_ids` (exactly one assignable non-free plan id + any number of add-on ids, else `422`), optional `intake` (§15.1a), honeypot `website`. Creates the Tenant + owner User (this password) + INERT Entitlement + linked intent in one transaction (`register_signup`). `201 {intent_id, session}` where `session` is the SAME `TokenResponse` (§2.1) login returns — the caller saves it immediately and is logged in from here on. `409 email_already_registered` (up-front check AND the `users.email` unique constraint). A filled honeypot silently accepts-and-drops (`201` with a synthetic all-zero id + empty session, never persisted — mirrors `POST /demo-requests`, §5) |
 | `PATCH` | `/public/signup-intents/{intent_id}` | public | **(corrections round, 2026-07-22)** Body `{catalog_ids}` — replaces the selection on a still-`pending_payment` intent (the pre-checkout add-on picker, called right before `POST /public/checkout-sessions`). Re-validates with the SAME rule as registration above (`schemas.signup._validate_catalog_ids`, factored out and shared by both schemas): known ids only, exactly one assignable non-free plan, else `422`. `404 signup_intent_not_found` unknown id; `409 intent_not_pending` once `status != "pending_payment"`; `409 plan_change_not_allowed` if the derived plan differs from the one already stored (add-ons are the only mutable part); `409 addon_not_available` if a requested add-on has no price in `billing.price_id_for` for this environment (defense-in-depth on top of the `addons` field below). `200 {intent_id, catalog_ids, status}`, persisted order normalized (plan id first, add-ons deduped). Shares the SAME `_limiter` bucket as the other three `/public/*` routes in this table |
 | `POST` | `/public/checkout-sessions` | public | Body `{intent_id}`. Creates a **`mode=setup`** Checkout Session (card capture ONLY — no line items, no subscription, no trial) for a `pending_payment` intent; `404` unknown intent, `409` already left `pending_payment`. Setup mode is deliberate: Stripe's hosted page renders an unsuppressable "X-day free trial" banner for any subscription-mode session carrying a trial, and that framing is the one this product does not want. The real subscription (same `STRIPE_TRIAL_PERIOD_DAYS`) is created server-side at webhook time (§15.2 step 0). Setup-mode specifics, all verified against the live Stripe API: `currency` (`STRIPE_SETUP_CURRENCY`, §7) is REQUIRED — there are no prices to infer it from; `customer_creation=always` is REQUIRED — Stripe otherwise defaults to `if_required`, `customer_email` alone does not make one required, and a completed session comes back `customer: null`, leaving nothing to subscribe; `phone_number_collection` is REJECTED (payment/subscription mode only — the number already rides `SignupIntent.whatsapp_phone` anyway). `client_reference_id`/`metadata[signup_intent_id]` carry the INTENT id (never a tenant id — the routing invariant), tagged `metadata[kind]=signup_intent` so the webhook (§13.1/15.2) routes it here instead of the tenant-linking path. `billing.validate_selection` (§13.3) still runs, purely to FAIL FAST (422/503) before a checkout URL is handed to the buyer; the selection is re-derived at webhook time, where it actually builds the subscription items. `billing._apply_setup_custom_text` supplies the only billing wording on the page. `200 {checkout_url}`; `503`/`502` as §13's checkout errors. Nothing marks an intent as "checkout started", so a buyer who abandons and retries simply gets a second session (the intent keeps only the LATEST `stripe_session_id`) |
-| `GET` | `/public/onboarding-status?session_id=` | public | Resolves a Checkout Session id back to its intent: `{status: "pending"\|"ready"\|"failed", products, onboarding_token}`. `ready` = the webhook ACTIVATED the entitlement. While `ready` and unredeemed, MINTS (and rotates on every poll) the one-time onboarding token — now a FALLBACK for resuming in a browser that never got the registration session; only this synchronous poll can hand the plaintext to the browser, and only its sha256 (§6.6) is ever persisted. `404` unknown session id |
-| `POST` | `/auth/exchange-onboarding-token` | public | Body `{token}`. Redeems the token from the poll above; `401 invalid_onboarding_token` if unknown/expired/already-used/unprovisioned. Success mints the SAME session pair a password login would (§2.1 `TokenResponse` shape, access+refresh) for the tenant's owner user. Rate-limited on the shared `/auth` budget (§5, `AUTH_RATE_LIMIT_PER_MIN`) |
-| `POST` | `/auth/set-password` | Bearer | Body `{new_password}`. Lets the authenticated caller replace THEIR OWN password. Cold-signup OWNERS no longer need it (they set a real password at registration above); it remains the **second step of the professional-invite flow** (§16.3), where an invited `doctor` (legacy: `tenant_staff`) user starts on a random, never-communicated password. `204`; `401` missing/invalid/expired token |
+| `GET` | `/public/onboarding-status?session_id=` | public | Resolves a Checkout Session id to `{status, products, onboarding_token: null}`. Unknown IDs return 404. |
+| `POST` | `/auth/exchange-onboarding-token` | public | Compatibility endpoint. Always rejects legacy checkout tokens with `401 invalid_onboarding_token`. Owners sign in through the regular session or login. |
+| `POST` | `/auth/set-password` | Bearer | Body `{new_password, current_password?}`. An established credential requires its current password. Valid invitation setup proof (§16.3) sets the first password without that field. `204` success, `401` invalid or expired proof, `403 current_password_required` missing or incorrect current password. A successful change invalidates prior access and refresh generations. The invitation flow plants the initial refresh cookie on the `204` response. |
 | `GET` | `/public/checkout-config` | public | `200 {trial_period_days: <STRIPE_TRIAL_PERIOD_DAYS>, addons: [{id, available}]}` — static, non-secret checkout-funnel config so the pre-checkout disclosure copy can quote the REAL deployed trial length instead of a hardcoded second source of truth. `addons` **(corrections round, 2026-07-22)**: one entry per `catalog.ADDON_IDS` id, stable alphabetical order, `available` = `billing.price_id_for(id)` is configured in this environment (same lookup the PATCH route's `addon_not_available` guard above uses). Deliberately NOT part of the shared `_limiter` bucket above (no rate limit, no DB touch) — a pricing-page view must never eat the per-IP signup budget |
 
 #### 15.1a Pre-checkout intake (`IntakeIn`)
@@ -2026,13 +2030,18 @@ accepts owner OR secretary.
 | `GET` | `/doctor/secretaries` | The tenant's `secretary` users. Purely LOCAL — a secretary has no row in secretaria's `professionals`, so there is no config-status join and no completeness state. `200 {items: [{user_id, name, email, invite_pending, created_at}]}` |
 | `POST` | `/doctor/secretaries/invites` | Body `{name, email}` (no `specialty`). `409 email_already_registered`. Creates a local `secretary` `User` with `professional_id=None` and mints the same single-use invite token as the professional invite. **Does NOT call `secretaria_provisioning.create_professional`** — no `professionals` row is created, which is what keeps a receptionist out of the agenda; consequently there is no `502` branch (no sibling service is touched before the commit). Sends the fail-soft `professional_invite` email — the template is REUSED deliberately: its copy is already team-generic ("Você foi adicionado(a) à equipe da {clinic_name}…") and an unknown template id would be a SILENT no-send in secretaria (`transactional_email_unknown_template`). `201 {user_id, invite_link}` — `invite_link` always present |
 
-Invite redemption: `POST /auth/exchange-invite-token` (`api/auth.py`) — body `{token}`,
-mirrors `POST /auth/exchange-onboarding-token` (§15.1) almost exactly (same
-`TokenResponse` shape, same shared `/auth` rate-limit budget, `401 invalid_invite_token`).
-`services/auth.py::exchange_invite_token` nulls `invite_token_hash`/
-`invite_token_expires_at` in the same commit as issuing the session. The invited
-professional then calls `POST /auth/set-password` (§15.1) — same endpoint the cold-signup
-owner flow uses.
+Team invitations require a clinic manager and an active or trialing entitlement with
+an enabled product. Creation, resend, and restoration that sends an email share daily
+budgets of 40 deliveries per clinic and 20 per actor across clinics. At most 50 non-revoked
+members can be pending first access. The API returns
+`403 team_invites_require_active_product`, `409 team_pending_invite_limit`, or
+`429 team_invite_rate_limit` when the guard refuses the request.
+
+Legacy invitation links are redeemed through `POST /auth/exchange-invite-token` with
+`{token}`. Redemption consumes the link and returns the `TokenResponse` shape with
+`refresh_token: null` and a 15-minute bearer proof accepted by `POST /auth/set-password`.
+The resulting `204` plants a refresh cookie for the new credential generation. The client
+can then exchange that cookie for a full staff session through `POST /auth/refresh`.
 
 ### 16.4 JWT `professional_id` claim
 

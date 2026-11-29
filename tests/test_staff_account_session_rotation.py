@@ -280,16 +280,14 @@ async def test_cookie_names_its_row(client):
     assert resumed.cookies.get(COOKIE) != cookie
 
 
-async def test_new_format_cookie_with_a_wrong_secret_ends_the_account(db_session):
+async def test_new_format_cookie_with_a_wrong_secret_preserves_the_account(db_session):
     account, a, _, _ = await seed(db_session)
     row, raw = await service.open_account_session(db_session, account)
     token = _clinical(a, row)
     with pytest.raises(HTTPException):
         await service.rotate_account_session(db_session, f"{row.id}.garbage")
-    with pytest.raises(HTTPException):
-        await _principal(db_session, token)
-    with pytest.raises(HTTPException):
-        await service.rotate_account_session(db_session, raw)
+    assert (await _principal(db_session, token)).user_id == str(a.id)
+    assert (await service.rotate_account_session(db_session, raw))[2]
 
 
 @pytest.mark.parametrize(

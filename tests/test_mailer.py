@@ -30,6 +30,7 @@ CALLER_VARIABLES = {
         "link": "https://brain.example.com/convite?token=abc",
     },
     "patient_access_otp": {"code": "654321", "ttl_minutes": 10},
+    "signup_email_code": {"code": "87654321", "ttl_minutes": 10},
     # TASK-093 — services/payment_notices.py: clinic name + billing link, nothing else.
     "payment_attention": {
         "clinic_name": "Clínica X",
@@ -110,6 +111,20 @@ async def test_header_injection_is_flattened(smtp_on):
     to, subject, _ = smtp_on[0]
     assert "\n" not in subject and "\r" not in subject
     assert "\n" not in to and "\r" not in to
+
+
+@pytest.mark.parametrize(
+    "template", ["staff_membership_invite", "professional_invite", "staff_temporary_password"]
+)
+def test_invitation_labels_cannot_add_links_or_body_lines(template):
+    subject, body = render(
+        template,
+        dict(CALLER_VARIABLES[template], name="Dra.\nAna", clinic_name="example.test"),
+    )
+    assert "example.test" not in subject + body
+    assert "Dra. Ana" in body
+    assert "clínica contratante" in body
+    assert "https://" in body
 
 
 async def test_smtp_failure_returns_false(monkeypatch, smtp_on):

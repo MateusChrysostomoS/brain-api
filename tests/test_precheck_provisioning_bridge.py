@@ -32,6 +32,7 @@ async def _tenant_com_precheck(db_session, *, precheck=True, clinic_name="Clíni
         Entitlement(
             tenant_id=tenant.id,
             plan="precheck_basic" if precheck else "secretaria_basico",
+            status="active",
             precheck_enabled=precheck,
             secretaria_enabled=not precheck,
         )

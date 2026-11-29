@@ -1,5 +1,8 @@
 # CHECKPOINT — TASK-098: tetos persistidos do código do Portal, IP confiável, limite de texto
 
+A configuração final para publicação e os ajustes nos desafios do paciente estão no
+[checkpoint da TASK-100](CHECKPOINT_auditoria_seguranca_20261127.md). Use esse roteiro de publicação.
+
 Estado: **LOCAL**, branch `task/TASK-098-portal-codigo-limites` (base `main` 0162492). Sem push, sem
 deploy. Origem: achados S2-01/S1-01, S2-02/S1-02 e S2-03 (lado brain-api) da auditoria TASK-095.
 

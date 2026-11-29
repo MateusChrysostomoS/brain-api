@@ -22,12 +22,16 @@ from passlib.context import CryptContext
 
 from brain_api.config import get_settings
 
+STAFF_INVITE_PASSWORD_SCOPE = "staff_invite_password_setup"
+STAFF_INVITE_PASSWORD_TTL = timedelta(minutes=15)
+
 
 def staff_token_key(scope: str, secret: str) -> str:
     """Purpose-separated keys: permissive shared-key consumers cannot accept staff proof."""
     salts = {
         "staff_account": b"brain-api/staff-account/v1",
         "staff_password_setup": b"brain-api/staff-password-setup/v1",
+        STAFF_INVITE_PASSWORD_SCOPE: b"brain-api/staff-invite-password-setup/v1",
     }
     if not secret or scope not in salts:
         raise ValueError("staff_auth_not_configured")
@@ -86,6 +90,7 @@ def create_access_token(
     is_manager: bool = False,
     credential_version: int = 0,
     account_session_id: str | None = None,
+    invite_password_setup: bool = False,
 ) -> str:
     """Mint a short-lived access token. `sub` is the brain user id (UUID string).
 
@@ -114,6 +119,13 @@ def create_access_token(
         claims["professional_id"] = professional_id
     if account_session_id:
         claims["account_sid"] = account_session_id
+    if invite_password_setup:
+        claims["scope"] = STAFF_INVITE_PASSWORD_SCOPE
+        claims["exp"] = now + STAFF_INVITE_PASSWORD_TTL
+        return jwt.encode(
+            claims, staff_token_key(STAFF_INVITE_PASSWORD_SCOPE, settings.SECRET_KEY),
+            algorithm=ALGORITHM,
+        )
     return jwt.encode(claims, settings.SECRET_KEY, algorithm=ALGORITHM)
 
 

@@ -24,6 +24,11 @@ from brain_api.models.refresh_token import RefreshToken
 from brain_api.models.security_rate_event import SecurityRateEvent
 from brain_api.models.signup_attempt import SignupAttempt
 from brain_api.models.signup_intent import SignupIntent
+from brain_api.models.signup_security import (
+    SignupEmailChallenge,
+    SignupTrialClaim,
+    StripeSubscriptionEventOrder,
+)
 from brain_api.models.staff_account import (
     StaffAccount,
     StaffAccountResetCode,
@@ -54,12 +59,15 @@ __all__ = [
     "RefreshToken",
     "SecurityRateEvent",
     "SignupAttempt",
+    "SignupEmailChallenge",
     "SignupIntent",
+    "SignupTrialClaim",
     "StaffPasswordResetCode",
     "StaffAccount",
     "StaffAccountResetCode",
     "StaffAccountSession",
     "StaffMembershipInvite",
+    "StripeSubscriptionEventOrder",
     "Tenant",
     "UsageEvent",
     "User",

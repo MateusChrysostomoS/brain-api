@@ -88,7 +88,7 @@ def _extended_fake_settings(**overrides) -> SimpleNamespace:
     return SimpleNamespace(**base)
 
 
-async def test_existing_tenant_checkout_appends_all_three_metered_companions_and_trial(
+async def test_existing_tenant_checkout_appends_all_three_metered_companions_without_trial(
     client, monkeypatch
 ):
     captured: dict = {}
@@ -117,7 +117,7 @@ async def test_existing_tenant_checkout_appends_all_three_metered_companions_and
     assert "line_items[2][quantity]" not in data
     assert data["line_items[3][price]"] == "price_ferro_meter_reminders"
     assert "line_items[3][quantity]" not in data
-    assert data["subscription_data[trial_period_days]"] == "75"
+    assert "subscription_data[trial_period_days]" not in data
 
 
 async def test_existing_tenant_checkout_no_metered_price_no_extra_line_item(client, monkeypatch):

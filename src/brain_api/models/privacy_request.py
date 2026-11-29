@@ -5,8 +5,8 @@ cross-DB FK/cascade by design (docs/cross-db-erasure.md); brain-api orchestrates
 fan-out erasure/export and records exactly one row per invocation here.
 
 This is deliberately an audit trail that SURVIVES the erasure it records: a row never
-carries the raw subject identifier (email/wa_id), only a sha256 hash of the normalized
-subject key (`services/privacy.py::subject_hash`), and `result` carries COUNTS + a
+carries a subject identifier. The legacy subject_hash column holds this row's
+opaque request ID, and `result` carries COUNTS + a
 per-service status string ONLY — never personal data (never the exported bundle).
 """
 
@@ -29,7 +29,7 @@ class PrivacyRequest(Base):
     kind: Mapped[str] = mapped_column(String(16), nullable=False)
     # patient | user
     subject_type: Mapped[str] = mapped_column(String(16), nullable=False)
-    # sha256 hex of the normalized subject key — NEVER the raw email/wa_id.
+    # Legacy column name. Value is the opaque request ID, independent of the subject.
     subject_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     # The acting admin. SET NULL (not CASCADE): the audit row must outlive the admin
     # account that requested it.

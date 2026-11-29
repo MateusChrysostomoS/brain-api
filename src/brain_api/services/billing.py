@@ -66,7 +66,9 @@ import httpx
 from fastapi import HTTPException, status
 from jose import JWTError, jwt
 from jose.exceptions import ExpiredSignatureError
-from sqlalchemy import select, text
+from sqlalchemy import case, or_, select, text, update
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -77,6 +79,8 @@ from brain_api.models import (
     PrecheckTopupCredit,
     ProcessedStripeEvent,
     SignupIntent,
+    SignupTrialClaim,
+    StripeSubscriptionEventOrder,
     Tenant,
 )
 from brain_api.services import catalog, precheck_billing
@@ -1265,14 +1269,17 @@ async def create_checkout_session(
         )
         raise HTTPException(status.HTTP_409_CONFLICT, block)
 
-    pending_personal = await session.scalar(
+    pending_signup = await session.scalar(
         select(SignupIntent.id).where(
             SignupIntent.tenant_id == tenant_id,
-            SignupIntent.owner_account_id.is_not(None),
-            SignupIntent.status != "completed",
+            or_(
+                SignupIntent.status == "pending_payment",
+                SignupIntent.owner_account_id.is_not(None)
+                & (SignupIntent.status != "completed"),
+            ),
         ).limit(1)
     )
-    if pending_personal is not None:
+    if pending_signup is not None:
         raise HTTPException(409, "signup_checkout_required")
 
     plan = catalog.get_plan(selection.plan_id)
@@ -1299,15 +1306,51 @@ async def create_checkout_session(
         "subscription_data[metadata][tenant_id]": str(tenant_id),
     }
     _append_checkout_line_items(data, selection)
-    # Trial only where the policy of `_trial_days_for` says so (plans with secretarIA — the
-    # Meta/WABA connection window). A PreCheck checkout charges at once: a `trialing`
-    # PreCheck subscription would also block adding the other product (`add-product` v1).
-    if _trial_days_for(selection) > 0:
-        _apply_trial(data)
     if ent is not None and ent.stripe_customer_id:
         data["customer"] = ent.stripe_customer_id
+    if ent is None:
+        # Older clinics without an entitlement still have access to paid checkout.
+        insert = (
+            postgres_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
+        )
+        await session.execute(
+            insert(Entitlement)
+            .values(tenant_id=tenant_id)
+            .on_conflict_do_nothing(index_elements=[Entitlement.tenant_id])
+        )
 
-    payload = await _stripe_post("/v1/checkout/sessions", data)
+    window = int(datetime.now(UTC).timestamp()) // 60
+    accepted = await session.scalar(
+        update(Entitlement)
+        .where(
+            Entitlement.tenant_id == tenant_id,
+            or_(
+                Entitlement.checkout_window.is_(None),
+                Entitlement.checkout_window != window,
+                Entitlement.checkout_requests < 4,
+            ),
+        )
+        .values(
+            checkout_window=window,
+            checkout_requests=case(
+                (Entitlement.checkout_window == window, Entitlement.checkout_requests + 1),
+                else_=1,
+            ),
+        )
+        .returning(Entitlement.checkout_requests)
+    )
+    if accepted is None:
+        raise HTTPException(429, "checkout_rate_limited", headers={"Retry-After": "60"})
+    await session.commit()
+
+    # Identical requests within two minutes reuse the same Checkout Session, including
+    # concurrent retries. The database budget bounds writes across all workers/selections.
+    selection_hash = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    payload = await _stripe_post(
+        "/v1/checkout/sessions",
+        data,
+        idempotency_key=f"checkout-{tenant_id}-{window // 2}-{selection_hash}",
+    )
     logger.info(
         "billing_checkout_created",
         tenant_id=str(tenant_id),
@@ -1409,27 +1452,10 @@ async def create_precheck_topup_checkout_session(
 async def upgrade_precheck_plan(
     session: AsyncSession, tenant_id: UUID, target_plan_id: str
 ) -> precheck_billing.PrecheckUsageSummary:
-    """Swap a tenant's PreCheck subscription between the PreCheck tiers (Start / Basic /
-    Advanced) via a LIVE Stripe subscription-item price swap, then OPTIMISTICALLY update
-    the local entitlement so the new quota applies immediately — the later
-    `customer.subscription.updated` webhook recompute confirms the same state
-    independently from Stripe's own event.
+    """Start a paid higher tier with a full new billing cycle.
 
-    Checks, in order: 422 `invalid_precheck_plan:{target}` unless `target_plan_id`
-    resolves to one of the PreCheck tiers (`catalog.PRECHECK_TIER_PLAN_IDS`); 409
-    `not_precheck_plan` when the tenant's CURRENT resolved plan isn't PreCheck-enabled at
-    all (nothing to swap); 409
-    `already_on_plan` when the target IS the tenant's current (canonical) plan; 409
-    `no_active_subscription` when the entitlement carries no `stripe_subscription_id`;
-    503 `price_not_configured:{id}` when either plan's Stripe price is missing; 409
-    `subscription_price_mismatch` (defensive) if the live subscription carries no item at
-    the CURRENT plan's price at all, so there is nothing to identify as "the item to
-    swap".
-
-    `proration_behavior="create_prorations"` is the ONE deliberate exception to this
-    module's usual "proration none" convention: a mid-cycle tier swap should true up the
-    price difference, unlike every other mutation here (checkout/portal never touch an
-    existing subscription item's price).
+    Stripe charges for the new cycle and credits unused time from the existing plan.
+    A quota for the higher tier is usable only after the corresponding invoice is paid.
     """
     target_plan = catalog.get_plan(target_plan_id)
     if target_plan is None or target_plan.id not in catalog.PRECHECK_TIER_PLAN_IDS:
@@ -1437,7 +1463,7 @@ async def upgrade_precheck_plan(
             status.HTTP_422_UNPROCESSABLE_ENTITY, f"invalid_precheck_plan:{target_plan_id}"
         )
 
-    ent = await session.get(Entitlement, tenant_id)
+    ent = await session.get(Entitlement, tenant_id, with_for_update=True, populate_existing=True)
     # The tier the clinic HAS, wherever it lives (`precheck_plan` on a dual row, else `plan`).
     current_plan = catalog.precheck_plan_of(ent)
     if current_plan is None:
@@ -1449,8 +1475,11 @@ async def upgrade_precheck_plan(
         raise HTTPException(status.HTTP_409_CONFLICT, "combo_plan_not_swappable")
     if target_plan.id == current_plan.id:
         raise HTTPException(status.HTTP_409_CONFLICT, "already_on_plan")
-    if not ent.stripe_subscription_id:
+    if ent.status != "active" or not ent.stripe_subscription_id:
         raise HTTPException(status.HTTP_409_CONFLICT, "no_active_subscription")
+    tiers = catalog.PRECHECK_TIER_PLAN_IDS
+    if tiers.index(target_plan.id) < tiers.index(current_plan.id):
+        raise HTTPException(status.HTTP_409_CONFLICT, "precheck_downgrade_unavailable")
 
     current_price_id = price_id_for(current_plan.id)
     if not current_price_id:
@@ -1464,6 +1493,12 @@ async def upgrade_precheck_plan(
         )
 
     subscription = await _stripe_get(f"/v1/subscriptions/{ent.stripe_subscription_id}")
+    if (
+        subscription.get("status") != "active"
+        or subscription.get("collection_method") != "charge_automatically"
+        or subscription.get("pause_collection")
+    ):
+        raise HTTPException(status.HTTP_409_CONFLICT, "no_active_subscription")
     item_id: str | None = None
     for item in (subscription.get("items") or {}).get("data") or []:
         if (item.get("price") or {}).get("id") == current_price_id:
@@ -1472,35 +1507,33 @@ async def upgrade_precheck_plan(
     if item_id is None:
         raise HTTPException(status.HTTP_409_CONFLICT, "subscription_price_mismatch")
 
-    await _stripe_post(
-        f"/v1/subscriptions/{ent.stripe_subscription_id}",
-        {
-            "items[0][id]": str(item_id),
-            "items[0][price]": target_price_id,
-            "proration_behavior": "create_prorations",
-        },
-    )
-
-    # Optimistic local update — mirrors services.admin.update_entitlement's plan-change
-    # semantics exactly (a plan swap recomputes addons/limits fresh from the NEW plan's
-    # catalog defaults; no addon_overrides carried over, same as that PATCH branch).
-    if ent.precheck_plan:
-        # A clinic with BOTH products: only the PreCheck side moves. `plan` (the secretarIA
-        # anchor), the flags, the add-ons and the secretarIA limits stay exactly as they are.
-        ent.precheck_plan = target_plan.id
-        ent.limits = {
-            **(ent.limits or {}),
-            catalog.LIMIT_PRECHECK_CONSULTATIONS: target_plan.base_limits.get(
-                catalog.LIMIT_PRECHECK_CONSULTATIONS, 0
-            ),
-        }
-    else:
-        ent.plan = target_plan.id
-        state = catalog.compute_entitlement_state(target_plan.id)
-        ent.precheck_enabled = state["precheck_enabled"]
-        ent.secretaria_enabled = state["secretaria_enabled"]
-        ent.addons = state["addons"]
-        ent.limits = state["limits"]
+    try:
+        updated = await _stripe_post_or_raise(
+            f"/v1/subscriptions/{ent.stripe_subscription_id}",
+            {
+                "items[0][id]": str(item_id),
+                "items[0][price]": target_price_id,
+                "billing_cycle_anchor": "now",
+                "proration_behavior": "always_invoice",
+                "payment_behavior": "error_if_incomplete",
+                "expand[0]": "latest_invoice",
+            },
+        )
+    except StripeApiError as exc:
+        status_code, detail = classify_add_product_error(exc)
+        raise HTTPException(status_code, detail) from exc
+    invoice = updated.get("latest_invoice")
+    families = _families_from_subscription(updated)
+    if (
+        updated.get("id") != ent.stripe_subscription_id
+        or updated.get("status") != "active"
+        or not isinstance(invoice, dict)
+        or invoice.get("status") != "paid"
+        or families is None
+        or families.precheck_plan != target_plan.id
+    ):
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "precheck_upgrade_unconfirmed")
+    apply_subscription_state(ent, updated)
     await session.commit()
     await session.refresh(ent)
 
@@ -1802,6 +1835,22 @@ def apply_subscription_state(
 
     carried = families.carried if families is not None else frozenset()
     sub_fams = carried if live else frozenset()
+    waiting_for_combo_payment = (
+        families is not None
+        and families.secretaria_plan == catalog.PLAN_COMPLETE_CLINIC_COMBO
+        and (
+            sub_status == "trialing"
+            or (
+                sub_status == "past_due"
+                and (
+                    not ent.precheck_enabled
+                    or catalog.FAMILY_PRECHECK in manual_prev
+                )
+            )
+        )
+    )
+    if waiting_for_combo_payment:
+        sub_fams = sub_fams - {catalog.FAMILY_PRECHECK}
     manual = manual_prev - sub_fams
 
     prior_access = bool(ent.precheck_enabled or ent.secretaria_enabled)
@@ -1819,6 +1868,8 @@ def apply_subscription_state(
         secretaria_plan: str | None = None
         if catalog.FAMILY_SECRETARIA in sub_fams and families is not None:
             secretaria_plan = families.secretaria_plan
+            if waiting_for_combo_payment and catalog.FAMILY_PRECHECK in manual:
+                secretaria_plan = catalog.PLAN_SECRETARIA_BASICO
         elif catalog.FAMILY_SECRETARIA in manual:
             secretaria_plan = _manual_secretaria_plan(ent)
             if (
@@ -1833,6 +1884,9 @@ def apply_subscription_state(
             precheck_plan = _manual_precheck_plan(ent)
         addon_qty = families.addon_qty if (families is not None and live) else {}
         state = _compose_with_addons(secretaria_plan, precheck_plan, addon_qty)
+        if waiting_for_combo_payment and catalog.FAMILY_PRECHECK not in manual:
+            state["precheck_enabled"] = False
+            state["limits"][catalog.LIMIT_PRECHECK_CONSULTATIONS] = 0
         ent.plan = state["plan"]
         ent.precheck_plan = state["precheck_plan"]
         ent.precheck_enabled = state["precheck_enabled"]
@@ -1866,12 +1920,15 @@ def apply_subscription_state(
 
 
 async def _create_subscription_for_signup(
+    session: AsyncSession,
     *,
     intent_id: UUID,
     tenant_id: UUID | None,
     selection: CheckoutSelection,
     stripe_customer_id: str,
     setup_intent_id: str,
+    email: str,
+    whatsapp_phone: str,
 ) -> dict[str, Any]:
     """Create the REAL Stripe subscription behind a completed cold-signup SETUP session.
 
@@ -1896,10 +1953,11 @@ async def _create_subscription_for_signup(
     whole test-window mechanism gates on that — see
     `services.signup.provision_tenant_from_intent`'s `subscription_payload` docstring).
     """
-    setup_intent = await _stripe_get(f"/v1/setup_intents/{setup_intent_id}")
-    payment_method = setup_intent.get("payment_method")
-    if isinstance(payment_method, dict):  # defensive: only if someone expands the field
-        payment_method = payment_method.get("id")
+    trial_days = _trial_days_for(selection)
+    expand = "?expand[]=payment_method" if trial_days > 0 else ""
+    setup_intent = await _stripe_get(f"/v1/setup_intents/{setup_intent_id}{expand}")
+    method = setup_intent.get("payment_method")
+    payment_method = method.get("id") if isinstance(method, dict) else method
     if not payment_method:
         # HARD failure, deliberately propagated (502 ⇒ the webhook does not ack ⇒ Stripe
         # redelivers). A completed setup session normally has this populated with no
@@ -1934,8 +1992,15 @@ async def _create_subscription_for_signup(
         # defensive about a null `tenant_id` too.)
         data["metadata[tenant_id]"] = str(tenant_id)
     _append_subscription_items(data, selection)
-    trial_days = _trial_days_for(selection)
     if trial_days > 0:
+        card = method.get("card") if isinstance(method, dict) else None
+        fingerprint = card.get("fingerprint") if isinstance(card, dict) else None
+        if not isinstance(fingerprint, str) or not fingerprint:
+            raise HTTPException(409, "trial_payment_method_not_supported")
+        if not await _claim_signup_trial(session, intent_id, fingerprint, email, whatsapp_phone):
+            # The setup screen promises a grace period. Repeated claims must go through
+            # explicit paid checkout, so a reused card is never charged unexpectedly.
+            raise HTTPException(409, "signup_trial_already_used")
         data["trial_period_days"] = str(trial_days)
 
     # DETERMINISTIC idempotency key — the SECOND line of defense, not the first. The
@@ -1960,6 +2025,40 @@ async def _create_subscription_for_signup(
         subscription_status=payload.get("status"),
     )
     return payload
+
+
+async def _claim_signup_trial(
+    session: AsyncSession, intent_id: UUID, fingerprint: str, email: str, phone: str
+) -> bool:
+    """Claim card and signup identities atomically, with retries for the same intent."""
+    from brain_api.config import get_settings as current_settings
+
+    card_key = hashlib.sha256(f"stripe-trial-card:{fingerprint}".encode()).hexdigest()
+    secret = current_settings().SECRET_KEY.encode()
+    digits = "".join(char for char in phone if char.isascii() and char.isdigit())
+    if len(digits) in (10, 11):
+        digits = f"55{digits}"
+    identities = [f"email:{email.strip().lower()}"]
+    if digits:
+        identities.append(f"phone:{digits}")
+    keys = [card_key]
+    keys.extend(
+        hmac.new(secret, f"stripe-trial:{identity}".encode(), hashlib.sha256).hexdigest()
+        for identity in identities
+    )
+    insert = postgres_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
+    async with session.begin_nested() as claim:
+        for key in sorted(keys):
+            await session.execute(
+                insert(SignupTrialClaim)
+                .values(identity_key=key, intent_id=intent_id)
+                .on_conflict_do_nothing(index_elements=[SignupTrialClaim.identity_key])
+            )
+            owner = await session.get(SignupTrialClaim, key)
+            if owner is None or owner.intent_id != intent_id:
+                await claim.rollback()
+                return False
+    return True
 
 
 def _fail_intent(intent: SignupIntent, reason: str, intent_id: UUID) -> None:
@@ -2108,11 +2207,14 @@ async def _apply_signup_intent_checkout(
         try:
             selection = validate_selection(plan_id, addon_ids)
             subscription_payload = await _create_subscription_for_signup(
+                session,
                 intent_id=intent.id,
                 tenant_id=intent.tenant_id,
                 selection=selection,
                 stripe_customer_id=stripe_customer_id,
                 setup_intent_id=str(setup_intent_id),
+                email=intent.email,
+                whatsapp_phone=intent.whatsapp_phone,
             )
         except HTTPException as exc:
             # Named, greppable ERROR — without this a failure here was an untraceable
@@ -2132,7 +2234,8 @@ async def _apply_signup_intent_checkout(
             # PERMANENT (422 unknown plan/add-on, 503 price_not_configured or Stripe not
             # configured at all): redelivering for three days cannot fix a config problem,
             # so fail the intent visibly and ack.
-            _fail_intent(intent, "subscription_create_failed", intent_id)
+            reason = str(exc.detail) if exc.status_code == 409 else "subscription_create_failed"
+            _fail_intent(intent, reason, intent_id)
             return None
         stripe_subscription_id = str(subscription_payload["id"])
     elif stripe_subscription_id is None and setup_intent_id:
@@ -2267,6 +2370,20 @@ async def _restart_test_window(session: AsyncSession, tenant_id: UUID) -> None:
     tenant.test_window_notified_at = None
 
 
+async def _record_subscription_deletion(
+    session: AsyncSession, subscription_id: str, event_created: int | None
+) -> None:
+    insert = postgres_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
+    await session.execute(
+        insert(StripeSubscriptionEventOrder)
+        .values(subscription_id=subscription_id, event_created=event_created or 0, deleted=True)
+        .on_conflict_do_update(
+            index_elements=[StripeSubscriptionEventOrder.subscription_id],
+            set_={"deleted": True},
+        )
+    )
+
+
 def _is_stale_subscription_event(ent: Entitlement, sub_id: str | None, *, deleted: bool) -> bool:
     """True when a subscription event names a subscription that is NOT the tenant's current one.
 
@@ -2285,7 +2402,12 @@ def _is_stale_subscription_event(ent: Entitlement, sub_id: str | None, *, delete
 
 
 async def apply_stripe_event(
-    session: AsyncSession, event_id: str, event_type: str, obj: dict[str, Any]
+    session: AsyncSession,
+    event_id: str,
+    event_type: str,
+    obj: dict[str, Any],
+    *,
+    event_created: int | None = None,
 ) -> bool:
     """Apply one verified Stripe event to the local entitlement. Returns False for a
     duplicate (already-processed `event_id`). Commits marker + mutation TOGETHER.
@@ -2320,6 +2442,12 @@ async def apply_stripe_event(
         return False
     session.add(ProcessedStripeEvent(id=event_id, event_type=event_type))
 
+    sub_id = (
+        str(obj["id"])
+        if event_type.startswith("customer.subscription.") and obj.get("id")
+        else None
+    )
+
     if (
         event_type == "checkout.session.completed"
         and (obj.get("metadata") or {}).get("kind") == "signup_intent"
@@ -2328,15 +2456,8 @@ async def apply_stripe_event(
         await session.commit()
         logger.info("stripe_event_applied", event_type=event_type, kind="signup_intent")
         if provisioned_tenant is not None:
-            # Each bridge gated on the JUST-ACTIVATED entitlement enabling its product — a
-            # PreCheck-only signup (precheck-billing round fix) must not ping secretaria
-            # provisioning at all. Deliberately narrower than api/onboarding.py's OWN
-            # (still-ungated) lazy-retry call to the secretaria bridge: THAT call site has
-            # existing tests relying on the ungated behavior for a not-yet-purchased
-            # tenant manually reaching the wizard (see docs/CHECKPOINT_register_at_first_
-            # card.md). Best-effort, post-commit, never raises — a secretaria/PreCheck
-            # outage must never break this webhook. Local import: services.onboarding_sync
-            # imports services.billing (harden_charge), so a module-level import would cycle.
+            # Provision only enabled products. The bridges retry independently of Stripe
+            # after commit. The import stays local because onboarding_sync also uses billing.
             from brain_api.services import onboarding_sync
 
             await onboarding_sync.ensure_products_provisioned(session, provisioned_tenant.id)
@@ -2344,12 +2465,15 @@ async def apply_stripe_event(
 
     ent = await _entitlement_for_event(session, obj)
     if ent is None:
+        if event_type == "customer.subscription.deleted" and sub_id:
+            await _record_subscription_deletion(session, sub_id, event_created)
         # Unresolvable tenant: mark processed (a redelivery cannot do better) + log.
         logger.warning("stripe_event_unresolved_tenant", event_type=event_type)
         await session.commit()
         return True
 
     if event_type in (
+        "checkout.session.completed",
         "customer.subscription.created",
         "customer.subscription.updated",
         "customer.subscription.deleted",
@@ -2363,6 +2487,10 @@ async def apply_stripe_event(
         ent = await session.get(
             Entitlement, ent.tenant_id, with_for_update=True, populate_existing=True
         )
+
+    if event_type == "customer.subscription.deleted" and sub_id:
+        # Always record terminal status, even when the clinic has since resubscribed.
+        await _record_subscription_deletion(session, sub_id, event_created)
 
     # TASK-093: the payment state BEFORE this event — the gestores are mailed once per
     # CHANGE into overdue/canceled, never per (re)delivery (see the end of this function).
@@ -2381,15 +2509,26 @@ async def apply_stripe_event(
                 ent.stripe_customer_id = str(obj["customer"])
             if obj.get("subscription"):
                 new_subscription_id = str(obj["subscription"])
-                if _reset_markers_if_subscription_changed(ent, new_subscription_id):
-                    # Task 2: a genuine subscription-id change restarts the test window too.
-                    await _restart_test_window(session, ent.tenant_id)
-                ent.stripe_subscription_id = new_subscription_id
+                last_event = await session.get(StripeSubscriptionEventOrder, new_subscription_id)
+                if last_event is None or not last_event.deleted:
+                    if _reset_markers_if_subscription_changed(ent, new_subscription_id):
+                        # A genuine subscription-id change restarts the test window too.
+                        await _restart_test_window(session, ent.tenant_id)
+                    ent.stripe_subscription_id = new_subscription_id
             # Plan/status recompute rides the subscription.* events Stripe sends alongside.
 
     elif event_type in ("customer.subscription.created", "customer.subscription.updated"):
-        sub_id = str(obj["id"]) if obj.get("id") else None
-        if _is_stale_subscription_event(ent, sub_id, deleted=False):
+        last_event = await session.get(StripeSubscriptionEventOrder, sub_id) if sub_id else None
+        stale_order = last_event is not None and (
+            last_event.deleted
+            or (event_created is not None and event_created < last_event.event_created)
+        )
+        formerly_canceled = sub_id == ent.stripe_subscription_id and ent.status == "canceled"
+        if (
+            stale_order
+            or formerly_canceled
+            or _is_stale_subscription_event(ent, sub_id, deleted=False)
+        ):
             logger.warning(
                 "stripe_event_stale_subscription",
                 event_type=event_type,
@@ -2397,6 +2536,19 @@ async def apply_stripe_event(
                 subscription_id=sub_id,
             )
         else:
+            if sub_id and event_created is not None:
+                if last_event is None:
+                    session.add(
+                        StripeSubscriptionEventOrder(
+                            subscription_id=sub_id, event_created=event_created, deleted=False
+                        )
+                    )
+                elif event_created == last_event.event_created:
+                    # Stripe's timestamp has only second resolution. Resolve ambiguous
+                    # ordering against the live object instead of guessing by event id.
+                    obj = await _stripe_get(f"/v1/subscriptions/{sub_id}")
+                else:
+                    last_event.event_created = event_created
             if obj.get("customer"):
                 ent.stripe_customer_id = str(obj["customer"])
             # Task 2: a genuine subscription-id change restarts the test window too.
@@ -2416,7 +2568,6 @@ async def apply_stripe_event(
         # Billing-managed access ends with the subscription; an admin can still
         # manually re-enable via PATCH (§11) if commercially warranted. Products the clinic
         # holds outside Stripe (`manual_products`) survive; the paid ones switch off.
-        sub_id = str(obj["id"]) if obj.get("id") else None
         if _is_stale_subscription_event(ent, sub_id, deleted=True):
             logger.warning(
                 "stripe_event_stale_subscription",

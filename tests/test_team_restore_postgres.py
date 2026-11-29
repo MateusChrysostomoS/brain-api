@@ -13,7 +13,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from brain_api.api.deps import Principal
-from brain_api.models import StaffAccount, Tenant, User
+from brain_api.models import Entitlement, StaffAccount, Tenant, User
 from brain_api.services import team
 
 URL = os.environ.get("TEAM_TEST_POSTGRES_URL", "")
@@ -33,6 +33,7 @@ async def team_pg():
         clinic = Tenant(clinic_name="Synthetic clinic")
         session.add(clinic)
         await session.flush()
+        session.add(Entitlement(tenant_id=clinic.id, status="active", secretaria_enabled=True))
         actor = User(
             tenant_id=clinic.id,
             name="Owner",

@@ -31,6 +31,7 @@ from brain_api.schemas.doctor import AnamnesisStatusIn, DoctorMeOut, DoctorMeUpd
 from brain_api.services import precheck_client, secretaria_internal
 from brain_api.services.doctor import get_doctor_me, update_doctor_me
 from brain_api.services.entitlements import resolve_entitlement
+from brain_api.services.hub_scope import AGENDA_SCOPE_OWN, agenda_scope_for
 from brain_api.services.secretaria_access import secretaria_access
 
 logger = get_logger(__name__)
@@ -80,6 +81,12 @@ async def appointments(
     surface as `502` (never secretaria's body, never a config issue as the doctor's 401).
     """
     logger.info("doctor_appointments", tenant_id=str(principal.tenant_id))
+    if agenda_scope_for(principal.role) == AGENDA_SCOPE_OWN:
+        if principal.professional_id is None:
+            return {"data": []}
+        return await secretaria_internal.list_appointments(
+            principal.tenant_id, skip=skip, limit=limit, professional_id=principal.professional_id
+        )
     return await secretaria_internal.list_appointments(principal.tenant_id, skip=skip, limit=limit)
 
 
@@ -94,6 +101,12 @@ async def patients(
     Same tenant-scoping and fail-closed behaviour as `appointments`.
     """
     logger.info("doctor_patients", tenant_id=str(principal.tenant_id))
+    if agenda_scope_for(principal.role) == AGENDA_SCOPE_OWN:
+        if principal.professional_id is None:
+            return {"data": []}
+        return await secretaria_internal.list_patients(
+            principal.tenant_id, skip=skip, limit=limit, professional_id=principal.professional_id
+        )
     return await secretaria_internal.list_patients(principal.tenant_id, skip=skip, limit=limit)
 
 

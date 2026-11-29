@@ -40,7 +40,6 @@ def _roomy_in_memory_limiters(monkeypatch):
     budget of whichever test runs next."""
     limiters = (
         router_mod._ip_limiter,
-        router_mod._email_limiter,
         router_mod._verify_limiter,
         router_mod._pending_limiter,
         router_mod._message_limiter,
@@ -53,6 +52,7 @@ def _roomy_in_memory_limiters(monkeypatch):
         limiter._hits.clear()
         monkeypatch.setattr(limiter, "_limit_getter", lambda: 999)
     settings = get_settings()
+    monkeypatch.setattr(settings, "PATIENT_OTP_EMAIL_RATE_LIMIT_PER_MIN", 999)
     monkeypatch.setattr(settings, "PATIENT_OTP_ISSUE_MAX_PER_HOUR", 999)
     monkeypatch.setattr(settings, "PATIENT_OTP_ISSUE_MAX_PER_DAY", 999)
     monkeypatch.setattr(settings, "PATIENT_OTP_FAIL_MAX_PER_HOUR", 999)
@@ -78,40 +78,19 @@ def _verify(client, code, email=PATIENT_EMAIL):
 
 
 async def test_reissuing_the_code_buys_no_new_guesses(pclient, monkeypatch):
-    """Two codes x 5 wrong guesses fill the 10/h address budget; the third code's RIGHT guess
-    is refused, with the same 400 as a wrong one."""
+    """Reissue in the same browser preserves all attempts from the active challenge."""
     client, sessionmaker, _ = pclient
-    monkeypatch.setattr(get_settings(), "PATIENT_OTP_FAIL_MAX_PER_HOUR", 10)
-    per_code = get_settings().PATIENT_OTP_MAX_ATTEMPTS
-    assert per_code == 5
-
-    for _ in range(2):
-        assert (await _request(client)).status_code == 200
-        code = await _peek_code(sessionmaker, None)
-        for _ in range(per_code):
-            assert (await _verify(client, _wrong(code))).status_code == 400
-
+    monkeypatch.setattr(get_settings(), "PATIENT_OTP_MAX_ATTEMPTS", 3)
     assert (await _request(client)).status_code == 200
-    code = await _peek_code(sessionmaker, None)
-    refused = await _verify(client, code)
+    first = await _peek_code(sessionmaker, None)
+    for _ in range(2):
+        assert (await _verify(client, _wrong(first))).status_code == 400
+    assert (await _request(client)).status_code == 200
+    second = await _peek_code(sessionmaker, None)
+    assert (await _verify(client, _wrong(second))).status_code == 400
+    refused = await _verify(client, second)
     assert refused.status_code == 400
     assert refused.json()["detail"] == _INVALID_CODE
-
-
-async def test_a_right_guess_clears_only_the_wrong_guesses(pclient, monkeypatch):
-    client, sessionmaker, _ = pclient
-    monkeypatch.setattr(get_settings(), "PATIENT_OTP_FAIL_MAX_PER_HOUR", 3)
-    assert (await _request(client)).status_code == 200
-    code = await _peek_code(sessionmaker, None)
-    for _ in range(2):
-        assert (await _verify(client, _wrong(code))).status_code == 400
-    assert (await _verify(client, code)).status_code == 200
-    # The budget is whole again: three more wrong guesses on a new code are compared.
-    assert (await _request(client)).status_code == 200
-    code = await _peek_code(sessionmaker, None)
-    for _ in range(3):
-        assert (await _verify(client, _wrong(code))).status_code == 400
-    assert (await _verify(client, code)).status_code == 400  # now full
 
 
 async def test_the_issue_ceiling_sends_no_email_and_answers_the_same(
@@ -136,7 +115,6 @@ async def test_the_issue_ceiling_survives_the_in_memory_buckets(pclient, monkeyp
     monkeypatch.setattr(get_settings(), "PATIENT_OTP_ISSUE_MAX_PER_HOUR", 1)
     await _request(client)
     router_mod._ip_limiter._hits.clear()
-    router_mod._email_limiter._hits.clear()
     await _request(client)
     assert len(mail_spy.of("patient_access_otp")) == 1
 
@@ -158,28 +136,28 @@ async def test_two_visits_for_one_address_share_the_internal_issue_budget(
     assert len(mail_spy.of("patient_access_otp")) == 2
 
 
-async def test_two_visits_for_one_address_share_the_internal_guess_budget(pclient, monkeypatch):
+async def test_two_visits_for_one_address_do_not_share_verification_attempts(pclient, monkeypatch):
     client, sessionmaker, seed = pclient
-    monkeypatch.setattr(get_settings(), "PATIENT_OTP_FAIL_MAX_PER_HOUR", 3)
-    handles = []
+    monkeypatch.setattr(get_settings(), "PATIENT_OTP_MAX_ATTEMPTS", 3)
+    challenges = []
     for _ in range(2):
+        client.cookies.clear()
         handle = (await _open(client, sessionmaker, seed.both)).json()["patient_ref"]
         assert (await _claim(client, monkeypatch, seed.both, handle)).status_code == 200
-        handles.append(handle)
-    sent = await _identity_call(client, monkeypatch, "pending-otp/request", seed.both, handles[0])
-    assert sent.status_code == 200
-    code = await _peek_code(sessionmaker, None)
+        sent = await _identity_call(client, monkeypatch, "pending-otp/request", seed.both, handle)
+        assert sent.status_code == 200
+        challenges.append((handle, await _peek_code(sessionmaker, None)))
 
     def guess(handle, value):
         return _identity_call(
             client, monkeypatch, "pending-otp/verify", seed.both, handle, code=value
         )
 
-    assert (await guess(handles[0], _wrong(code))).status_code == 400
-    assert (await guess(handles[0], _wrong(code))).status_code == 400
-    assert (await guess(handles[1], _wrong(code))).status_code == 400
-    # Budget full for the ADDRESS — the other visit, even with the right code, is refused.
-    assert (await guess(handles[1], code)).status_code == 429
+    first, second = challenges
+    for _ in range(3):
+        assert (await guess(first[0], _wrong(first[1]))).status_code == 400
+    assert (await guess(*first)).status_code == 400
+    assert (await guess(*second)).status_code == 200
 
 
 async def test_public_pending_request_hides_the_ceiling(pclient, monkeypatch, mail_spy):
@@ -213,7 +191,8 @@ def test_client_ip_ignores_forwarded_for_from_an_untrusted_peer():
     assert client_ip(_req("203.0.113.7", "1.2.3.4")) == "203.0.113.7"
 
 
-def test_client_ip_reads_from_the_right_behind_trusted_proxies():
+def test_client_ip_reads_from_the_right_behind_trusted_proxies(monkeypatch):
+    monkeypatch.setattr(get_settings(), "TRUSTED_PROXY_CIDRS", "10.0.0.2/32,10.0.0.3/32")
     # Traefik appended the real client; nginx (10.0.0.3) appended Traefik (10.0.0.2).
     chain = "6.6.6.6, 198.51.100.20, 10.0.0.2"
     assert client_ip(_req("10.0.0.3", chain)) == "198.51.100.20"

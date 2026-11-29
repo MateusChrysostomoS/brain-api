@@ -324,7 +324,7 @@ async def test_status_transitions(client):
     assert paid.status_code == 200
     assert (await _admin_entitlements(client, tenant_b))["status"] == "active"
 
-    deleted_obj = {"customer": "cus_seq", "metadata": {"tenant_id": tenant_b}}
+    deleted_obj = {"id": "sub_seq", "customer": "cus_seq", "metadata": {"tenant_id": tenant_b}}
     deleted = await _post_webhook(
         client, _event("evt_seq_deleted", "customer.subscription.deleted", deleted_obj)
     )
@@ -347,8 +347,8 @@ async def test_status_transitions(client):
         client, _event("evt_seq_unpaid", "customer.subscription.updated", unpaid_obj)
     )
     assert unpaid.status_code == 200
-    # TASK-093: Stripe's `unpaid` is kept as such (read as `overdue`), not the inert `inactive`
-    assert (await _admin_entitlements(client, tenant_b))["status"] == "unpaid"
+    # A late update cannot override the terminal cancellation of the same subscription.
+    assert (await _admin_entitlements(client, tenant_b))["status"] == "canceled"
 
 
 # --- Webhook: idempotency -----------------------------------------------------

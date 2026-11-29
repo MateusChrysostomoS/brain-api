@@ -46,7 +46,8 @@ from brain_api.services import (
     precheck_provisioning,
     secretaria_provisioning,
 )
-from brain_api.services.entitlements import resolve_entitlement
+from brain_api.services.entitlements import ACTIVE_STATUSES, resolve_entitlement
+from brain_api.services.secretaria_access import secretaria_access
 
 if TYPE_CHECKING:
     from brain_api.schemas.internal import InternalOnboardingEventIn
@@ -66,6 +67,16 @@ async def get_owner(session: AsyncSession, tenant_id: UUID) -> User | None:
 # --- Provisioning bridge (scope A) ------------------------------------------------------
 
 
+async def has_secretaria_onboarding_access(session: AsyncSession, tenant: Tenant) -> bool:
+    ent = await resolve_entitlement(session, tenant.id)
+    if ent.status in ACTIVE_STATUSES:
+        return ent.products.secretaria
+    # Existing customers can maintain setup while their payments are interrupted.
+    return tenant.secretaria_provisioned_at is not None and await secretaria_access(
+        session, tenant.id, ent
+    )
+
+
 async def ensure_secretaria_provisioned(session: AsyncSession, tenant: Tenant) -> None:
     """Best-effort `POST /internal/tenants` bridge; idempotent and GUARANTEED NEVER TO
     RAISE.
@@ -82,6 +93,8 @@ async def ensure_secretaria_provisioned(session: AsyncSession, tenant: Tenant) -
     if tenant.secretaria_provisioned_at is not None:
         return
     try:
+        if not await has_secretaria_onboarding_access(session, tenant):
+            return
         owner = await get_owner(session, tenant.id)
         ok = await secretaria_provisioning.provision_tenant(
             tenant.id,
@@ -164,7 +177,7 @@ async def ensure_precheck_provisioned(session: AsyncSession, tenant: Tenant) -> 
         return
     try:
         ent = await resolve_entitlement(session, tenant.id)
-        if not ent.products.precheck:
+        if ent.status not in ACTIVE_STATUSES or not ent.products.precheck:
             return
 
         owner = await get_owner(session, tenant.id)
@@ -355,6 +368,8 @@ async def refresh_config_status(session: AsyncSession, tenant: Tenant) -> None:
         return
 
     try:
+        if not await has_secretaria_onboarding_access(session, tenant):
+            return
         payload = await secretaria_provisioning.get_config_status(tenant.id)
         if payload is None:
             return

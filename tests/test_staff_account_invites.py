@@ -9,7 +9,7 @@ from fastapi import HTTPException
 from brain_api.api.deps import Principal
 from brain_api.config import get_settings
 from brain_api.core.security import hash_password, verify_password
-from brain_api.models import StaffMembershipInvite, Tenant, User
+from brain_api.models import Entitlement, StaffMembershipInvite, Tenant, User
 from brain_api.schemas.team import TeamInviteInput
 from brain_api.services import staff_accounts, team
 
@@ -22,6 +22,7 @@ async def test_known_account_invite_never_changes_password(db_session, monkeypat
     a, b = Tenant(clinic_name="A"), Tenant(clinic_name="B")
     db_session.add_all([a, b])
     await db_session.flush()
+    db_session.add(Entitlement(tenant_id=b.id, status="active", secretaria_enabled=True))
     original = User(
         tenant_id=a.id,
         email="person@example.com",
@@ -88,6 +89,7 @@ async def test_revocation_blocks_old_invite(db_session, monkeypatch, mail_spy):
     a, b = Tenant(clinic_name="A"), Tenant(clinic_name="B")
     db_session.add_all([a, b])
     await db_session.flush()
+    db_session.add(Entitlement(tenant_id=b.id, status="active", secretaria_enabled=True))
     user = User(
         tenant_id=a.id,
         email="person@example.com",

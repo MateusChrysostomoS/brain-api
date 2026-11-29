@@ -34,8 +34,10 @@ from brain_api.api import (
 )
 from brain_api.api.portal import internal as portal_internal, patient_access
 from brain_api.config import get_settings
+from brain_api.core.database import async_session_factory
 from brain_api.core.logging import get_logger, setup_logging
 from brain_api.services import mailer
+from brain_api.services.portal.patient_access import otp_expiry_loop
 
 setup_logging()
 logger = get_logger(__name__)
@@ -51,19 +53,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.warning("email_smtp_not_configured")
     # TASK-042: empty Portal visits are deleted after 24 h. brain-api has no worker, so the
     # job is a background task of the API process, off unless VISIT_RETENTION_ENABLED.
-    retention = None
+    maintenance = [asyncio.create_task(otp_expiry_loop(async_session_factory))]
     if settings.VISIT_RETENTION_ENABLED:
-        from brain_api.core.database import async_session_factory
         from brain_api.services.portal.visit_retention import retention_loop
 
-        retention = asyncio.create_task(retention_loop(async_session_factory))
+        maintenance.append(asyncio.create_task(retention_loop(async_session_factory)))
     try:
         yield
     finally:
-        if retention is not None:
-            retention.cancel()
+        for task in maintenance:
+            task.cancel()
+        for task in maintenance:
             with contextlib.suppress(asyncio.CancelledError):
-                await retention
+                await task
         logger.info("api_stopped")
 
 

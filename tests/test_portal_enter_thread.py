@@ -86,6 +86,25 @@ async def test_every_entry_is_forwarded_secretaria_dedupes(pclient, monkeypatch)
     assert len(calls) - before == 2
 
 
+async def test_pending_text_and_entry_share_the_visit_turn_budget(pclient, monkeypatch):
+    from brain_api.api.portal import patient_access as router_mod
+
+    client, maker, seed = pclient
+    base._configure_mesh(monkeypatch)
+    calls = _spy(monkeypatch)
+    monkeypatch.setattr(router_mod._message_limiter, "_limit_getter", lambda: 1)
+    visit = (await pend._open(client, maker, seed.both)).json()
+    before = len(calls)
+    headers = base._bearer(visit["pending_token"])
+
+    message = await client.post(
+        "/patient-access/threads/secretaria/messages", headers=headers, json={"text": "Olá"}
+    )
+    assert message.status_code == 200
+    assert (await client.post(URL, headers=headers)).status_code == 429
+    assert len(calls) == before
+
+
 async def test_explicit_reminder_is_forwarded_with_authenticated_identity(pclient, monkeypatch):
     from uuid import uuid4
 

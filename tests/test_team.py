@@ -7,8 +7,8 @@ import pytest_asyncio
 
 from brain_api.config import get_settings
 from brain_api.core.security import verify_password
-from brain_api.models import Tenant, User
-from brain_api.services import mailer, secretaria_provisioning
+from brain_api.models import Entitlement, Tenant, User
+from brain_api.services import mailer, secretaria_provisioning, staff_rate_limits, team
 from tests.test_staff_first_access import pending_client, temp_login  # noqa: F401
 
 
@@ -19,6 +19,7 @@ async def team_client(pending_client, monkeypatch, mail_spy):
     owner.temporary_password_expires_at = None
     owner.is_owner = True
     owner.is_manager = True
+    db.add(Entitlement(tenant_id=owner.tenant_id, status="active", secretaria_enabled=True))
     await db.commit()
     monkeypatch.setattr(
         get_settings(), "BRAIN_MESSAGE_PUBLIC_URL", "https://portal.example.com/"
@@ -44,6 +45,50 @@ async def team_client(pending_client, monkeypatch, mail_spy):
     monkeypatch.setattr(secretaria_provisioning, "create_professional", create)
     token = (await temp_login(c)).json()["access_token"]
     yield c, owner, db, {"Authorization": f"Bearer {token}"}, captured
+
+
+async def test_unactivated_clinics_cannot_invite(team_client):
+    c, owner, db, headers, emails = team_client
+    entitlement = await db.get(Entitlement, owner.tenant_id)
+    entitlement.status = "inactive"
+    await db.commit()
+    response = await c.post(
+        "/doctor/team/invites",
+        headers=headers,
+        json={"name": "Test Member", "email": "member@example.com", "role": "secretary"},
+    )
+    assert response.status_code == 403
+    assert response.json()["detail"] == "team_invites_require_active_product"
+    assert not emails
+
+
+async def test_invite_and_resend_share_actor_budget(team_client, monkeypatch):
+    c, _, db, headers, emails = team_client
+    monkeypatch.setattr(staff_rate_limits, "INVITE_ACTOR_LIMIT", 1)
+    invited = await c.post(
+        "/doctor/team/invites",
+        headers=headers,
+        json={"name": "Test Member", "email": "member@example.com", "role": "secretary"},
+    )
+    assert invited.status_code == 201
+    uid = invited.json()["member"]["user_id"]
+    response = await c.post(f"/doctor/team/{uid}/first-access/resend", headers=headers)
+    assert response.status_code == 429
+    assert len(emails) == 1
+    await db.rollback()
+
+
+async def test_pending_invite_cap_prevents_creating_another_member(team_client, monkeypatch):
+    c, _, _, headers, emails = team_client
+    monkeypatch.setattr(team, "MAX_PENDING_INVITES", 1)
+    for email, expected in (("first@example.com", 201), ("next@example.com", 409)):
+        response = await c.post(
+            "/doctor/team/invites",
+            headers=headers,
+            json={"name": "Test Member", "email": email, "role": "secretary"},
+        )
+        assert response.status_code == expected
+    assert len(emails) == 1
 
 
 @pytest.mark.parametrize(

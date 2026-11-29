@@ -99,21 +99,18 @@ personal data.
 | `id` | UUID PK |
 | `kind` | `"erasure"` \| `"export"` |
 | `subject_type` | `"patient"` \| `"user"` |
-| `subject_hash` | sha256 hex of the **normalized** subject key — see below |
+| `subject_hash` | opaque request ID in a legacy column name |
 | `requested_by` | the acting admin's `users.id`, `ON DELETE SET NULL` (the audit row outlives the admin account) |
 | `status` | `"completed"` \| `"partial"` |
 | `result` | JSON: **counts + per-service status only** |
 | `created_at` | timestamp |
 
-### The "identifiers only as sha256" rule
+### Audit reference
 
-`subject_hash` is computed from a normalized key (`user:<email>` or
-`patient:<tenant_id>:<wa_id>[:<email>]`, lower-cased) **before** any deletion, and is the
-ONLY reference to the subject ever persisted in `privacy_requests`. The raw email/wa_id
-is never written to this table, never logged (the erasure log line
-`privacy_erasure_executed` carries `subject_hash`, not the raw identifier — structlog's
-`redact_secrets` processor is defense-in-depth on top of this, not the primary
-guarantee), and never appears in `result`.
+Each erasure or export gets a random request ID. The legacy `subject_hash` column
+holds that ID, and the request ID is also used in application logs. Migration
+`0039_onboarding_security` replaces the old digests in the live audit table.
+Earlier logs, exports and backups follow their own retention policy.
 
 `result` for an **erasure** already contains only counts (`{"erased": {...}}`) or a
 status marker, so it is stored as-is. `result` for an **export** is different: the

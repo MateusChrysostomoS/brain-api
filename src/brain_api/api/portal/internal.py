@@ -116,28 +116,13 @@ async def claim_pending_email(
     `tenant_id` and `external_id` must BOTH match the visit, so a clinic's key cannot move an
     address onto another clinic's conversation.
     """
-    claim = await patient_access.claim_pending_email(
+    if not await patient_access.claim_pending_email(
         session, payload.tenant_id, payload.external_id, payload.email
-    )
-    if claim is None:
+    ):
         logger.info("pending_email_claim_not_found", tenant_id=str(payload.tenant_id))
         raise HTTPException(status.HTTP_404_NOT_FOUND, "pending_session_not_found")
-    # The clinic only — never the address, never the handle (see the module's PII note).
-    # `account_exists` names no inbox, so it may ride along; the mask may not be logged.
-    logger.info(
-        "pending_email_claimed",
-        tenant_id=str(payload.tenant_id),
-        account_exists=claim.account_exists,
-    )
-    # Both extra fields come STRAIGHT FROM THE SERVICE: the mask is built next to the address
-    # it describes (`patient_access.PendingEmailClaim`) precisely so this layer never holds a
-    # raw one to mask. `email_masked` is `None` unless an account was found — there is no
-    # inbox to help anybody recognise when nobody is being asked to log back in.
-    return PendingEmailClaimOut(
-        status="claimed",
-        account_exists=claim.account_exists,
-        email_masked=claim.email_masked,
-    )
+    logger.info("pending_email_claimed", tenant_id=str(payload.tenant_id))
+    return PendingEmailClaimOut(status="claimed")
 
 
 @router.post(
@@ -208,9 +193,7 @@ async def request_pending_otp_internal(
 
     try:
         code = await patient_access.issue_pending_otp(session, pending)
-    except patient_access.OtpThrottled:
-        # TASK-098: the ADDRESS spent its persisted budget, whichever visit asked — the 429
-        # secretarIA already handles for the per-visit bucket above.
+    except patient_access.OtpRateLimited:
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests") from None
     if code is None:  # state changed between lookup and issue
         raise HTTPException(status.HTTP_404_NOT_FOUND, "pending_session_not_found")
@@ -220,12 +203,7 @@ async def request_pending_otp_internal(
         {"code": code, "ttl_minutes": get_settings().PATIENT_OTP_EXPIRE_MINUTES},
     )
     if not queued:
-        # Do not tell secretarIA "sent" (and make it promise a code in chat)
-        # when the notification leg refused the e-mail. The account-wide OTP
-        # may remain until its short TTL, but this visit must not advertise
-        # code mode; a retry will issue and mark a fresh challenge.
-        pending.otp_requested_at = None
-        await session.commit()
+        await patient_access.clear_failed_pending_otp_delivery(session, pending)
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "notification_unavailable")
     logger.info("patient_pending_otp_requested_internal", tenant_id=str(payload.tenant_id))
     return PendingOtpRequestOut(status="sent", email_masked=mask_email(pending.email))
@@ -297,10 +275,7 @@ async def verify_pending_otp_internal(
     if not _pending_otp_verify_limiter.allow(str(pending.id)):
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests")
     address = pending.email
-    try:
-        verified = await patient_access.verify_pending_identity(session, pending, payload.code)
-    except patient_access.OtpThrottled:
-        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests") from None
+    verified = await patient_access.verify_pending_identity(session, pending, payload.code)
     if verified is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid_or_expired_code")
     return await _verified_out(session, address)

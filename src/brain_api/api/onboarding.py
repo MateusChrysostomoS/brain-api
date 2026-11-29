@@ -34,9 +34,11 @@ from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from brain_api.api.billing import require_billing_manager
 from brain_api.api.deps import (
     Principal,
     deny_secretary,
+    is_billing_manager,
     require_doctor,
     require_owner,
     require_team_manager,
@@ -79,8 +81,7 @@ from brain_api.services import (
     secretaria_provisioning,
     signup as signup_service,
 )
-from brain_api.services.hub_scope import AGENDA_SCOPE_OWN, agenda_scope_for
-from brain_api.services.team import lock_clinic
+from brain_api.services.team import authorize_invitation, lock_clinic
 
 logger = get_logger(__name__)
 
@@ -92,18 +93,18 @@ router = APIRouter(prefix="/doctor", dependencies=[Depends(require_doctor)])
 
 
 def _is_self_only(principal: Principal) -> bool:
-    """A doctor who is not the clinic's manager (TASK-091): sees only his own agenda, so he
-    gets no colleague's e-mail and no agenda but a new one of his own. The rule is the one
-    the hub agenda uses (`services.hub_scope.agenda_scope_for`): manager, owner, secretary
-    and the legacy owner role see the clinic; anyone else only himself."""
-    return (
-        agenda_scope_for(
-            principal.role or "",
-            is_owner=bool(principal.is_owner),
-            is_manager=bool(principal.is_manager),
-        )
-        == AGENDA_SCOPE_OWN
+    """Restrict the agenda setup roster to the caller when they lack team access.
+
+    A doctor who is not the clinic's manager (TASK-091): sees only his own agenda, so he
+    gets no colleague's e-mail and can only set up a new agenda of his own."""
+    return principal.role not in {"manager", "secretary", "tenant_owner"} and not (
+        principal.role == "doctor" and (principal.is_owner or principal.is_manager)
     )
+
+
+async def _require_secretaria_onboarding(session: AsyncSession, tenant: Tenant) -> None:
+    if not await onboarding_sync.has_secretaria_onboarding_access(session, tenant):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "secretaria_not_entitled")
 
 
 async def _load_tenant(session: AsyncSession, tenant_id: UUID) -> Tenant:
@@ -205,19 +206,15 @@ async def _record_fail(
 )
 async def post_attempt(
     payload: AttemptIn,
-    principal: Principal = Depends(require_doctor),
+    principal: Principal = Depends(require_team_manager),
     session: AsyncSession = Depends(get_session),
 ) -> AttemptOut:
     """CONTRACT_onboarding_v1.md §7. Idempotent on `attempt_id`: a replay short-circuits
     BEFORE any Meta/secretaria I/O and returns the tenant's CURRENT state unchanged — no
     re-exchange, no re-connection call, no double transition.
 
-    On `result=='pass'`: optionally exchanges `code` via Meta Graph (skipped when
-    absent; a failure here becomes a 'fail' attempt with
-    `error_code='token_exchange_failed'`), then — when both `waba_id` and the exchanged
-    `access_token` are present — subscribes this app to the client's WABA webhooks
-    (`meta_graph.subscribe_app_to_waba`; a failure here becomes a 'fail' attempt with
-    `error_code='waba_subscribe_failed'`), then calls secretaria's whatsapp-connection.
+    On `result=='pass'`: exchanges the OAuth code, confirms the chosen number is
+    managed by the WABA, subscribes Meta webhooks, then connects in secretarIA.
     ONLY a successful connection reaches `record_attempt(result='pass')` — a 409
     (`phone_number_conflict`) or any other failure instead records a 'fail' attempt with
     the matching `error_code`, never a 5xx to the caller. A genuine pass then fires a
@@ -225,8 +222,12 @@ async def post_attempt(
     """
     tenant = await _load_tenant(session, principal.tenant_id)
 
+    await _require_secretaria_onboarding(session, tenant)
+
     existing = await session.get(SignupAttempt, payload.attempt_id)
     if existing is not None:
+        if existing.tenant_id != tenant.id:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "attempt_not_found")
         return AttemptOut(
             attempt_id=existing.id,
             replayed=True,
@@ -243,40 +244,24 @@ async def post_attempt(
             blocker_reason=tenant.blocker_reason,
         )
 
-    # result == "pass" (the schema guarantees phone_number_id is set on this branch).
-    access_token: str | None = None
-    if payload.code:
-        access_token = await meta_graph.exchange_code_for_token(payload.code)
-        if access_token is None:
-            row, is_new = await _record_fail(
-                session, tenant, payload.attempt_id, "token_exchange_failed"
-            )
-            return AttemptOut(
-                attempt_id=row.id,
-                replayed=not is_new,
-                onboarding_state=tenant.onboarding_state,
-                blocker_reason=tenant.blocker_reason,
-            )
+    access_token = await meta_graph.exchange_code_for_token(payload.code) if payload.code else None
+    failure = None
+    if not access_token:
+        failure = "token_exchange_failed"
+    elif not payload.waba_id or not await meta_graph.token_controls_number(
+        payload.waba_id, payload.phone_number_id, access_token
+    ):
+        failure = "phone_number_not_verified"
+    elif not await meta_graph.subscribe_app_to_waba(payload.waba_id, access_token):
+        failure = "waba_subscribe_failed"
 
-    if payload.waba_id and access_token:
-        subscribed = await meta_graph.subscribe_app_to_waba(payload.waba_id, access_token)
-        if not subscribed:
-            row, is_new = await _record_fail(
-                session, tenant, payload.attempt_id, "waba_subscribe_failed"
-            )
-            return AttemptOut(
-                attempt_id=row.id,
-                replayed=not is_new,
-                onboarding_state=tenant.onboarding_state,
-                blocker_reason=tenant.blocker_reason,
-            )
-    else:
-        # Preserves the "attempt with no code" path (no access_token, so nothing to
-        # subscribe with) — never logs the token itself.
-        logger.info(
-            "meta_waba_subscribe_skipped",
-            has_waba_id=bool(payload.waba_id),
-            has_access_token=bool(access_token),
+    if failure:
+        row, is_new = await _record_fail(session, tenant, payload.attempt_id, failure)
+        return AttemptOut(
+            attempt_id=row.id,
+            replayed=not is_new,
+            onboarding_state=tenant.onboarding_state,
+            blocker_reason=tenant.blocker_reason,
         )
 
     outcome = await secretaria_provisioning.connect_whatsapp(
@@ -490,6 +475,8 @@ async def invite_professional(
 
     from brain_api.services.staff_accounts import adopt_new_user, email_registered
 
+    await _require_secretaria_onboarding(session, tenant)
+    await authorize_invitation(session, principal, tenant)
     if await email_registered(session, email):
         raise HTTPException(status.HTTP_409_CONFLICT, "email_already_registered")
 
@@ -566,6 +553,7 @@ async def bind_self_professional(
     if user.professional_id is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "already_bound")
 
+    await _require_secretaria_onboarding(session, tenant)
     name = payload.name or user.name or tenant.clinic_name
     professional = await secretaria_provisioning.create_professional(
         tenant.id, name=name, specialty=payload.specialty, about=None, interactive=True
@@ -669,7 +657,6 @@ async def invite_secretary(
     SILENT no-send (secretaria logs `transactional_email_unknown_template` and returns
     False). Fail-soft either way: `invite_link` always comes back in the response.
     """
-    tenant = await _load_tenant(session, principal.tenant_id)
     email = payload.email.lower()
     if get_settings().STAFF_ACCOUNT_CREDENTIALS_ENABLED:
         from brain_api.schemas.team import TeamInviteInput
@@ -687,6 +674,9 @@ async def invite_secretary(
         return SecretaryInviteOut(user_id=result.member.user_id, invite_link=team.staff_login_url())
 
     from brain_api.services.staff_accounts import adopt_new_user, email_registered
+
+    tenant = await lock_clinic(session, principal)
+    await authorize_invitation(session, principal, tenant)
 
     if await email_registered(session, email):
         raise HTTPException(status.HTTP_409_CONFLICT, "email_already_registered")
@@ -777,7 +767,13 @@ async def get_test_window(
         expired=expired,
         notified=tenant.test_window_notified_at is not None,
         subscription_status=ent.status if ent is not None else None,
-        can_restart=applicable and still_open,
+        can_restart=(
+            applicable
+            and still_open
+            and not tenant.test_window_restart_used
+            and is_billing_manager(principal)
+            and not tenant.is_test
+        ),
     )
 
 
@@ -786,11 +782,11 @@ async def get_test_window(
     response_model=TestWindowRestartOut,
     summary="Restart the Meta/WABA acceptance test window",
     responses={
-        409: {"description": "test_window_not_applicable | already_connected | checkout_required"},
+        409: {"description": "Ineligible clinic, already connected or restart already used."},
     },
 )
 async def restart_test_window(
-    principal: Principal = Depends(require_doctor),
+    principal: Principal = Depends(require_billing_manager),
     session: AsyncSession = Depends(get_session),
 ) -> TestWindowRestartOut:
     """Re-checkout without a NEW Checkout Session. When the tenant's Stripe subscription is
@@ -804,9 +800,15 @@ async def restart_test_window(
     endpoint BEFORE touching any row, then restarts the window and commits once — a Stripe
     failure never half-commits.
     """
-    tenant = await _load_tenant(session, principal.tenant_id)
+    ent = await session.get(
+        Entitlement, principal.tenant_id, with_for_update=True, populate_existing=True
+    )
+    tenant = await session.get(
+        Tenant, principal.tenant_id, with_for_update=True, populate_existing=True
+    )
+    if tenant is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "tenant_not_found")
     settings = get_settings()
-    ent = await session.get(Entitlement, tenant.id)
     plan = catalog.get_plan(ent.plan) if ent is not None else None
 
     if settings.STRIPE_TRIAL_PERIOD_DAYS <= 0 or plan is None or not plan.secretaria:
@@ -816,8 +818,15 @@ async def restart_test_window(
     if not ent.stripe_customer_id:
         raise HTTPException(status.HTTP_409_CONFLICT, "checkout_required")
 
+    if tenant.test_window_restart_used:
+        raise HTTPException(status.HTTP_409_CONFLICT, "test_window_restart_already_used")
+
     days = settings.STRIPE_TRIAL_PERIOD_DAYS
     now = datetime.now(UTC)
+    restart_key = f"whatsapp-test-window-restart:{tenant.id}"
+    # Base extension on the existing deadline to keep Stripe retries identical.
+    current_deadline = _test_window_deadline(tenant, days) or now
+    extension_end = current_deadline + timedelta(days=days)
 
     payment_methods_payload = await billing._stripe_get(
         f"/v1/payment_methods?customer={ent.stripe_customer_id}&type=card"
@@ -839,11 +848,13 @@ async def restart_test_window(
             await billing._stripe_post(
                 f"/v1/subscriptions/{ent.stripe_subscription_id}",
                 {
-                    "trial_end": str(int((now + timedelta(days=days)).timestamp())),
+                    "trial_end": str(int(extension_end.timestamp())),
                     "proration_behavior": "none",
                     "cancel_at": "",
                 },
+                idempotency_key=restart_key,
             )
+            now = extension_end - timedelta(days=days)
             ent.cancel_scheduled_at = None
         # ELSE the subscription already charges (`active`, `past_due`, ...): a `trial_end`
         # would turn it into a trial and FREEZE the billing of every product on it (a PreCheck
@@ -863,12 +874,15 @@ async def restart_test_window(
         if payment_methods:
             data["default_payment_method"] = payment_methods[0]["id"]
 
-        subscription_payload = await billing._stripe_post("/v1/subscriptions", data)
+        subscription_payload = await billing._stripe_post(
+            "/v1/subscriptions", data, idempotency_key=restart_key
+        )
         new_subscription_id = str(subscription_payload["id"])
         billing._reset_markers_if_subscription_changed(ent, new_subscription_id)
         ent.stripe_subscription_id = new_subscription_id
 
     tenant.test_window_started_at = now
+    tenant.test_window_restart_used = True
     tenant.test_window_notified_at = None
     await session.commit()
 

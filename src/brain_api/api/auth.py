@@ -19,10 +19,19 @@ this round purely additive for a client that has not moved yet.
 
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    Header,
+    HTTPException,
+    Request,
+    Response,
+    status,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from brain_api.api.deps import Principal, get_current_principal
+from brain_api.api.deps import Principal, get_current_principal, get_token_principal
 from brain_api.config import get_settings
 from brain_api.core.cookies import (
     STAFF_ACCOUNT_COOKIE_NAME,
@@ -35,12 +44,13 @@ from brain_api.core.cookies import (
 )
 from brain_api.core.database import get_session
 from brain_api.core.logging import get_logger
-from brain_api.core.ratelimit import (
-    PersistentWindowLimiter,
-    SlidingWindowLimiter,
-    client_ip,
+from brain_api.core.ratelimit import PersistentWindowLimiter, SlidingWindowLimiter, client_ip
+from brain_api.core.security import (
+    STAFF_INVITE_PASSWORD_SCOPE,
+    STAFF_INVITE_PASSWORD_TTL,
+    create_access_token,
+    decode_staff_token,
 )
-from brain_api.core.security import create_access_token
 from brain_api.models import User
 from brain_api.schemas.auth import (
     ExchangeInviteTokenIn,
@@ -59,7 +69,7 @@ from brain_api.schemas.auth import (
     TokenResponse,
     UserOut,
 )
-from brain_api.services import mailer, signup as signup_service
+from brain_api.services import mailer, signup as signup_service, staff_rate_limits
 from brain_api.services.auth import (
     authenticate,
     complete_password_reset as _complete_password_reset,
@@ -137,7 +147,11 @@ async def _check_auth_rate_limit(
 
 
 def build_session_response(
-    user: User, refresh_token: str | None, *, account_session_id: str | None = None
+    user: User,
+    refresh_token: str | None,
+    *,
+    account_session_id: str | None = None,
+    invite_password_setup: bool = False,
 ) -> TokenResponse:
     """Assemble the access+refresh response for a (re)authenticated user.
 
@@ -161,9 +175,14 @@ def build_session_response(
             is_manager=user.is_manager,
             credential_version=user.credential_version,
             account_session_id=account_session_id,
+            invite_password_setup=invite_password_setup,
         ),
         refresh_token=refresh_token,
-        expires_in=get_settings().ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        expires_in=(
+            int(STAFF_INVITE_PASSWORD_TTL.total_seconds())
+            if invite_password_setup
+            else get_settings().ACCESS_TOKEN_EXPIRE_MINUTES * 60
+        ),
         name=user.name,
         email=user.email,
         professional_id=user.professional_id,
@@ -234,6 +253,7 @@ async def login(
 ) -> TokenResponse:
     """Authenticate the credentials and mint the access + refresh session pair."""
     await _check_auth_rate_limit(request, session, payload.email)
+    await staff_rate_limits.check_login_budget(session, payload.email)
     user = await authenticate(session, payload.email, payload.password)
     if user is None:
         await record_login_failure(session, payload.email)
@@ -513,10 +533,9 @@ async def exchange_onboarding_token(
 @router.post(
     "/exchange-invite-token",
     response_model=TokenResponse,
-    summary="Exchange a professional-invite token for a session",
+    summary="Exchange an invitation for password setup proof",
     description=(
-        "Redeem the token minted by POST /doctor/professionals/invites. Single-use: "
-        "burned on success. Mirrors /auth/exchange-onboarding-token exactly."
+        "Redeem the single-use invitation for proof accepted only by /auth/set-password."
     ),
     responses={
         401: {"description": "Unknown, expired, or already-used token."},
@@ -529,7 +548,7 @@ async def exchange_invite_token(
     response: Response,
     session: AsyncSession = Depends(get_session),
 ) -> TokenResponse:
-    """Mint the SAME session pair a password login would, for the invited professional."""
+    """Return scoped proof. The session starts after the password is set."""
     await _check_auth_rate_limit(request)
     user = await _exchange_invite_token(session, payload.token)
     if user is None:
@@ -537,14 +556,14 @@ async def exchange_invite_token(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="invalid_invite_token",
         )
-    refresh = await issue_refresh_token(session, user.id, expected_version=user.credential_version)
     # Stable references only — never the token.
     logger.info(
         "invite_token_exchanged",
         user_id=str(user.id),
         tenant_id=str(user.tenant_id) if user.tenant_id else None,
     )
-    return issue_session(response, user, refresh)
+    response.headers["Cache-Control"] = "no-store"
+    return build_session_response(user, None, invite_password_setup=True)
 
 
 @router.post(
@@ -552,25 +571,62 @@ async def exchange_invite_token(
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Set the caller's own password",
     description=(
-        "Lets the authenticated caller replace their password — needed because a "
-        "signup-provisioned tenant owner starts on a random, never-communicated one."
+        "Replace a password after verifying the current one, or redeem scoped "
+        "invitation proof to establish the first password."
     ),
-    responses={401: {"description": "Missing, invalid or expired token."}},
+    responses={
+        401: {"description": "Missing, invalid or expired token."},
+        403: {"description": "Missing or incorrect current password."},
+    },
 )
 async def set_password(
     payload: SetPasswordIn,
-    principal: Principal = Depends(get_current_principal),
+    request: Request,
+    authorization: str | None = Header(default=None),
     session: AsyncSession = Depends(get_session),
 ) -> Response:
-    """The caller sets THEIR OWN password (never someone else's — scoped by the token)."""
-    await _set_password(
-        session,
-        UUID(principal.user_id),
-        payload.new_password,
-        expected_version=principal.credential_version,
+    await _check_auth_rate_limit(request)
+    invite = (
+        decode_staff_token(authorization[7:].strip(), STAFF_INVITE_PASSWORD_SCOPE)
+        if authorization and authorization.lower().startswith("bearer ")
+        else None
     )
-    logger.info("password_set", user_id=principal.user_id)
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    if invite:
+        try:
+            user_id = UUID(invite["sub"])
+            version = invite["credential_version"]
+        except (KeyError, ValueError, TypeError):
+            raise HTTPException(401, "Invalid or expired token") from None
+        if type(version) is not int or version < 0:
+            raise HTTPException(401, "Invalid or expired token")
+    else:
+        principal = await get_current_principal(get_token_principal(authorization), session)
+        user_id = UUID(principal.user_id)
+        version = principal.credential_version
+        if payload.current_password is not None:
+            user = await get_user(session, user_id)
+            if user is None:
+                raise HTTPException(401, "Invalid or expired token")
+            await staff_rate_limits.check_login_budget(session, user.email)
+    refresh = await _set_password(
+        session,
+        user_id,
+        payload.new_password,
+        current_password=payload.current_password,
+        expected_version=version,
+        invite_setup=invite is not None,
+    )
+    logger.info("password_set", user_id=str(user_id))
+    response = Response(
+        status_code=status.HTTP_204_NO_CONTENT, headers={"Cache-Control": "no-store"}
+    )
+    clear_staff_account_cookie(response)
+    clear_staff_setup_cookie(response)
+    if refresh:
+        set_refresh_cookie(response, refresh)
+    else:
+        clear_refresh_cookie(response)
+    return response
 
 
 # --- Password reset (CONTRACTS.md §2.6) -------------------------------------

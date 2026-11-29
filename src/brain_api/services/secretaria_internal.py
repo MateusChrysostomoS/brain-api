@@ -100,21 +100,27 @@ async def _get_list(path: str, *, params: dict[str, Any]) -> Any:
     return resp.json()
 
 
-async def list_appointments(tenant_id: UUID, *, skip: int, limit: int) -> Any:
+async def list_appointments(
+    tenant_id: UUID, *, skip: int, limit: int, professional_id: UUID | None = None
+) -> Any:
     """Tenant appointments — `GET /internal/tenants/{tenant_id}/appointments`.
 
     `tenant_id` is the caller's own (server-resolved) tenant; secretaria scopes the query
     to it. Returns secretaria's `{"data": [...]}` verbatim, or an empty page if unconfigured.
     """
+    scope = f"/professionals/{professional_id}" if professional_id is not None else ""
     return await _get_list(
-        f"/internal/tenants/{tenant_id}/appointments",
+        f"/internal/tenants/{tenant_id}{scope}/appointments",
         params={"limit": limit, "offset": skip},
     )
 
 
-async def list_patients(tenant_id: UUID, *, skip: int, limit: int) -> Any:
+async def list_patients(
+    tenant_id: UUID, *, skip: int, limit: int, professional_id: UUID | None = None
+) -> Any:
     """Tenant patients — `GET /internal/tenants/{tenant_id}/patients` (see `list_appointments`)."""
+    scope = f"/professionals/{professional_id}" if professional_id is not None else ""
     return await _get_list(
-        f"/internal/tenants/{tenant_id}/patients",
+        f"/internal/tenants/{tenant_id}{scope}/patients",
         params={"limit": limit, "offset": skip},
     )

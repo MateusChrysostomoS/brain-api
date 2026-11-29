@@ -60,6 +60,36 @@ async def _tenant_ids(client, admin_token: str) -> dict[str, str]:
     return {t["clinic_name"]: t["id"] for t in tenants}
 
 
+@pytest.fixture
+async def secretaria_onboarding_client(client):
+    """Exercise onboarding with active secretarIA for the seeded clinics."""
+    from sqlalchemy import select
+
+    from brain_api.core.database import get_session
+    from brain_api.main import app
+    from brain_api.models import Entitlement, User
+
+    sessions = app.dependency_overrides[get_session]
+    async for db in sessions():
+        for email in (OWNER_A_EMAIL, OWNER_B_EMAIL):
+            owner = await db.scalar(select(User).where(User.email == email))
+            entitlement = await db.get(Entitlement, owner.tenant_id)
+            if entitlement is None:
+                entitlement = Entitlement(tenant_id=owner.tenant_id)
+                db.add(entitlement)
+            entitlement.status = "active"
+            entitlement.secretaria_enabled = True
+        await db.commit()
+    return client
+
+
+@pytest.fixture
+def verified_number(monkeypatch):
+    monkeypatch.setattr(meta_graph, "exchange_code_for_token", _noop_async("test-meta-token"))
+    monkeypatch.setattr(meta_graph, "token_controls_number", _noop_async(True))
+    monkeypatch.setattr(meta_graph, "subscribe_app_to_waba", _noop_async(True))
+
+
 async def _create_staff(client, admin_token: str, tenant_id: str, email: str) -> None:
     """A plain (non-owner, non-manager) doctor — the role-taxonomy successor of the old
     `tenant_staff` role. `is_owner`/`is_manager` default False, so `require_owner`-gated
@@ -396,9 +426,7 @@ async def test_subscribe_app_to_waba_non_200_returns_false(monkeypatch):
     _install_fake_waba_subscribe_httpx(monkeypatch, response=_FakeResponse(403, {"error": "no"}))
 
     logged_calls: list[tuple[tuple, dict]] = []
-    monkeypatch.setattr(
-        meta_graph.logger, "warning", lambda *a, **kw: logged_calls.append((a, kw))
-    )
+    monkeypatch.setattr(meta_graph.logger, "warning", lambda *a, **kw: logged_calls.append((a, kw)))
 
     ok = await meta_graph.subscribe_app_to_waba("waba_123", "tok_secret")
     assert ok is False
@@ -504,7 +532,10 @@ async def test_webhook_provisioning_bridge_failure_still_acks_webhook(client, mo
     assert resp.json() == {"received": True, "duplicate": False}
 
 
-async def test_lazy_ensure_retries_provisioning_on_get_onboarding(client, monkeypatch):
+async def test_lazy_ensure_retries_provisioning_on_get_onboarding(
+    secretaria_onboarding_client, monkeypatch
+):
+    client = secretaria_onboarding_client
     """A tenant provisioned entirely via admin tooling never ran the webhook bridge, so
     `secretaria_provisioned_at` is NULL; the first `GET /doctor/onboarding` should retry
     it (fail-soft either way)."""
@@ -529,7 +560,9 @@ async def test_lazy_ensure_retries_provisioning_on_get_onboarding(client, monkey
     assert len(calls) == 1
 
 
-async def test_lazy_ensure_failure_is_fail_soft(client, monkeypatch):
+async def test_lazy_ensure_failure_is_fail_soft(secretaria_onboarding_client, monkeypatch):
+    client = secretaria_onboarding_client
+
     async def failing_provision(*args, **kwargs):
         raise RuntimeError("boom")
 
@@ -541,12 +574,34 @@ async def test_lazy_ensure_failure_is_fail_soft(client, monkeypatch):
     assert resp.json()["secretaria_provisioned"] is False
 
 
+async def test_unpaid_onboarding_does_not_provision_or_refresh(client, monkeypatch):
+    calls = []
+
+    async def must_not_call(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("unpaid signup reached secretarIA")
+
+    monkeypatch.setattr(secretaria_provisioning, "provision_tenant", must_not_call)
+    monkeypatch.setattr(secretaria_provisioning, "get_config_status", must_not_call)
+    credentials = await _token(client, OWNER_B_EMAIL, OWNER_B_PASSWORD)
+    response = await client.get("/doctor/onboarding", headers=_bearer(credentials))
+    assert response.status_code == 200
+    assert response.json()["secretaria_provisioned"] is False
+    response = await client.post(
+        "/doctor/professionals/self", headers=_bearer(credentials), json={}
+    )
+    assert response.status_code == 403
+    assert response.json()["detail"] == "secretaria_not_entitled"
+    assert calls == []
+
+
 # ===========================================================================================
 # GET /doctor/onboarding — shape + throttle
 # ===========================================================================================
 
 
-async def test_get_onboarding_shape_default_state(client, monkeypatch):
+async def test_get_onboarding_shape_default_state(secretaria_onboarding_client, monkeypatch):
+    client = secretaria_onboarding_client
     monkeypatch.setattr(secretaria_provisioning, "provision_tenant", _noop_async(True))
     token = await _token(client, OWNER_A_EMAIL, OWNER_A_PASSWORD)
     resp = await client.get("/doctor/onboarding", headers=_bearer(token))
@@ -626,7 +681,10 @@ async def test_get_onboarding_rejects_admin_token(client):
     assert resp.status_code == 403
 
 
-async def test_get_onboarding_throttles_config_status_pull(client, monkeypatch):
+async def test_get_onboarding_throttles_config_status_pull(
+    secretaria_onboarding_client, monkeypatch
+):
+    client = secretaria_onboarding_client
     monkeypatch.setattr(secretaria_provisioning, "provision_tenant", _noop_async(True))
     calls = {"n": 0}
 
@@ -658,7 +716,10 @@ def _noop_async(value):
     return _f
 
 
-async def test_attempt_pass_connects_and_transitions_to_conectado(client, monkeypatch):
+async def test_attempt_pass_connects_and_transitions_to_conectado(
+    secretaria_onboarding_client, monkeypatch, verified_number
+):
+    client = secretaria_onboarding_client
     monkeypatch.setattr(secretaria_provisioning, "provision_tenant", _noop_async(True))
     monkeypatch.setattr(secretaria_provisioning, "get_config_status", _noop_async(None))
     email_calls: list[dict] = []
@@ -689,6 +750,7 @@ async def test_attempt_pass_connects_and_transitions_to_conectado(client, monkey
             "result": "pass",
             "phone_number_id": "5511999990000",
             "waba_id": "waba_1",
+            "code": "meta_auth_code",
         },
     )
     assert resp.status_code == 200, resp.text
@@ -707,7 +769,10 @@ async def test_attempt_pass_connects_and_transitions_to_conectado(client, monkey
     assert onboarding_resp.json()["connected"] is True
 
 
-async def test_attempt_pass_waba_subscribe_failure_records_fail(client, monkeypatch):
+async def test_attempt_pass_waba_subscribe_failure_records_fail(
+    secretaria_onboarding_client, monkeypatch, verified_number
+):
+    client = secretaria_onboarding_client
     """(c) a failed subscribe_app_to_waba call folds into a 'fail' attempt with
     error_code='waba_subscribe_failed' — and connect_whatsapp is never reached."""
     import brain_api.api.onboarding as onboarding_api
@@ -749,7 +814,10 @@ async def test_attempt_pass_waba_subscribe_failure_records_fail(client, monkeypa
     assert "tok_secret_value" not in repr(logged_calls)
 
 
-async def test_attempt_pass_subscribe_success_then_connects(client, monkeypatch):
+async def test_attempt_pass_subscribe_success_then_connects(
+    secretaria_onboarding_client, monkeypatch, verified_number
+):
+    client = secretaria_onboarding_client
     """Subscribe succeeds -> connect_whatsapp still runs and the attempt reaches
     'conectado' normally (subscribe is a gate, not a fail-soft no-op)."""
     monkeypatch.setattr(meta_graph, "exchange_code_for_token", _noop_async("tok_secret_value"))
@@ -790,10 +858,10 @@ async def test_attempt_pass_subscribe_success_then_connects(client, monkeypatch)
     assert len(connect_calls) == 1
 
 
-async def test_attempt_pass_missing_waba_id_skips_subscribe(client, monkeypatch):
-    """(d) waba_id absent -> subscribe_app_to_waba is never called, and the attempt
-    proceeds through connect_whatsapp as before (the pre-existing 'attempt without a
-    waba_id' path is preserved)."""
+async def test_attempt_pass_missing_waba_id_does_not_connect(
+    secretaria_onboarding_client, monkeypatch
+):
+    client = secretaria_onboarding_client
     monkeypatch.setattr(meta_graph, "exchange_code_for_token", _noop_async("tok_secret_value"))
 
     def _must_not_be_called(*a, **kw):  # pragma: no cover - proves the skip.
@@ -820,7 +888,7 @@ async def test_attempt_pass_missing_waba_id_skips_subscribe(client, monkeypatch)
         },
     )
     assert resp.status_code == 200, resp.text
-    assert resp.json()["onboarding_state"] == "conectado"
+    assert resp.json()["onboarding_state"] != "conectado"
 
 
 async def test_attempt_pass_requires_phone_number_id(client):
@@ -834,8 +902,9 @@ async def test_attempt_pass_requires_phone_number_id(client):
 
 
 async def test_attempt_pass_token_exchange_failure_records_fail_never_calls_connect(
-    client, monkeypatch
+    secretaria_onboarding_client, monkeypatch
 ):
+    client = secretaria_onboarding_client
     monkeypatch.setattr(meta_graph, "exchange_code_for_token", _noop_async(None))
 
     def _must_not_be_called(*a, **kw):  # pragma: no cover - proves the I/O ordering.
@@ -852,6 +921,8 @@ async def test_attempt_pass_token_exchange_failure_records_fail_never_calls_conn
             "result": "pass",
             "code": "meta_auth_code",
             "phone_number_id": "5511999990000",
+            "waba_id": "123",
+            "code": "meta_auth_code",
         },
     )
     assert resp.status_code == 200, resp.text
@@ -864,7 +935,10 @@ async def test_attempt_pass_token_exchange_failure_records_fail_never_calls_conn
     assert last_attempt["error_code"] == "token_exchange_failed"
 
 
-async def test_attempt_pass_conflict_records_fail_with_phone_number_conflict(client, monkeypatch):
+async def test_attempt_pass_conflict_records_fail_with_phone_number_conflict(
+    secretaria_onboarding_client, monkeypatch, verified_number
+):
+    client = secretaria_onboarding_client
     """Proves connect_whatsapp is called BEFORE record_attempt(pass): a 409 from
     secretaria must never let the tenant reach 'conectado'."""
     monkeypatch.setattr(
@@ -880,6 +954,8 @@ async def test_attempt_pass_conflict_records_fail_with_phone_number_conflict(cli
             "attempt_id": str(uuid4()),
             "result": "pass",
             "phone_number_id": "5511999990000",
+            "waba_id": "123",
+            "code": "meta_auth_code",
         },
     )
     assert resp.status_code == 200, resp.text
@@ -893,7 +969,10 @@ async def test_attempt_pass_conflict_records_fail_with_phone_number_conflict(cli
     assert body2["last_attempt"]["error_code"] == "phone_number_conflict"
 
 
-async def test_attempt_pass_other_connection_error_records_fail(client, monkeypatch):
+async def test_attempt_pass_other_connection_error_records_fail(
+    secretaria_onboarding_client, monkeypatch, verified_number
+):
+    client = secretaria_onboarding_client
     monkeypatch.setattr(
         secretaria_provisioning,
         "connect_whatsapp",
@@ -903,13 +982,20 @@ async def test_attempt_pass_other_connection_error_records_fail(client, monkeypa
     resp = await client.post(
         "/doctor/onboarding/attempts",
         headers=_bearer(token),
-        json={"attempt_id": str(uuid4()), "result": "pass", "phone_number_id": "5511999990000"},
+        json={
+            "attempt_id": str(uuid4()),
+            "result": "pass",
+            "phone_number_id": "5511999990000",
+            "waba_id": "123",
+            "code": "meta_auth_code",
+        },
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["onboarding_state"] != "conectado"
 
 
-async def test_attempt_fail_maps_error_code_to_blocker(client):
+async def test_attempt_fail_maps_error_code_to_blocker(secretaria_onboarding_client):
+    client = secretaria_onboarding_client
     token = await _token(client, OWNER_A_EMAIL, OWNER_A_PASSWORD)
     resp = await client.post(
         "/doctor/onboarding/attempts",
@@ -926,7 +1012,10 @@ async def test_attempt_fail_maps_error_code_to_blocker(client):
     assert body["blocker_reason"] == "numero_em_outro_bsp"
 
 
-async def test_attempt_replay_is_idempotent_no_double_io(client, monkeypatch):
+async def test_attempt_replay_is_idempotent_no_double_io(
+    secretaria_onboarding_client, monkeypatch, verified_number
+):
+    client = secretaria_onboarding_client
     connect_calls = {"n": 0}
 
     async def fake_connect(tenant_id, *, phone_number_id, waba_id, access_token):
@@ -943,6 +1032,8 @@ async def test_attempt_replay_is_idempotent_no_double_io(client, monkeypatch):
         "attempt_id": attempt_id,
         "result": "pass",
         "phone_number_id": "5511999990000",
+        "waba_id": "123",
+        "code": "meta_auth_code",
     }
     first = await client.post("/doctor/onboarding/attempts", headers=_bearer(token), json=payload)
     assert first.status_code == 200, first.text
@@ -970,7 +1061,8 @@ async def test_attempt_unknown_doctor_token_rejected(client):
 # ===========================================================================================
 
 
-async def test_resolve_blocker_clears_and_reenters_aquecimento(client):
+async def test_resolve_blocker_clears_and_reenters_aquecimento(secretaria_onboarding_client):
+    client = secretaria_onboarding_client
     token = await _token(client, OWNER_A_EMAIL, OWNER_A_PASSWORD)
     fail_resp = await client.post(
         "/doctor/onboarding/attempts",
@@ -1050,7 +1142,8 @@ async def test_roster_inactive_option_keeps_own_link_visible(client, monkeypatch
     assert items[0]["linked_user_email"] == OWNER_A_EMAIL
 
 
-async def test_list_professionals_joins_local_user_linkage(client, monkeypatch):
+async def test_list_professionals_joins_local_user_linkage(secretaria_onboarding_client, monkeypatch):
+    client = secretaria_onboarding_client
     async def fake_config_status(tenant_id):
         return {
             "professionals": [
@@ -1098,7 +1191,8 @@ async def test_list_professionals_joins_local_user_linkage(client, monkeypatch):
 
 
 @pytest.mark.usefixtures("legacy_staff_invites")
-async def test_invite_professional_end_to_end(client, monkeypatch):
+async def test_invite_professional_end_to_end(secretaria_onboarding_client, monkeypatch):
+    client = secretaria_onboarding_client
     new_professional_id = str(uuid4())
     create_calls: list[dict] = []
 
@@ -1147,7 +1241,10 @@ async def test_invite_professional_end_to_end(client, monkeypatch):
 
 
 @pytest.mark.usefixtures("legacy_staff_invites")
-async def test_invite_professional_email_failure_still_returns_invite_link(client, monkeypatch):
+async def test_invite_professional_email_failure_still_returns_invite_link(
+    secretaria_onboarding_client, monkeypatch
+):
+    client = secretaria_onboarding_client
     monkeypatch.setattr(
         secretaria_provisioning,
         "create_professional",
@@ -1166,7 +1263,10 @@ async def test_invite_professional_email_failure_still_returns_invite_link(clien
 
 
 @pytest.mark.usefixtures("legacy_staff_invites")
-async def test_invite_professional_duplicate_email_conflict(client, monkeypatch):
+async def test_invite_professional_duplicate_email_conflict(
+    secretaria_onboarding_client, monkeypatch
+):
+    client = secretaria_onboarding_client
     monkeypatch.setattr(
         secretaria_provisioning,
         "create_professional",
@@ -1183,7 +1283,10 @@ async def test_invite_professional_duplicate_email_conflict(client, monkeypatch)
 
 
 @pytest.mark.usefixtures("legacy_staff_invites")
-async def test_invite_professional_secretaria_failure_returns_502(client, monkeypatch):
+async def test_invite_professional_secretaria_failure_returns_502(
+    secretaria_onboarding_client, monkeypatch
+):
+    client = secretaria_onboarding_client
     monkeypatch.setattr(secretaria_provisioning, "create_professional", _noop_async(None))
     token = await _token(client, OWNER_A_EMAIL, OWNER_A_PASSWORD)
     resp = await client.post(
@@ -1224,7 +1327,10 @@ async def test_invite_professional_denies_staff_without_management(client, monke
 # ===========================================================================================
 
 
-async def test_self_bind_cannot_take_another_accounts_professional(client, monkeypatch):
+async def test_self_bind_cannot_take_another_accounts_professional(
+    secretaria_onboarding_client, monkeypatch
+):
+    client = secretaria_onboarding_client
     from sqlalchemy import select
 
     from brain_api.core.database import get_session
@@ -1258,7 +1364,8 @@ async def test_self_bind_cannot_take_another_accounts_professional(client, monke
     assert response.json()["detail"] == "professional_already_linked"
 
 
-async def test_self_bind_success_for_unbound_owner(client, monkeypatch):
+async def test_self_bind_success_for_unbound_owner(secretaria_onboarding_client, monkeypatch):
+    client = secretaria_onboarding_client
     new_id = str(uuid4())
     monkeypatch.setattr(
         secretaria_provisioning,
@@ -1285,7 +1392,8 @@ async def test_self_bind_conflict_when_already_bound(client):
     assert resp.json()["detail"] == "already_bound"
 
 
-async def test_self_bind_allows_staff(client, monkeypatch):
+async def test_self_bind_allows_staff(secretaria_onboarding_client, monkeypatch):
+    client = secretaria_onboarding_client
     """Corrections round (2026-07-22): self-bind is no longer owner-only — any doctor
     (owner or staff) may bind themselves to a professional now."""
     new_id = str(uuid4())
@@ -1339,8 +1447,16 @@ async def test_internal_onboarding_tenants_key_gate(client, monkeypatch):
     assert wrong.status_code == 401
 
 
-async def test_internal_onboarding_tenants_lists_non_ativo_and_excludes_ativo(client, monkeypatch):
+async def test_internal_onboarding_tenants_lists_non_ativo_and_excludes_ativo(client, monkeypatch, verified_number):
     _set_pair_key(monkeypatch)
+    admin = await _token(client, ADMIN_EMAIL, ADMIN_PASSWORD)
+    tenant_a = (await _tenant_ids(client, admin))[CLINIC_A]
+    response = await client.patch(
+        f"/admin/tenants/{tenant_a}/entitlements",
+        headers=_bearer(admin),
+        json={"plan": "secretaria_basico", "secretaria_enabled": True, "status": "active"},
+    )
+    assert response.status_code == 200
 
     # Drive tenant A all the way to 'ativo'/'completa' so it must be EXCLUDED from the
     # list; tenant B is untouched and stays 'pending'/'incompleta' -> must be INCLUDED.
@@ -1367,6 +1483,8 @@ async def test_internal_onboarding_tenants_lists_non_ativo_and_excludes_ativo(cl
             "attempt_id": str(uuid4()),
             "result": "pass",
             "phone_number_id": "5511999990000",
+            "waba_id": "123",
+            "code": "meta_oauth_code",
         },
     )
     assert pass_resp.status_code == 200, pass_resp.text

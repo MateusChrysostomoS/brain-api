@@ -273,10 +273,7 @@ async def test_erasure_happy_path_all_three_legs(
         "secretaria": secretaria_body,
         "precheck": precheck_body,
     }
-    expected_key = privacy_service._normalize_subject_key(
-        "patient", email=PATIENT_EMAIL, wa_id=WA_ID, tenant_id=privacy_env.tenant_id
-    )
-    assert row.subject_hash == privacy_service.subject_hash(expected_key)
+    assert row.subject_hash == str(row.id)
 
 
 async def test_erasure_idempotent_second_run(privacy_env, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -478,8 +475,5 @@ async def test_privacy_request_row_never_leaks_raw_identifier(
     raw_columns = str({c.name: getattr(row, c.name) for c in row.__table__.columns})
     assert WA_ID not in raw_columns
     assert PATIENT_EMAIL not in raw_columns
-    # subject_hash is present and is exactly the sha256 of the normalized key.
-    expected_key = privacy_service._normalize_subject_key(
-        "patient", email=PATIENT_EMAIL, wa_id=WA_ID, tenant_id=privacy_env.tenant_id
-    )
-    assert row.subject_hash == privacy_service.subject_hash(expected_key)
+    # The audit reference is independent of any subject identifier.
+    assert row.subject_hash == str(row.id)

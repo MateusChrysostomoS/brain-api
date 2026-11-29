@@ -20,7 +20,13 @@ from brain_api.services import secretaria_internal
 
 # Helpers/constants from the RBAC suite; the `client` fixture itself is provided via
 # conftest re-export and injected by name (no import needed — avoids an F811 shadow).
-from tests.test_rbac import OWNER_A_EMAIL, OWNER_A_PASSWORD, _bearer, _token
+from tests.test_rbac import (
+    OWNER_A_EMAIL,
+    OWNER_A_PASSWORD,
+    OWNER_A_PROFESSIONAL_ID,
+    _bearer,
+    _token,
+)
 
 CONFIGURED = SimpleNamespace(
     SECRETARIA_BASE_URL="http://secretaria:8000",
@@ -105,29 +111,31 @@ async def test_appointments_proxied_scoped_and_keyed(
 
     tenant_a = await _tenant_a_id(client)
     token = await _token(client, OWNER_A_EMAIL, OWNER_A_PASSWORD)
-    resp = await client.get(
-        "/doctor/appointments?skip=5&limit=10", headers=_bearer(token)
-    )
+    resp = await client.get("/doctor/appointments?skip=5&limit=10", headers=_bearer(token))
 
     assert resp.status_code == 200, resp.text
     assert resp.json() == payload  # secretaria's body returned verbatim
     # Scoped to the caller's OWN tenant (path id == principal.tenant_id), never client input.
-    assert captured["path"] == f"/internal/tenants/{tenant_a}/appointments"
+    assert (
+        captured["path"]
+        == f"/internal/tenants/{tenant_a}/professionals/{OWNER_A_PROFESSIONAL_ID}/appointments"
+    )
     # The shared key is attached; skip->offset is translated.
     assert captured["headers"]["X-Internal-Api-Key"] == "match-key"
     assert captured["params"] == {"limit": 10, "offset": 5}
     assert captured["client_kwargs"]["base_url"] == "http://secretaria:8000"
 
 
-async def test_patients_proxied_to_correct_path(
-    client, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_patients_proxied_to_correct_path(client, monkeypatch: pytest.MonkeyPatch) -> None:
     captured = _install_fake_httpx(monkeypatch, response=_FakeResponse(200, {"data": []}))
     tenant_a = await _tenant_a_id(client)
     token = await _token(client, OWNER_A_EMAIL, OWNER_A_PASSWORD)
     resp = await client.get("/doctor/patients", headers=_bearer(token))
     assert resp.status_code == 200, resp.text
-    assert captured["path"] == f"/internal/tenants/{tenant_a}/patients"
+    assert (
+        captured["path"]
+        == f"/internal/tenants/{tenant_a}/professionals/{OWNER_A_PROFESSIONAL_ID}/patients"
+    )
 
 
 # --------------------------------------------------------------------------
@@ -135,9 +143,7 @@ async def test_patients_proxied_to_correct_path(
 # --------------------------------------------------------------------------
 
 
-async def test_key_mismatch_surfaces_502_no_leak(
-    client, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_key_mismatch_surfaces_502_no_leak(client, monkeypatch: pytest.MonkeyPatch) -> None:
     """secretaria's 401 (key mismatch) becomes a clean 502 — body never leaks to the doctor."""
     leaky = "Invalid internal API key."
     _install_fake_httpx(monkeypatch, response=_FakeResponse(401, {"detail": leaky}))
@@ -166,9 +172,7 @@ async def test_secretaria_key_unset_403_degrades_to_empty_page(
     assert "appointments" in captured["path"]
 
 
-async def test_upstream_network_error_surfaces_502(
-    client, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_upstream_network_error_surfaces_502(client, monkeypatch: pytest.MonkeyPatch) -> None:
     _install_fake_httpx(monkeypatch, exc=httpx.ConnectError("boom"))
     token = await _token(client, OWNER_A_EMAIL, OWNER_A_PASSWORD)
     resp = await client.get("/doctor/patients", headers=_bearer(token))

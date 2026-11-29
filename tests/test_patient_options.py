@@ -854,7 +854,7 @@ async def test_a_wrong_shaped_body_is_told_apart_by_the_field_at_fault_only(
 
 @pytest.mark.parametrize(
     "raw",
-    [b"[" * 100_000, b'{"q": ' + b"[" * 100_000],
+    [b"[" * 2_000, b'{"q": ' + b"[" * 2_000],
     ids=["nested-array", "nested-under-q"],
 )
 async def test_a_body_nested_past_the_recursion_limit_is_refused_not_a_500(
@@ -890,6 +890,45 @@ async def test_a_client_that_goes_away_mid_body_is_a_400_not_a_500():
 
     assert refused.value.status_code == 400
     assert refused.value.detail == patient_access._BODY_UNREADABLE
+
+
+@pytest.mark.parametrize("declared", [False, True])
+async def test_the_options_body_is_bounded(declared):
+    from fastapi import HTTPException
+    from starlette.requests import Request
+
+    from brain_api.api.portal import patient_access
+
+    size = patient_access._TEXT_BODY_LIMIT + 1
+
+    async def receive():
+        assert not declared
+        return {"type": "http.request", "body": b" " * size}
+
+    headers = [(b"content-length", str(size).encode())] if declared else []
+    request = Request({"type": "http", "method": "POST", "headers": headers}, receive)
+
+    with pytest.raises(HTTPException) as refused:
+        await patient_access._options_raw(request)
+    assert refused.value.status_code == 413
+
+
+async def test_the_options_body_has_a_read_deadline(monkeypatch):
+    import asyncio
+
+    from fastapi import HTTPException
+    from starlette.requests import Request
+
+    from brain_api.api.portal import patient_access
+
+    async def receive():
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(patient_access, "_TEXT_BODY_TIMEOUT_SECONDS", 0.01)
+    request = Request({"type": "http", "method": "POST", "headers": []}, receive)
+    with pytest.raises(HTTPException) as refused:
+        await patient_access._options_raw(request)
+    assert refused.value.status_code == 408
 
 
 async def test_the_options_schema_is_still_documented_for_the_body(pclient):

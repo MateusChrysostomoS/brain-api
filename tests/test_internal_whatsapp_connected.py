@@ -12,8 +12,7 @@ Stripe is faked (`billing._stripe_post`); nothing leaves the process.
 
 from uuid import uuid4
 
-from brain_api.services import billing as billing_service
-from brain_api.services import onboarding_sync, secretaria_provisioning
+from brain_api.services import billing as billing_service, onboarding_sync, secretaria_provisioning
 from tests.test_onboarding_endpoints import _set_pair_key
 from tests.test_rbac import (
     ADMIN_EMAIL,
@@ -24,7 +23,12 @@ from tests.test_rbac import (
     _bearer,
     _token,
 )
-from tests.test_test_window import _link_and_set_plan, _noop_async, _tenant_ids
+from tests.test_test_window import (
+    _link_and_set_plan,
+    _noop_async,
+    _prove_meta_connection,
+    _tenant_ids,
+)
 
 KEY = {"X-Internal-Api-Key": "pair-key"}
 BODY = {"attempt_id": "att-1", "phone_number_id": "109876543210", "waba_id": "998877665544"}
@@ -140,7 +144,9 @@ async def test_malformed_body_is_422(client, monkeypatch):
 
 
 async def test_the_doctor_attempt_route_goes_through_the_same_function(client, monkeypatch):
-    # Extraction, not copy: the old path calls mark_whatsapp_connected too.
+    # A verified legacy connection calls the same waiter as the internal notification.
+    await _clinic_a_on_trial(client, "legacy")
+    _prove_meta_connection(monkeypatch)
     monkeypatch.setattr(
         secretaria_provisioning,
         "connect_whatsapp",
@@ -160,7 +166,13 @@ async def test_the_doctor_attempt_route_goes_through_the_same_function(client, m
     resp = await client.post(
         "/doctor/onboarding/attempts",
         headers=_bearer(owner_token),
-        json={"attempt_id": attempt_id, "result": "pass", "phone_number_id": "5511999990000"},
+        json={
+            "attempt_id": attempt_id,
+            "result": "pass",
+            "phone_number_id": "5511999990000",
+            "waba_id": "123",
+            "code": "meta_oauth_code",
+        },
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["onboarding_state"] == "conectado"

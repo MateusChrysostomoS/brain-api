@@ -28,6 +28,7 @@ link/code pasted later — never by an e-mail match
 (docs/CHECKPOINT_portal_clinicas_convite.md, docs/CHECKPOINT_portal_sessao_pendente.md).
 """
 
+import asyncio
 import json
 import unicodedata
 from datetime import UTC, datetime
@@ -79,6 +80,7 @@ from brain_api.core.security import (
     decode_patient_account_token,
     decode_patient_pending_token,
     decode_patient_token,
+    generate_refresh_token,
 )
 from brain_api.models import Tenant
 from brain_api.models.patient_access import (
@@ -126,9 +128,7 @@ router = APIRouter(prefix="/patient-access", tags=["patient-access"])
 _ip_limiter = SlidingWindowLimiter(
     "patient_otp_ip", lambda: get_settings().PATIENT_OTP_RATE_LIMIT_PER_MIN
 )
-_email_limiter = SlidingWindowLimiter(
-    "patient_otp_email", lambda: get_settings().PATIENT_OTP_EMAIL_RATE_LIMIT_PER_MIN
-)
+_OTP_BROWSER_COOKIE = "__Host-patient_otp"
 _verify_limiter = SlidingWindowLimiter(
     "patient_otp_verify", lambda: get_settings().PATIENT_VERIFY_RATE_LIMIT_PER_MIN
 )
@@ -397,11 +397,7 @@ async def get_thread_identity(
     one. Everything those routes need — `tenant_id` and the handle — comes off the identity
     either way, and neither token can name a clinic it was not minted for.
 
-    The flag is `True` for a clinic token, and only the upload branch reads it. Both kinds may
-    send a file — the owner's decision (2026-09-18): any patient, e-mail verified or not — but
-    a pending visitor's uploads also share ONE budget per clinic (`_pending_attachment_limiter`),
-    because its identity is minted per `POST /pending` call and a per-patient budget alone
-    would bound nothing.
+    The flag is `True` for a clinic token. Pending credentials have tighter relay budgets.
 
     Order matters only for cost: a clinic token is the common case, and a pending token fails
     `decode_patient_token` without a query.
@@ -520,17 +516,16 @@ async def _account_body(
 async def request_otp(
     payload: OtpRequestIn,
     request: Request,
+    response: Response,
     background: BackgroundTasks,
     session: AsyncSession = Depends(get_session),
 ) -> MessageOut:
     """Begin the login of the ACCOUNT.
 
-    TWO limiters before any DB work: the per-IP bucket protects the service, the
-    per-ADDRESS bucket protects the inbox a distributed attacker would otherwise flood. Both
-    fail open internally, so neither can 500 the login path.
+    The per-IP bucket protects the service. Issuance reserves the durable inbox budget.
     """
     address = patient_access.normalize_email(payload.email)
-    if not _ip_limiter.allow(client_ip(request)) or not _email_limiter.allow(address):
+    if not _ip_limiter.allow(client_ip(request)):
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests")
 
     if payload.tenant_id is not None and (
@@ -540,11 +535,20 @@ async def request_otp(
         logger.info("patient_otp_requested_no_channel")
         return MessageOut(detail=_OTP_REQUEST_MESSAGE)
 
+    raw = request.cookies.get(_OTP_BROWSER_COOKIE) or generate_refresh_token()
     try:
-        code = await patient_access.issue_account_otp(session, address)
-    except patient_access.OtpThrottled:
-        # TASK-098: the address spent its persisted budget. Same body, no e-mail.
+        code = await patient_access.issue_account_otp(session, address, f"browser:{raw}")
+    except patient_access.OtpRateLimited:
         return MessageOut(detail=_OTP_REQUEST_MESSAGE)
+    response.set_cookie(
+        _OTP_BROWSER_COOKIE,
+        raw,
+        max_age=get_settings().PATIENT_OTP_EXPIRE_MINUTES * 60,
+        path="/",
+        secure=True,
+        httponly=True,
+        samesite="lax",
+    )
     # Fail-soft and AFTER the response (TASK-056): brain-api's own SMTP takes seconds, and
     # an in-request send would let timing tell which branch mailed.
     background.add_task(
@@ -594,11 +598,10 @@ async def verify_otp(
         if legacy_clinic is None:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, _OTP_INVALID)
 
-    try:
-        proven = await patient_access.verify_account_otp(session, payload.email, payload.code)
-    except patient_access.OtpThrottled:
-        proven = False  # TASK-098: the same 400 as a wrong code — nothing about the address
-    if not proven:
+    raw = request.cookies.get(_OTP_BROWSER_COOKIE)
+    if not await patient_access.verify_account_otp(
+        session, payload.email, payload.code, scope=f"browser:{raw}" if raw else None
+    ):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, _OTP_INVALID)
     account = await patient_access.open_account(session, payload.email)
 
@@ -738,6 +741,7 @@ async def logout(
     if address is not None:
         count = await patient_access.revoke_account_sessions(session, address)
         logger.info("patient_account_sessions_revoked", count=count)
+        clear_patient_pending_cookie(response)
     clear_patient_session_cookie(response)
     return MessageOut(detail="Sessão encerrada")
 
@@ -888,6 +892,7 @@ async def list_threads(
 # Generous — the real bounds are the models' (4000 + 200 + 256 characters) — it only keeps a
 # body from being read into memory unbounded now that this route reads it itself.
 _TEXT_BODY_LIMIT = 64 * 1024
+_TEXT_BODY_TIMEOUT_SECONDS = 10
 # `PatientAttachmentForm` has three fields; the slack lets an extra one be refused BY NAME
 # (the model's 422) instead of by count.
 _MAX_FORM_FIELDS = 8
@@ -949,7 +954,10 @@ def _media_type(request: Request) -> str:
 
 def _declared_length(request: Request) -> int | None:
     raw = request.headers.get("content-length")
-    return int(raw) if raw is not None and raw.isdigit() else None
+    if raw is None or not raw.isascii() or not raw.isdecimal():
+        return None
+    digits = raw.lstrip("0")
+    return 10**18 if len(digits) > 18 else int(digits or "0")
 
 
 def _body_errors(exc: ValidationError) -> RequestValidationError:
@@ -966,16 +974,7 @@ async def _read_json_message(request: Request) -> PatientMessageIn:
     is not `application/json` (or `+json`) is not an object, bad JSON is `json_invalid`, and
     every model error sits under `body` — so the JSON client sees the same 422 it always did.
     """
-    declared = _declared_length(request)
-    receive = _CappedReceive(request.receive, _TEXT_BODY_LIMIT)
-    try:
-        if declared is not None and declared > _TEXT_BODY_LIMIT:
-            raise _BodyTooLarge("declared body over the cap")
-        raw = await Request(request.scope, receive).body()
-    except _BodyTooLarge:
-        raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, "body_too_large") from None
-    except ClientDisconnect:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, _BODY_UNREADABLE) from None
+    raw = await _read_capped_text_body(request)
     if not raw:
         raise _missing_body()
     media = _media_type(request)
@@ -1010,6 +1009,22 @@ async def _read_json_message(request: Request) -> PatientMessageIn:
         return PatientMessageIn.model_validate(data)
     except ValidationError as exc:
         raise _body_errors(exc) from None
+
+
+async def _read_capped_text_body(request: Request) -> bytes:
+    declared = _declared_length(request)
+    if declared is not None and declared > _TEXT_BODY_LIMIT:
+        raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, "body_too_large")
+    receive = _CappedReceive(request.receive, _TEXT_BODY_LIMIT)
+    try:
+        async with asyncio.timeout(_TEXT_BODY_TIMEOUT_SECONDS):
+            return await Request(request.scope, receive).body()
+    except _BodyTooLarge:
+        raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, "body_too_large") from None
+    except TimeoutError:
+        raise HTTPException(status.HTTP_408_REQUEST_TIMEOUT, "body_read_timeout") from None
+    except ClientDisconnect:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, _BODY_UNREADABLE) from None
 
 
 def _missing_body() -> RequestValidationError:
@@ -1070,8 +1085,7 @@ async def _checked_relay(
     """Every cheap refusal first, then the body, then the file itself.
 
     Cost order: nothing reads a byte of the file until the product takes files and the patient
-    still has budget — its own, and for a visitor whose e-mail is not verified, its clinic's
-    shared one too (`get_thread_identity` says why).
+    still has its own budget. A valid pending upload also spends the client's address budget.
     The size is refused as declared before the body is read, and as streamed while it is
     read. Only then is the file sniffed, checked and relayed — and every part the parser
     finished is closed, which deletes its spool (memory up to 1 MiB, then an anonymous
@@ -1084,9 +1098,7 @@ async def _checked_relay(
         or not get_settings().PATIENT_ATTACHMENTS_ENABLED
     ):
         raise attachments.AttachmentRefused(attachments.ATTACHMENT_UNSUPPORTED_FOR_PRODUCT)
-    if not _attachment_limiter.allow(str(patient.id)) or (
-        not verified and not _pending_attachment_limiter.allow(str(patient.tenant_id))
-    ):
+    if not _attachment_limiter.allow(str(patient.id)):
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests")
     cap = attachments.MAX_ATTACHMENT_BYTES + attachments.MULTIPART_OVERHEAD_BYTES
     declared = _declared_length(request)
@@ -1116,6 +1128,8 @@ async def _checked_relay(
         head = await upload.read(attachments.SNIFF_BYTES)
         await upload.seek(0)
         checked = attachments.check_attachment(head, upload.size or 0, upload.filename)
+        if not verified and not _pending_attachment_limiter.allow(client_ip(request)):
+            raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests")
         result = await message_switchboard.send_attachment(
             product,
             tenant_id=patient.tenant_id,
@@ -1176,7 +1190,7 @@ async def _checked_relay(
         429: {
             "description": (
                 "Rate limited: the per-patient upload budget, and for a pending (unverified) "
-                "visitor also the clinic's shared one."
+                "visitor also a valid-upload budget per client address."
             )
         },
         502: {"description": "The product backend failed or is misconfigured."},
@@ -1276,6 +1290,14 @@ async def _relay_send(
         product=product,
     )
     return RelayOut(product=product, payload=result, at=datetime.now(UTC))
+
+
+def _check_pending_turn_budget(patient: MessagePatient, verified: bool) -> None:
+    if not verified and (
+        not _message_limiter.allow(str(patient.id))
+        or not _pending_message_limiter.allow(str(patient.tenant_id))
+    ):
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests")
 
 
 @router.get(
@@ -1445,6 +1467,7 @@ async def mark_thread_read(
         401: {"description": "Missing or invalid patient session."},
         403: {"description": "The clinic does not offer that product on this channel."},
         422: {"description": "A body field was sent."},
+        429: {"description": "The pending visitor or clinic has reached its turn budget."},
         502: {"description": "The product backend failed or is misconfigured."},
         503: {"description": "The product's mesh leg is unconfigured or degraded."},
     },
@@ -1488,7 +1511,7 @@ async def enter_thread(
     background_tasks: BackgroundTasks,
     product: str = Path(description="secretaria | precheck | any product the clinic offers."),
     payload: PatientEnterIn | None = None,
-    patient: MessagePatient = Depends(get_thread_patient),
+    identity: tuple[MessagePatient, bool] = Depends(get_thread_identity),
     session: AsyncSession = Depends(get_session),
 ) -> RelayOut:
     """The trigger the Portal was missing (owner, 2026-10-05): before it, only a NEW visit
@@ -1498,10 +1521,13 @@ async def enter_thread(
     the clinic and the handle; the body names nothing), and the same background-task discipline
     as `_greet_if_secretaria`: the upstream can never fail or slow this answer.
     """
+    patient, verified = identity
     ent = await resolve_entitlement(session, patient.tenant_id)
     message_switchboard.require_product(ent, product)
     scheduled = product == message_switchboard.PRODUCT_SECRETARIA
     if scheduled:
+        _check_pending_turn_budget(patient, verified)
+        await session.close()
         background_tasks.add_task(
             message_switchboard.open_conversation,
             tenant_id=patient.tenant_id,
@@ -1633,15 +1659,7 @@ def _options_body(raw: bytes) -> PatientOptionsIn:
 
 
 async def _options_raw(request: Request) -> bytes:
-    """The options request's raw body; a client gone mid-body is the sibling text route's 400.
-
-    Reading the body by hand drops FastAPI's own guard, which answered a `ClientDisconnect` with
-    this 400 — without this it would escape as a 500 (F4 N1).
-    """
-    try:
-        return await request.body()
-    except ClientDisconnect:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, _BODY_UNREADABLE) from None
+    return await _read_capped_text_body(request)
 
 
 @router.post(
@@ -1675,6 +1693,8 @@ async def _options_raw(request: Request) -> bytes:
         401: {"description": "Missing or invalid patient session."},
         403: {"description": "The clinic does not offer that product on this channel."},
         404: {"description": "`options_not_found` - one answer for every reason."},
+        408: {"description": "Timed out reading the request body."},
+        413: {"description": "Request body over the size limit."},
         422: {
             "description": (
                 "`invalid_cursor`, `invalid_options_query` (`q` over 40 characters, or a search "
@@ -1716,6 +1736,11 @@ async def get_message_options(
     combining accent are forty letters, not eighty code points, and the product receives the one
     composed form whichever way the keyboard or the OS wrote it.
     """
+    if not _options_limiter.allow(str(patient.id)):
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests")
+
+    # Authentication used the session. Release the pooled connection before the client read.
+    await session.close()
     body = _options_body(await _options_raw(request))
     cursor, q, page_size = body.cursor, body.q, body.page_size
     if cursor and message_switchboard.OPTIONS_CURSOR.fullmatch(cursor) is None:
@@ -1727,9 +1752,6 @@ async def get_message_options(
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY, message_switchboard.INVALID_OPTIONS_QUERY
         )
-    if not _options_limiter.allow(str(patient.id)):
-        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests")
-
     ent = await resolve_entitlement(session, patient.tenant_id)
     message_switchboard.require_product(ent, product)
     if product not in message_switchboard.OPTIONS_PRODUCTS:
@@ -2210,13 +2232,12 @@ async def request_pending_otp(
     if pending.email is None:
         raise HTTPException(status.HTTP_409_CONFLICT, _PENDING_EMAIL_MISSING)
     address = pending.email
-    if not _ip_limiter.allow(client_ip(request)) or not _email_limiter.allow(address):
+    if not _ip_limiter.allow(client_ip(request)):
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests")
 
     try:
         code = await patient_access.issue_pending_otp(session, pending)
-    except patient_access.OtpThrottled:
-        # TASK-098: same body as a sent code, and nothing is mailed.
+    except patient_access.OtpRateLimited:
         return MessageOut(detail=_OTP_REQUEST_MESSAGE)
     if code is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, _OTP_INVALID)
@@ -2278,13 +2299,11 @@ async def verify_pending_otp(
     if pending.email is None:
         raise HTTPException(status.HTTP_409_CONFLICT, _PENDING_EMAIL_MISSING)
 
-    if pending.verified_at is None:
-        try:
-            verified = await patient_access.verify_pending_identity(session, pending, payload.code)
-        except patient_access.OtpThrottled:
-            verified = None  # TASK-098: the wrong-code 400, indistinguishable
-    else:
-        verified = None
+    verified = (
+        await patient_access.verify_pending_identity(session, pending, payload.code)
+        if pending.verified_at is None
+        else None
+    )
     if pending.verified_at is None and verified is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, _OTP_INVALID)
 

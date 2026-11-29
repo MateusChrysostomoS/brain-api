@@ -153,8 +153,10 @@ async def login(
         clear_login_failures,
         record_login_failure,
     )
+    from brain_api.services.staff_rate_limits import check_login_budget
 
     await _check_auth_rate_limit(request, session, payload.email)
+    await check_login_budget(session, payload.email)
     account = await service.authenticate_account(session, payload.email, payload.password)
     if account is None:
         await record_login_failure(session, payload.email)

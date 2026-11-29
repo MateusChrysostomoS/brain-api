@@ -1,19 +1,18 @@
-"""Public cold-signup endpoints: register-at-first-card -> Stripe Checkout -> poll.
+"""Public cold signup: confirm e-mail, register, open Stripe Checkout and poll.
 
 Four UNAUTHENTICATED endpoints, all rate-limited per-IP with ONE shared
 `SlidingWindowLimiter` bucket (same in-process/fail-open machinery as demo.py/auth.py —
 no Redis, CONTRACTS.md §5):
 
-- `POST  /public/signup-intents`      REGISTER the lead (tenant + owner user + inert
+- `POST  /public/signup-email-code`   Request proof of mailbox ownership.
+- `POST  /public/signup-intents`      REGISTER the verified lead (tenant + owner user + inert
   entitlement + linked intent) with a real password, return a real session (honeypot
   guarded).
 - `PATCH /public/signup-intents/{id}` replace the ADD-ON selection on a still-pending
   intent (corrections round, 2026-07-22) — the pre-checkout add-on picker calls this
   right before opening Checkout. The plan itself cannot change here.
 - `POST  /public/checkout-sessions`   open a Stripe Checkout Session for that intent.
-- `GET   /public/onboarding-status`   poll for the webhook activation + mint the one-time
-  onboarding token (a resume-in-another-browser FALLBACK now that the registration session
-  already exists), exchanged at `POST /auth/exchange-onboarding-token`.
+- `GET   /public/onboarding-status`   poll for webhook activation.
 
 A FIFTH unauthenticated endpoint, `GET /public/checkout-config`, is deliberately NOT
 part of that shared limiter — static, non-secret, no-DB-touch config (trial length +,
@@ -31,7 +30,8 @@ never a third writer of the tenant/user/entitlement themselves.
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
+from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from brain_api.api.auth import issue_session
@@ -56,7 +56,9 @@ from brain_api.services import (
     billing,
     catalog,
     courtesy as courtesy_service,
+    mailer,
     signup as signup_service,
+    signup_verification,
 )
 from brain_api.services.auth import issue_refresh_token
 
@@ -82,6 +84,34 @@ def _check_rate_limit(request: Request) -> None:
         )
 
 
+class SignupEmailCodeRequest(BaseModel):
+    email: EmailStr = Field(max_length=320)
+    website: str | None = Field(default=None, max_length=255)
+
+
+@router.post("/public/signup-email-code", status_code=status.HTTP_202_ACCEPTED)
+async def request_signup_email_code(
+    request: Request,
+    response: Response,
+    background: BackgroundTasks,
+    payload: SignupEmailCodeRequest,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, str]:
+    """Queue the same e-mail for every address without consulting the staff directory."""
+    _check_rate_limit(request)
+    response.headers["Cache-Control"] = "no-store"
+    if not (payload.website and payload.website.strip()):
+        code = await signup_verification.request_code(session, str(payload.email))
+        if code is not None:
+            background.add_task(
+                mailer.send_email,
+                str(payload.email),
+                "signup_email_code",
+                {"code": code, "ttl_minutes": signup_verification.CODE_TTL_MINUTES},
+            )
+    return {"detail": "Se o e-mail estiver correto, você receberá um código."}
+
+
 @router.post(
     "/public/signup-intents",
     status_code=status.HTTP_201_CREATED,
@@ -95,7 +125,8 @@ def _check_rate_limit(request: Request) -> None:
     ),
     responses={
         201: {"description": "Registered (or silently accepted for a honeypot hit)."},
-        409: {"description": "A user with this email already exists."},
+        400: {"description": "E-mail proof is missing, invalid, expired or already used."},
+        409: {"description": "The verified e-mail already belongs to an account."},
         422: {"description": "Bad catalog selection / weak password / missing field."},
         429: {"description": "Rate limited (per-IP anti-spam)."},
     },
@@ -118,6 +149,10 @@ async def register_signup(
             intent_id=_HONEYPOT_INTENT_ID, session=TokenResponse(access_token="")
         )
 
+    if not payload.email_code or not await signup_verification.consume_code(
+        session, str(payload.email), payload.email_code
+    ):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "signup_email_verification_required")
     registration = await signup_service.register_signup(session, payload)
     refresh = await issue_refresh_token(
         session, registration.user.id, expected_version=registration.user.credential_version
@@ -200,12 +235,10 @@ async def create_checkout_session(
     description=(
         "Caminho paralelo ao `/public/checkout-sessions` para acesso de cortesia: "
         "ativa o entitlement do intent na hora, sem cartão e sem assinatura no "
-        "Stripe, e devolve a MESMA resposta que o polling de onboarding-status "
-        "devolveria — inclusive o token de onboarding, para o navegador seguir "
-        "pelo mesmo caminho de entrada."
+        "Stripe, e devolve o estado da ativação."
     ),
     responses={
-        200: {"description": "Resgatado: clínica ativa, token de onboarding emitido."},
+        200: {"description": "Cupom resgatado e clínica ativa."},
         404: {"description": "Intent desconhecido."},
         409: {"description": "O intent já saiu de pending_payment (pago ou já resgatado)."},
         422: {"description": "Cupom inválido, expirado, esgotado ou desativado."},
@@ -239,11 +272,7 @@ async def redeem_courtesy_coupon(
     "/public/onboarding-status",
     response_model=OnboardingStatusOut,
     summary="Poll a signup intent for provisioning status",
-    description=(
-        'Resolves a Checkout Session id back to its intent. While `status == "ready"` '
-        "and unredeemed, mints (and rotates) the one-time onboarding token the browser "
-        "exchanges at POST /auth/exchange-onboarding-token."
-    ),
+    description="Resolves a Checkout Session id back to its activation status.",
     responses={
         404: {"description": "Unknown Stripe Checkout Session id."},
         429: {"description": "Rate limited (per-IP anti-spam)."},

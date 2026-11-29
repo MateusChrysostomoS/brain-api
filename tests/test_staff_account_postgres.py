@@ -25,7 +25,7 @@ from brain_api.models import (
     Tenant,
     User,
 )
-from brain_api.services import staff_accounts
+from brain_api.services import staff_accounts, staff_rate_limits
 from brain_api.services.auth import issue_refresh_token, rotate_refresh_token
 from brain_api.services.staff_account_recovery import find_account, issue_code, verify_code
 from brain_api.services.staff_invitations import accept_invitation
@@ -58,6 +58,22 @@ async def pg():
         await connection.execute(text("TRUNCATE users, tenants, staff_accounts CASCADE"))
     yield async_sessionmaker(engine, expire_on_commit=False)
     await engine.dispose()
+
+
+async def test_login_attempt_budget_is_atomic_across_postgres_connections(pg, monkeypatch):
+    monkeypatch.setattr(staff_rate_limits, "LOGIN_ATTEMPTS", 3)
+    email = f"{uuid4()}@example.com"
+
+    async def reserve_attempt():
+        async with pg() as session:
+            try:
+                await staff_rate_limits.check_login_budget(session, email)
+            except HTTPException as reason:
+                return reason.status_code
+            return 200
+
+    results = await asyncio.gather(*(reserve_attempt() for _ in range(6)))
+    assert sorted(results) == [200, 200, 200, 429, 429, 429]
 
 
 async def seed_memberships(factory):
@@ -356,6 +372,7 @@ async def test_postgres_downgrade_refuses_to_discard_multiple_memberships(pg):
         user = await session.get(User, uaid)
         user.access_revoked_at = datetime.now(UTC)
         await session.commit()
+        revision = await session.scalar(text("SELECT version_num FROM alembic_version"))
     env = {**os.environ, "DATABASE_URL": URL, "PYTHONPATH": str(ROOT / "src")}
     result = subprocess.run(
         [sys.executable, "-m", "alembic", "downgrade", "0031_staff_accounts"],
@@ -369,12 +386,8 @@ async def test_postgres_downgrade_refuses_to_discard_multiple_memberships(pg):
     async with pg() as session:
         assert (await session.get(User, uaid)).access_revoked_at
         assert (await session.get(User, ubid)).account_id == aid
-        # The refused downgrade rolls back as one transaction: still at head (0034 since
-        # TASK-062, whose own downgrade, then TASK-065's, ran first inside that transaction).
-        assert (
-            await session.scalar(text("SELECT version_num FROM alembic_version"))
-            == "0034_account_clinic_signup"
-        )
+        # The refused downgrade rolls back as one transaction.
+        assert await session.scalar(text("SELECT version_num FROM alembic_version")) == revision
 
 
 async def test_postgres_clinical_old_generation_replay_preserves_new_refresh(pg):

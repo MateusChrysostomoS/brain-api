@@ -73,12 +73,9 @@ class Settings(BaseSettings):
     # Which direct peers may speak for the client in `X-Forwarded-For` (TASK-098, S2-02).
     # `client_ip` walks the header from the RIGHT, skipping every hop inside these networks,
     # and answers the first one outside them — so whatever a client wrote at the left end is
-    # never read. Default: the private and loopback ranges, i.e. the Docker network that
-    # Traefik and the Portal nginx live on (both paths: Traefik -> brain-api and Traefik ->
-    # nginx -> brain-api). Empty string = trust nobody: the TCP peer is the client.
-    TRUSTED_PROXY_CIDRS: str = (
-        "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,::1/128,fc00::/7"
-    )
+    # never read. An empty list uses the direct peer. Configure the actual trusted
+    # ingress and any forwarding frontend in deployments that use a reverse proxy.
+    TRUSTED_PROXY_CIDRS: str = ""
     # Lifetime of the tenant-scoped secretarIA HUB token minted by
     # POST /doctor/secretaria/hub-token (scope="secretaria_hub"; NOT a user JWT).
     # secretarIA introspects it against /internal/secretaria/hub-token/verify.
@@ -400,9 +397,8 @@ class Settings(BaseSettings):
     # Per-IP budget for POST /patient-access/request-otp, matching the demo/waitlist
     # capture limiters (the other two unauthenticated routes that send e-mail).
     PATIENT_OTP_RATE_LIMIT_PER_MIN: int = 5
-    # Per-ADDRESS budget for the same route, on its own bucket. The per-IP one protects
-    # the service; this one protects the human whose inbox an attacker would otherwise
-    # flood from a botnet, which is the abuse case a per-IP limiter cannot see.
+    # Durable send limits shared by every entry point, including the internal chat route.
+    # The daily limit also bounds the number of newly issued challenge scopes.
     PATIENT_OTP_EMAIL_RATE_LIMIT_PER_MIN: int = 3
     # Per-IP budget for POST /patient-access/verify-otp. Separate bucket from request-otp:
     # a client legitimately requests once and verifies once, and sharing a bucket would
@@ -411,7 +407,7 @@ class Settings(BaseSettings):
     # --- Persisted per-ADDRESS ceilings (TASK-098, revokes the S2-01 risk acceptance) -----
     # Stored in the database (`security_rate_events`), so neither a restart nor a second
     # worker resets them, and re-issuing a code does NOT reset them (the per-challenge
-    # `PATIENT_OTP_MAX_ATTEMPTS` does reset; this is what bounds the guesses across codes).
+    # Unscoped OTPs issued by the older release still use these shared failure ceilings.
     # Every leg that issues or verifies the account code spends them: request-otp,
     # pending/request-otp, pending/verify-otp, verify-otp and the internal pending-otp pair.
     # Reference: PASSWORD_RESET_CODE_MAX_PER_HOUR (the staff recovery code). <=0 disables.
@@ -483,12 +479,7 @@ class Settings(BaseSettings):
     # (an IP key fails behind the portal proxy). The byte ceiling it implies is this x 20 MiB
     # per minute per patient; there is deliberately no second, byte-window limiter.
     PATIENT_ATTACHMENT_RATE_LIMIT_PER_MIN: int = 10
-    # Per-CLINIC budget shared by the uploads of every PENDING visitor (e-mail not verified) of
-    # that clinic, on top of the per-patient one above — the owner opened uploads to them on
-    # 2026-09-18. Each `POST /patient-access/pending` mints a new identity, and with it a fresh
-    # per-patient budget, so without a shared key a script holding the clinic's link multiplies
-    # its upload rate by minting visits. Verified patients never spend it. Per process and
-    # fail-open, like every limiter here; 0 disables it.
+    # Per trusted client address for valid pending uploads, in addition to the identity cap.
     PATIENT_PENDING_ATTACHMENT_RATE_LIMIT_PER_MIN: int = 20
     # TEXT messages to a product thread (TASK-098, S2-03): every one becomes an AI turn
     # upstream. Per identity, plus — for visitors whose e-mail is not verified — one budget

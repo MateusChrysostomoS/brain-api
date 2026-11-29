@@ -17,6 +17,7 @@ from brain_api.core.cookies import (
     CLIENT_HEADER_VALUE,
     REFRESH_COOKIE_NAME,
 )
+from tests.signup_helpers import verified_signup
 from tests.test_rbac import (
     OWNER_A_EMAIL,
     OWNER_A_PASSWORD,
@@ -255,9 +256,9 @@ async def test_logout_with_no_credential_at_all_is_still_204(client):
 async def test_registration_plants_the_cookie(client):
     """The wizard's first card IS a login; without the cookie the freshly registered
     owner loses the session on the first reload, mid-checkout."""
-    resp = await client.post(
-        "/public/signup-intents",
-        json={
+    resp = await verified_signup(
+        client,
+        {
             "name": "Dra. Cookie",
             "email": "cookie.lead@clinica.com.br",
             "password": "leadpass1",

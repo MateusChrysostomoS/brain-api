@@ -15,7 +15,7 @@ existente e preserva o contador de usos (para não zerar o controle sem querer).
 
 Uso:
     uv run python scripts/create_courtesy_coupon.py \
-        --code CORTESIA100 --plan precheck_basic --max-uses 10
+        --plan precheck_basic --max-uses 10 --expires-in-days 30
 
     # desligar
     uv run python scripts/create_courtesy_coupon.py --code CORTESIA100 --deactivate
@@ -26,6 +26,7 @@ Uso:
 
 import argparse
 import asyncio
+import secrets
 import sys
 from datetime import UTC, datetime, timedelta
 
@@ -48,7 +49,7 @@ def _descreve(c: CourtesyCoupon) -> str:
 
 async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--code", required=True, help="Código do cupom (case-insensitive)")
+    parser.add_argument("--code", help="Código existente (sem ele, gera um cupom novo)")
     parser.add_argument("--plan", default="precheck_basic", help="Plano concedido")
     parser.add_argument("--max-uses", type=int, default=None, help="Limite de resgates")
     parser.add_argument("--expires-in-days", type=int, default=None, help="Validade em dias")
@@ -56,9 +57,11 @@ async def main() -> int:
     parser.add_argument("--deactivate", action="store_true", help="Desliga o cupom")
     parser.add_argument("--show", action="store_true", help="Só mostra o estado atual")
     args = parser.parse_args()
+    if (args.show or args.deactivate) and not args.code:
+        parser.error("--show e --deactivate exigem --code")
 
     setup_logging()
-    code = courtesy.normalize(args.code)
+    code = courtesy.normalize(args.code) if args.code else secrets.token_hex(16).upper()
 
     async with async_session_factory() as session:
         existente = await session.scalar(
@@ -90,6 +93,8 @@ async def main() -> int:
         )
 
         if existente is None:
+            if args.code:
+                parser.error("Para criar um cupom, omita --code para gerar um novo código")
             session.add(
                 CourtesyCoupon(
                     code=code,

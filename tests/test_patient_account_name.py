@@ -26,7 +26,10 @@ import uuid
 
 import pytest
 from sqlalchemy import select
+from structlog import wrap_logger
+from structlog.testing import LogCapture
 
+from brain_api.api.portal import internal as portal_internal
 from brain_api.models.patient_access import MessagePatient
 from brain_api.services.portal import patient_access
 from tests.test_patient_access import PATIENT_EMAIL, _configure_mesh, _peek_code, _spy_transport
@@ -295,6 +298,8 @@ async def test_the_name_never_reaches_a_log(pclient, monkeypatch, caplog):
     _configure_mesh(monkeypatch)
     _spy_transport(monkeypatch, status_code=202, payload={"status": "queued"})
 
+    capture = LogCapture()
+    monkeypatch.setattr(portal_internal, "logger", wrap_logger(None, processors=[capture]))
     with caplog.at_level(logging.DEBUG):
         await _report(client, monkeypatch, seed.only_secretaria, handle_a, name="Nome Secreto")
         await _open_link(client, sessionmaker, seed.both, headers=_WEB)
@@ -304,5 +309,6 @@ async def test_the_name_never_reaches_a_log(pclient, monkeypatch, caplog):
     app_lines = [
         r.getMessage() for r in caplog.records if not r.name.startswith(("aiosqlite", "sqlalchemy"))
     ]
-    assert app_lines, "nothing was captured — the assertion below would pass vacuously"
+    assert any(entry["event"] == "patient_name_recorded" for entry in capture.entries)
+    assert "Nome Secreto" not in repr(capture.entries)
     assert all("Nome Secreto" not in line for line in app_lines)

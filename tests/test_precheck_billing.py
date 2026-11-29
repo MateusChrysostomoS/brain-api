@@ -647,16 +647,23 @@ async def test_precheck_upgrade_swaps_price_and_updates_entitlement(db_session, 
         calls["get_path"] = path
         return {
             "id": "sub_upgrade",
+            "status": "active",
+            "collection_method": "charge_automatically",
             "items": {"data": [{"id": "si_current", "price": {"id": "price_precheck"}}]},
         }
 
     async def fake_stripe_post(path, data, *, idempotency_key=None):
         calls["post_path"] = path
         calls["post_data"] = data
-        return {"id": "sub_upgrade", "status": "active"}
+        return {
+            "id": "sub_upgrade",
+            "status": "active",
+            "latest_invoice": {"status": "paid"},
+            "items": {"data": [{"price": {"id": "price_precheck_advanced"}}]},
+        }
 
     monkeypatch.setattr(billing_service, "_stripe_get", fake_stripe_get)
-    monkeypatch.setattr(billing_service, "_stripe_post", fake_stripe_post)
+    monkeypatch.setattr(billing_service, "_stripe_post_or_raise", fake_stripe_post)
 
     summary = await billing_service.upgrade_precheck_plan(
         db_session, tenant.id, catalog.PLAN_PRECHECK_ADVANCED
@@ -666,24 +673,19 @@ async def test_precheck_upgrade_swaps_price_and_updates_entitlement(db_session, 
     assert calls["post_path"] == "/v1/subscriptions/sub_upgrade"
     assert calls["post_data"]["items[0][id]"] == "si_current"
     assert calls["post_data"]["items[0][price]"] == "price_precheck_advanced"
-    assert calls["post_data"]["proration_behavior"] == "create_prorations"
+    assert calls["post_data"]["proration_behavior"] == "always_invoice"
 
     await db_session.refresh(ent)
     assert ent.plan == catalog.PLAN_PRECHECK_ADVANCED
     advanced_quota = get_settings().PRECHECK_ADVANCED_CONSULTATIONS_PER_MONTH
     assert ent.limits[catalog.LIMIT_PRECHECK_CONSULTATIONS] == advanced_quota
 
-    # The returned summary reflects the NEW plan immediately (optimistic local update).
+    # The returned summary reflects the NEW plan immediately (confirmed paid invoice).
     assert summary.plan == catalog.PLAN_PRECHECK_ADVANCED
     assert summary.quota == advanced_quota
 
 
-async def test_precheck_upgrade_swaps_into_the_start_tier(db_session, monkeypatch):
-    """The swap target is validated against catalog.PRECHECK_TIER_PLAN_IDS, not against a
-    hardcoded Basic/Advanced pair -- so the entry tier added in the 2026-09-03 three-tier
-    round is a legal target, and in BOTH directions (this one swaps DOWN, from Advanced).
-    Written against the newest tier on purpose: the old two-id membership check answered
-    422 invalid_precheck_plan here."""
+async def test_precheck_downgrade_is_refused_before_stripe(db_session):
     tenant = Tenant(clinic_name="Downgrade Clinic")
     db_session.add(tenant)
     await db_session.flush()
@@ -692,42 +694,17 @@ async def test_precheck_upgrade_swaps_into_the_start_tier(db_session, monkeypatc
         plan=catalog.PLAN_PRECHECK_ADVANCED,
         status="active",
         precheck_enabled=True,
-        stripe_customer_id="cus_start",
         stripe_subscription_id="sub_start",
     )
     db_session.add(ent)
     await db_session.commit()
 
-    calls: dict = {}
-
-    async def fake_stripe_get(path):
-        return {
-            "id": "sub_start",
-            "items": {
-                "data": [{"id": "si_adv", "price": {"id": "price_precheck_advanced"}}]
-            },
-        }
-
-    async def fake_stripe_post(path, data, *, idempotency_key=None):
-        calls["post_data"] = data
-        return {"id": "sub_start", "status": "active"}
-
-    monkeypatch.setattr(billing_service, "_stripe_get", fake_stripe_get)
-    monkeypatch.setattr(billing_service, "_stripe_post", fake_stripe_post)
-
-    summary = await billing_service.upgrade_precheck_plan(
-        db_session, tenant.id, catalog.PLAN_PRECHECK_START
-    )
-
-    assert calls["post_data"]["items[0][id]"] == "si_adv"
-    assert calls["post_data"]["items[0][price]"] == "price_precheck_start"
-
-    await db_session.refresh(ent)
-    start_quota = get_settings().PRECHECK_START_CONSULTATIONS_PER_MONTH
-    assert ent.plan == catalog.PLAN_PRECHECK_START
-    assert ent.limits[catalog.LIMIT_PRECHECK_CONSULTATIONS] == start_quota
-    assert summary.plan == catalog.PLAN_PRECHECK_START
-    assert summary.quota == start_quota
+    with pytest.raises(HTTPException) as exc:
+        await billing_service.upgrade_precheck_plan(
+            db_session, tenant.id, catalog.PLAN_PRECHECK_START,
+        )
+    assert exc.value.detail == "precheck_downgrade_unavailable"
+    assert ent.plan == catalog.PLAN_PRECHECK_ADVANCED
 
 
 async def test_precheck_upgrade_subscription_price_mismatch_409(db_session, monkeypatch):
@@ -749,6 +726,8 @@ async def test_precheck_upgrade_subscription_price_mismatch_409(db_session, monk
     async def fake_stripe_get(path):
         return {
             "id": "sub_mismatch",
+            "status": "active",
+            "collection_method": "charge_automatically",
             "items": {"data": [{"id": "si_x", "price": {"id": "price_unrelated"}}]},
         }
 

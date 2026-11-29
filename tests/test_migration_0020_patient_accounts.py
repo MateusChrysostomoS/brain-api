@@ -262,31 +262,34 @@ async def test_the_postgres_only_statements_hold_under_real_concurrency():
         async with sessionmaker() as session:
             return await fn(session, *args)
 
-    otp_rows = "SELECT count(*), max(attempts) FROM message_patient_account_otps WHERE email = :e"
-    # Two first requests for a new address: no unique violation, one row.
+    scope = f"browser:{uuid.uuid4()}"
+    otp_rows = "SELECT count(*), max(attempts) FROM message_patient_scoped_otps WHERE email = :e"
+
+    async def verify(session, email, code):
+        return await patient_access.verify_account_otp(session, email, code, scope=scope)
+
+    # Two first requests for a browser and inbox: one challenge.
     await asyncio.gather(
-        *(_on_own_connection(patient_access.issue_account_otp, address) for _ in range(2))
+        *(_on_own_connection(patient_access.issue_account_otp, address, scope) for _ in range(2))
     )
     assert await _rows(engine, otp_rows, {"e": address}) == [(1, 0)]
 
-    # A burst of wrong guesses on separate connections spends exactly the ceiling.
-    code = await _on_own_connection(patient_access.issue_account_otp, address)
+    # Concurrent verifications spend at most the challenge's remaining budget.
+    code = await _on_own_connection(patient_access.issue_account_otp, address, scope)
     wrong = "000000" if code != "000000" else "111111"
     ceiling = get_settings().PATIENT_OTP_MAX_ATTEMPTS
     burst = await asyncio.gather(
-        *(
-            _on_own_connection(patient_access.verify_account_otp, address, wrong)
-            for _ in range(ceiling * 3)
-        )
+        *(_on_own_connection(verify, address, wrong) for _ in range(ceiling * 3))
     )
     assert not any(burst)
     assert await _rows(engine, otp_rows, {"e": address}) == [(1, ceiling)]
-    assert await _on_own_connection(patient_access.verify_account_otp, address, code) is False
+    assert await _on_own_connection(verify, address, code) is False
 
-    # The right code, twice at once: one account opening.
-    code = await _on_own_connection(patient_access.issue_account_otp, address)
+    # A fresh scope on the same inbox can prove its own code only once.
+    scope = f"browser:{uuid.uuid4()}"
+    code = await _on_own_connection(patient_access.issue_account_otp, address, scope)
     opened = await asyncio.gather(
-        *(_on_own_connection(patient_access.verify_account_otp, address, code) for _ in range(2))
+        *(_on_own_connection(verify, address, code) for _ in range(2))
     )
     assert sorted(opened) == [False, True]
 

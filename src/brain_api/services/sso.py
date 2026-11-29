@@ -29,7 +29,7 @@ from brain_api.config import get_settings
 from brain_api.core.logging import get_logger
 from brain_api.core.security import create_precheck_token
 from brain_api.models import PrecheckAccountLink
-from brain_api.services.entitlements import resolve_entitlement
+from brain_api.services.entitlements import ACTIVE_STATUSES, resolve_entitlement
 
 logger = get_logger(__name__)
 
@@ -53,7 +53,7 @@ async def issue_precheck_token(session: AsyncSession, principal: Principal) -> P
 
     # 1) Entitlement gate — local, in-process; identical source to GET /entitlements.
     ent = await resolve_entitlement(session, principal.tenant_id)
-    if not ent.products.precheck:
+    if not ent.products.precheck or ent.status not in ACTIVE_STATUSES:
         logger.info("precheck_sso_denied_not_entitled", tenant_id=str(principal.tenant_id))
         raise HTTPException(status.HTTP_403_FORBIDDEN, "precheck_not_entitled")
 

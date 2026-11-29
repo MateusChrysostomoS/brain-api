@@ -90,7 +90,7 @@ async def test_cortesia_sobrevive_a_secretaria_fora_do_ar(client, secretaria, fa
     )
     # O resgate segue valendo: clínica ativa e token de onboarding emitido.
     assert resp.status_code == 200, resp.text
-    assert resp.json()["onboarding_token"]
+    assert resp.json()["onboarding_token"] is None
 
     intent = await _le_intent(intent_id)
     assert secretaria["calls"] == [intent.tenant_id]
@@ -213,7 +213,7 @@ async def test_rollback_da_ponte_precheck_nao_impede_a_secretaria(client, secret
         "/public/courtesy-redemptions", json={"intent_id": intent_id, "code": "COMBO100"}
     )
     assert resp.status_code == 200, resp.text
-    assert resp.json()["onboarding_token"]
+    assert resp.json()["onboarding_token"] is None
 
     intent = await _le_intent(intent_id)
     assert secretaria["calls"] == [intent.tenant_id]

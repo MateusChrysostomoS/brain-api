@@ -101,7 +101,7 @@ async def exchange_invite_token(session: AsyncSession, raw_token: str) -> User |
     professional-linkage sibling of `services.signup.exchange_onboarding_token`. Returns
     `None` (caller answers 401) for an unknown, expired, or already-burned token. On
     success burns the token (nulls the hash + expiry) in the SAME commit and returns the
-    invited user, ready for the caller to mint a session; the user is then expected to
+    invited user for the caller to issue password setup proof. The user is then expected to
     call `POST /auth/set-password`.
     """
     user = await session.scalar(
@@ -142,14 +142,15 @@ async def exchange_invite_token(session: AsyncSession, raw_token: str) -> User |
 
 
 async def set_password(
-    session: AsyncSession, user_id: UUID, new_password: str, *, expected_version: int | None = None
-) -> None:
-    """Overwrite the CALLER'S OWN password hash (`POST /auth/set-password`).
-
-    Needed because a signup-provisioned tenant owner (services/signup.py) starts on a
-    random, never-communicated password. 401 if the user row no longer exists — the same
-    failure mode `GET /auth/me` already handles for a valid token whose user was deleted.
-    """
+    session: AsyncSession,
+    user_id: UUID,
+    new_password: str,
+    *,
+    expected_version: int,
+    current_password: str | None,
+    invite_setup: bool = False,
+) -> str | None:
+    """Replace a proved credential and revoke its prior generation in one transaction."""
     user = await session.scalar(
         select(User)
         .where(User.id == user_id)
@@ -161,8 +162,7 @@ async def set_password(
         or user.access_revoked_at
         or user.requires_password_change
         or user.membership_pending
-        or expected_version is not None
-        and user.credential_version != expected_version
+        or user.credential_version != expected_version
     ):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired token")
     if user.account_id:
@@ -186,22 +186,50 @@ async def set_password(
             .execution_options(populate_existing=True)
         )
         if (
-            not user
+            not account
+            or account.disabled_at
+            or account.requires_password_change
+            or not user
             or user.account_id != account_id
             or user.access_revoked_at
             or user.requires_password_change
             or user.membership_pending
-            or expected_version is not None
-            and user.credential_version != expected_version
+            or user.credential_version != expected_version
         ):
             raise HTTPException(401, "Invalid or expired token")
+        _require_current_password(current_password, account.password_hash, invite_setup)
         await change_password(session, account, new_password)
-        await session.commit()
-        return
-    user.password_hash = hash_password(new_password)
-    user.invite_token_hash = None
-    user.invite_token_expires_at = None
+        await session.refresh(user)
+    else:
+        _require_current_password(current_password, user.password_hash, invite_setup)
+        user.password_hash = hash_password(new_password)
+        user.credential_version += 1
+        user.invite_token_hash = None
+        user.invite_token_expires_at = None
+        user.reset_token_hash = None
+        user.reset_token_expires_at = None
+        now = datetime.now(UTC)
+        await session.execute(
+            delete(StaffPasswordResetCode).where(StaffPasswordResetCode.user_id == user.id)
+        )
+        await session.execute(
+            update(RefreshToken)
+            .where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))
+            .values(revoked_at=now)
+        )
+    # An invite did not open a session. Only now, after the password is set, issue one.
+    refresh = _add_refresh_token(session, user) if invite_setup else None
     await session.commit()
+    return refresh
+
+
+def _require_current_password(
+    current_password: str | None, password_hash: str, invite_setup: bool
+) -> None:
+    if invite_setup:
+        return
+    if current_password is None or not verify_password(current_password, password_hash):
+        raise HTTPException(403, "current_password_required")
 
 
 # --- Password reset ---------------------------------------------------------
@@ -472,16 +500,21 @@ async def issue_refresh_token(
         and user.credential_version != expected_version
     ):
         raise HTTPException(401, "Invalid or expired token")
+    raw = _add_refresh_token(session, user)
+    await session.commit()
+    return raw
+
+
+def _add_refresh_token(session: AsyncSession, user: User) -> str:
     raw = generate_refresh_token()
     session.add(
         RefreshToken(
-            user_id=user_id,
+            user_id=user.id,
             credential_version=user.credential_version,
             token_hash=hash_refresh_token(raw),
             expires_at=datetime.now(UTC) + timedelta(days=get_settings().REFRESH_TOKEN_EXPIRE_DAYS),
         )
     )
-    await session.commit()
     return raw
 
 

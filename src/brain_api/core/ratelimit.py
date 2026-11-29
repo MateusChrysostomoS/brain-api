@@ -13,7 +13,7 @@ import hashlib
 import ipaddress
 import threading
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
@@ -29,6 +29,7 @@ from brain_api.core.logging import get_logger
 logger = get_logger(__name__)
 
 _WINDOW_SECONDS = 60.0
+_MAX_KEYS = 8_192
 
 
 @lru_cache(maxsize=8)
@@ -39,7 +40,10 @@ def _trusted_networks(raw: str) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6N
         if not part:
             continue
         try:
-            nets.append(ipaddress.ip_network(part, strict=False))
+            network = ipaddress.ip_network(part, strict=False)
+            if network.prefixlen == 0:
+                raise ValueError("A trusted proxy network must be restricted")
+            nets.append(network)
         except ValueError:
             logger.warning("trusted_proxy_cidr_invalid")
     return tuple(nets)
@@ -53,7 +57,7 @@ def _is_trusted(value: str, nets: tuple) -> bool:
     return any(addr in net for net in nets)
 
 
-def client_ip(request: Request) -> str:
+def _forwarded_client_ip(request: Request) -> str:
     """The client IP for a per-IP limiter key — one a client CANNOT choose (TASK-098, S2-02).
 
     `X-Forwarded-For` is read only when the direct TCP peer is a trusted proxy
@@ -80,6 +84,19 @@ def client_ip(request: Request) -> str:
     return candidate
 
 
+def client_ip(request: Request) -> str:
+    """Use the normalized peer address or the first untrusted hop."""
+    try:
+        addr = ipaddress.ip_address(_forwarded_client_ip(request))
+    except ValueError:
+        return "unknown"
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return str(addr.ipv4_mapped)
+        return str(ipaddress.ip_network((addr, 64), strict=False))
+    return str(addr)
+
+
 class SlidingWindowLimiter:
     """Per-key (client IP) sliding 60s window. `limit_getter` is read per call so a
     settings change (or a test monkeypatch) applies without rebuilding the limiter;
@@ -89,7 +106,7 @@ class SlidingWindowLimiter:
         self._name = name
         self._limit_getter = limit_getter
         # key -> monotonic timestamps of recent allowed hits within the window.
-        self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self._hits: OrderedDict[str, deque[float]] = OrderedDict()
         # FastAPI may serve requests on threads; guard the shared dict.
         self._lock = threading.Lock()
 
@@ -104,15 +121,28 @@ class SlidingWindowLimiter:
             if limit <= 0:
                 return True
 
-            now = time.monotonic()
-            cutoff = now - _WINDOW_SECONDS
             with self._lock:
-                bucket = self._hits[key]
+                now = time.monotonic()
+                cutoff = now - _WINDOW_SECONDS
+                # Last allowed hit is ordered, so only expired keys at the front
+                # need scanning. Denied requests cannot pin a bucket or evict others.
+                while self._hits:
+                    oldest = next(iter(self._hits.values()))
+                    if oldest[-1] > cutoff:
+                        break
+                    self._hits.popitem(last=False)
+                bucket = self._hits.get(key)
+                if bucket is None:
+                    if len(self._hits) >= _MAX_KEYS:
+                        return False
+                    self._hits[key] = deque([now])
+                    return True
                 while bucket and bucket[0] <= cutoff:
                     bucket.popleft()
                 if len(bucket) >= limit:
                     return False
                 bucket.append(now)
+                self._hits.move_to_end(key)
                 return True
         except Exception:  # noqa: BLE001 - fail-open: never break the request path.
             logger.warning("rate_limit_failopen", limiter=self._name)

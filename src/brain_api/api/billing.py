@@ -131,6 +131,7 @@ def _precheck_usage_out(summary: precheck_billing.PrecheckUsageSummary) -> Prech
         },
         403: {"description": "`test_tenant_billing_disabled` — test clinic."},
         422: {"description": "Unknown/unassignable plan, unknown add-on, or `unknown_return_to`."},
+        429: {"description": "Too many checkout attempts for this clinic."},
         502: {"description": "Stripe unreachable / API error."},
         503: {"description": "Billing not configured (no Stripe key / price)."},
     },
@@ -206,9 +207,10 @@ async def precheck_topup(
 @router.post(
     "/billing/precheck/upgrade",
     response_model=PrecheckUsageOut,
-    summary="Swap between the PreCheck tiers (Start/Basic/Advanced)",
+    summary="Purchase a higher PreCheck tier and start a new billing cycle",
     responses={
         401: {"description": "Missing/invalid token."},
+        402: {"description": "Payment failed. The higher quota was not activated."},
         409: {
             "description": (
                 "Token has no tenant; tenant's plan is not PreCheck-enabled; already on "
@@ -226,8 +228,7 @@ async def precheck_upgrade(
     principal: Principal = Depends(require_billing_manager),
     session: AsyncSession = Depends(get_session),
 ) -> PrecheckUsageOut:
-    """Live Stripe subscription-item price swap + an OPTIMISTIC local entitlement update
-    (see `services.billing.upgrade_precheck_plan`); returns the fresh usage summary."""
+    """Charge for a higher PreCheck tier and return the confirmed usage summary."""
     summary = await billing.upgrade_precheck_plan(session, principal.tenant_id, payload.plan)
     return _precheck_usage_out(summary)
 
@@ -280,10 +281,13 @@ async def stripe_webhook(request: Request, session: AsyncSession = Depends(get_s
         logger.warning("stripe_webhook_rejected", reason="verification_failed")
         return JSONResponse({"error": "invalid signature"}, status_code=status.HTTP_400_BAD_REQUEST)
 
-    # StripeObject is not dict-iterable — dict(...) would crash; to_dict() is the
-    # SDK's plain-dict projection.
+    event_data = event.to_dict()
     applied = await billing.apply_stripe_event(
-        session, event["id"], event["type"], event["data"]["object"].to_dict()
+        session,
+        event_data["id"],
+        event_data["type"],
+        event_data["data"]["object"],
+        event_created=event_data.get("created"),
     )
     return JSONResponse({"received": True, "duplicate": not applied})
 

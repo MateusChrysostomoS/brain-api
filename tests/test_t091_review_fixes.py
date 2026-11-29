@@ -16,7 +16,12 @@ import pytest
 from sqlalchemy import select
 
 from brain_api.services import onboarding_sync, secretaria_provisioning
-from tests.test_onboarding_endpoints import _create_staff, _noop_async, _tenant_ids
+from tests.test_onboarding_endpoints import (
+    _create_staff,
+    _noop_async,
+    _tenant_ids,
+    secretaria_onboarding_client,  # noqa: F401
+)
 from tests.test_rbac import (
     ADMIN_EMAIL,
     ADMIN_PASSWORD,
@@ -94,6 +99,7 @@ def _roster(monkeypatch) -> None:
 # --- colleagues' e-mails -------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("secretaria_onboarding_client")
 async def test_plain_doctor_sees_only_his_own_email_in_the_roster(client, monkeypatch):
     _roster(monkeypatch)
     token = await _plain_doctor_token(client, linked=True)
@@ -107,6 +113,7 @@ async def test_plain_doctor_sees_only_his_own_email_in_the_roster(client, monkey
     assert OWNER_A_EMAIL not in response.text
 
 
+@pytest.mark.usefixtures("secretaria_onboarding_client")
 async def test_plain_doctor_never_gets_emails_in_the_inactive_roster_either(client, monkeypatch):
     async def all_rows(tenant_id):
         return [{"id": str(OWNER_A_PROFESSIONAL_ID), "name": "Owner A", "is_active": False}]
@@ -122,6 +129,7 @@ async def test_plain_doctor_never_gets_emails_in_the_inactive_roster_either(clie
     assert OWNER_A_EMAIL not in response.text
 
 
+@pytest.mark.usefixtures("secretaria_onboarding_client")
 async def test_manager_still_sees_every_email(client, monkeypatch):
     _roster(monkeypatch)
     await _plain_doctor_token(client, linked=True)
@@ -154,6 +162,7 @@ async def test_manager_still_lists_the_secretaries(client):
 # --- "Você também atende pacientes?" -------------------------------------------------------
 
 
+@pytest.mark.usefixtures("secretaria_onboarding_client")
 async def test_plain_doctor_is_never_attached_to_an_existing_agenda(client, monkeypatch):
     existing_colleague_row = str(uuid4())
     monkeypatch.setattr(
@@ -172,6 +181,7 @@ async def test_plain_doctor_is_never_attached_to_an_existing_agenda(client, monk
     assert await _professional_of(STAFF_EMAIL) is None
 
 
+@pytest.mark.usefixtures("secretaria_onboarding_client")
 async def test_plain_doctor_still_gets_a_new_agenda_of_his_own(client, monkeypatch):
     new_id = str(uuid4())
     monkeypatch.setattr(
@@ -187,6 +197,7 @@ async def test_plain_doctor_still_gets_a_new_agenda_of_his_own(client, monkeypat
     assert str(await _professional_of(STAFF_EMAIL)) == new_id
 
 
+@pytest.mark.usefixtures("secretaria_onboarding_client")
 async def test_manager_who_also_attends_gets_his_agenda(client, monkeypatch):
     # Owner B is the manager of clinic B and starts without an agenda. secretarIA may hand
     # back an existing row carrying his own name (one he set up before saying "também atendo").

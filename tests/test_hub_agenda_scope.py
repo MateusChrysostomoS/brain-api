@@ -24,11 +24,11 @@ from brain_api.services.hub_scope import (
     [
         ("secretary", False, False, AGENDA_SCOPE_CLINIC),
         ("secretary", True, True, AGENDA_SCOPE_CLINIC),
-        ("manager", False, False, AGENDA_SCOPE_CLINIC),
-        ("doctor", True, False, AGENDA_SCOPE_CLINIC),
-        ("doctor", False, True, AGENDA_SCOPE_CLINIC),
+        ("manager", False, False, AGENDA_SCOPE_OWN),
+        ("doctor", True, False, AGENDA_SCOPE_OWN),
+        ("doctor", False, True, AGENDA_SCOPE_OWN),
         ("doctor", False, False, AGENDA_SCOPE_OWN),
-        ("tenant_owner", False, False, AGENDA_SCOPE_CLINIC),  # legacy token window
+        ("tenant_owner", False, False, AGENDA_SCOPE_OWN),  # legacy token window
         ("tenant_staff", False, False, AGENDA_SCOPE_OWN),  # legacy token window
         ("admin", True, True, AGENDA_SCOPE_OWN),
         ("", False, False, AGENDA_SCOPE_OWN),
@@ -36,7 +36,7 @@ from brain_api.services.hub_scope import (
     ],
 )
 def test_the_rule(role, is_owner, is_manager, expected):
-    assert agenda_scope_for(role, is_owner=is_owner, is_manager=is_manager) == expected
+    assert agenda_scope_for(role) == expected
 
 
 # --- the live resolver ---------------------------------------------------------------
@@ -76,7 +76,7 @@ async def test_the_resolver_reads_the_users_current_row(db_session):
 
     doctor.is_manager = True  # promoted after the token was minted: live, not from the token
     await db_session.flush()
-    assert await resolve_agenda_scope(db_session, tenant.id, str(doctor.id)) == AGENDA_SCOPE_CLINIC
+    assert await resolve_agenda_scope(db_session, tenant.id, str(doctor.id)) == AGENDA_SCOPE_OWN
 
 
 @pytest.mark.parametrize("actor", [None, "", "owner-a", "not-a-uuid", 42, str(uuid4())])
@@ -158,7 +158,7 @@ async def _owner_a_id(client, admin) -> str:
     return next(u["id"] for u in users if u["email"] == OWNER_A_EMAIL)
 
 
-async def _promote_to_manager(user_id: str) -> None:
+async def _move_to_reception(user_id: str) -> None:
     """The same in-memory DB the `client` fixture serves (its get_session override)."""
     from sqlalchemy import update
 
@@ -167,7 +167,7 @@ async def _promote_to_manager(user_id: str) -> None:
 
     session_gen = app.dependency_overrides[get_session]()
     session = await session_gen.__anext__()
-    await session.execute(update(User).where(User.id == UUID(user_id)).values(role="manager"))
+    await session.execute(update(User).where(User.id == UUID(user_id)).values(role="secretary"))
     await session.commit()
     await session_gen.aclose()
 
@@ -179,20 +179,20 @@ async def _verify(client, tenant_id, actor, **extra) -> dict:
     return response.json()
 
 
-async def test_the_owner_sees_the_whole_clinic(client, pair_key):
+async def test_the_owner_only_sees_their_own_agenda(client, pair_key):
     admin, ids = await _clinics(client)
 
     body = await _verify(client, ids[CLINIC_A], await _owner_a_id(client, admin))
 
-    assert body["active"] is True and body["agenda_scope"] == "clinic"
+    assert body["active"] is True and body["agenda_scope"] == "own"
 
 
 @pytest.mark.parametrize(
     ("role", "is_manager", "expected"),
     [
         ("doctor", False, "own"),
-        ("doctor", True, "clinic"),
-        ("manager", False, "clinic"),
+        ("doctor", True, "own"),
+        ("manager", False, "own"),
         ("secretary", False, "clinic"),
     ],
 )
@@ -205,13 +205,13 @@ async def test_each_role_gets_its_scope(client, pair_key, role, is_manager, expe
     assert body["agenda_scope"] == expected
 
 
-async def test_a_promotion_counts_on_the_next_introspection_of_the_same_token(client, pair_key):
+async def test_a_role_change_counts_on_the_next_introspection_of_the_same_token(client, pair_key):
     admin, ids = await _clinics(client)
     user_id = await _create_user(client, admin, ids[CLINIC_A], role="doctor")
     token = create_hub_token(tenant_id=ids[CLINIC_A], actor_user_id=user_id)
     before = (await client.post(VERIFY, headers=PAIR, json={"token": token})).json()
 
-    await _promote_to_manager(user_id)  # no admin route edits a role: write the row
+    await _move_to_reception(user_id)  # no admin route edits a role: write the row
     after = (await client.post(VERIFY, headers=PAIR, json={"token": token})).json()
 
     assert (before["agenda_scope"], after["agenda_scope"]) == ("own", "clinic")
@@ -270,7 +270,7 @@ async def test_unpaid_secretaria_clinic_keeps_the_owners_scope(
 ):
     """TASK-093: a secretarIA clinic whose payment is not in order keeps a live hub session
     (the doctor configures; the secretary stays silent elsewhere), so the owner keeps the
-    clinic-wide scope and the payment travels in `payment_state`. Before TASK-093 this
+    own scope and the payment travels in `payment_state`. Before TASK-093 this
     session was refused (`active=false`, "own")."""
     admin, ids = await _clinics(client)
     actor = await _owner_a_id(client, admin)
@@ -288,7 +288,7 @@ async def test_unpaid_secretaria_clinic_keeps_the_owners_scope(
         "active": True,
         "tenant_id": ids[CLINIC_A],
         "professional_id": str(OWNER_A_PROFESSIONAL_ID),
-        "agenda_scope": "clinic",
+        "agenda_scope": "own",
         # TASK-020 role claims ride along (null: these tokens carry none).
         "role": None,
         "is_owner": None,

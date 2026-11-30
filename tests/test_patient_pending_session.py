@@ -30,7 +30,6 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
-import pytest
 from sqlalchemy import func, select
 
 from brain_api.core.cookies import PATIENT_PENDING_COOKIE_NAME, PATIENT_SESSION_COOKIE_NAME
@@ -467,7 +466,13 @@ async def test_the_handle_is_the_same_id_from_the_first_message_to_the_code(pcli
 
     claimed = await _claim(client, monkeypatch, seed.both, handle)
     assert claimed.status_code == 200, claimed.text
-    assert claimed.json() == {"status": "claimed"}
+    # An address nobody has an account for yet, so both 2026-09-21 fields sit at their
+    # defaults here; the branch that fills them has its own tests at the end of this file.
+    assert claimed.json() == {
+        "status": "claimed",
+        "account_exists": False,
+        "email_masked": None,
+    }
 
     verified = await _prove(client, sessionmaker, opened["pending_token"])
     assert verified.status_code == 200, verified.text
@@ -1078,18 +1083,44 @@ async def test_a_visit_with_no_address_still_409s_rather_than_masking_nothing(
 
 # --- The address that already belongs to an account (2026-09-21) --------------------------
 #
-@pytest.mark.parametrize("known", [False, True])
-async def test_claim_response_is_uniform(pclient, monkeypatch, known):
+# The owner's ask: a visitor who types an address the platform already knows must be told so
+# and sent straight to the code — "seu e-mail ja esta no nosso sistema, digite o codigo que
+# mandamos para p***e@exemplo.com" — instead of being asked their name like a newcomer. The
+# claim could not tell the two apart before, so secretarIA had no way to choose the question.
+# TASK-100 (F4) made the answer uniform; TASK-102 (2026-11-29) restored it on the owner's
+# decision — S2-04 is an accepted risk.
+
+
+async def test_a_first_time_address_is_claimed_without_naming_an_account(pclient, monkeypatch):
+    """Today's answer, unchanged. Nobody is being recognised, so there is nothing to describe,
+    and the mask is `None` rather than `***`: absent, not redacted."""
     client, sessionmaker, seed = pclient
-    if known:
-        async with sessionmaker() as session:
-            await patient_access.open_account(session, PATIENT_EMAIL)
     handle = (await _open(client, sessionmaker, seed.both)).json()["patient_ref"]
 
     resp = await _claim(client, monkeypatch, seed.both, handle)
     assert resp.status_code == 200, resp.text
-    assert resp.json() == {"status": "claimed"}
-    assert sessionmaker.otp_mailer.of("patient_access_otp") == []
+    assert resp.json() == {"status": "claimed", "account_exists": False, "email_masked": None}
+
+
+async def test_an_address_that_already_has_an_account_comes_back_masked(pclient, monkeypatch):
+    """The branch the owner asked for, on the route secretarIA actually calls."""
+    client, sessionmaker, seed = pclient
+    async with sessionmaker() as session:
+        await patient_access.open_account(session, PATIENT_EMAIL)
+    handle = (await _open(client, sessionmaker, seed.both)).json()["patient_ref"]
+
+    resp = await _claim(client, monkeypatch, seed.both, handle)
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {
+        "status": "claimed",
+        "account_exists": True,
+        "email_masked": "p***e@exemplo.com",
+    }
+
+    # ONE inbox, ONE spelling: the notice that asks for the code must not show a second mask
+    # of the same address. Both sides mask the normalized value, and this proves it stays so.
+    asked = await _request_code_internally(client, monkeypatch, seed.both, handle)
+    assert asked.json()["email_masked"] == resp.json()["email_masked"]
 
 
 async def test_a_known_address_is_still_claimed_and_no_account_is_created_or_linked(

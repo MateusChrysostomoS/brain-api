@@ -1,8 +1,12 @@
 # CHECKPOINT — abertura do Portal: e-mail já cadastrado é detectado e volta mascarado (2026-09-21)
 
-TASK-100 substitui este comportamento. O registro de um e-mail no chat agora
-tem resposta uniforme até a verificação do endereço. Consulte
-[segurança do portal do paciente](CHECKPOINT_portal_security_otp.md).
+**Restaurado pela TASK-102 (2026-11-29) por decisão do dono; S2-04 é risco aceito**
+(`BRAIN/tasks/TASK-095/results/S2-04-aceitacao-risco.md`). A TASK-100 (F4, `52cc7c9`) tinha
+trocado a resposta por uma uniforme; a TASK-102 devolveu `account_exists`/`email_masked` exatamente
+como descrito abaixo, mantendo a gravação atômica da visita (`UPDATE ... RETURNING`, com o reset de
+`otp_requested_at` quando o endereço muda) que veio com a TASK-100. Ver
+[segurança do portal do paciente](CHECKPOINT_portal_security_otp.md) para o resto da TASK-100, que
+continua valendo.
 
 Origem: `TECH/BRAIN/z_prompts/PROMPT_BRAIN_MESSAGE_ABERTURA_EMAIL_NOME_1_BRAIN_API.md` (parte 1 de
 2 do item 2 da Prioridade 1 de `PLANO_PORTAL_COMO_WHATSAPP.md`). A parte 2 (secretarIA) consome o

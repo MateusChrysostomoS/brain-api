@@ -2,9 +2,11 @@
 
 TASK-100, correções locais de F4, F7, F16, F17, F21, F22, F26 e F27.
 
-- O chat confirma o registro do e-mail com a mesma resposta para todo endereço. A
-  Secretaria pede nome e apresenta o aviso de privacidade no fluxo normal. O
-  nome da conta continua disponível depois da prova do e-mail.
+- ~~O chat confirma o registro do e-mail com a mesma resposta para todo endereço.~~
+  **Revertido pela TASK-102 (2026-11-29), decisão do dono (S2-04 é risco aceito):** o
+  registro do e-mail volta a dizer se o endereço já tem conta (`account_exists` +
+  `email_masked`), e a Secretaria manda o código na hora para quem volta, sem pedir o
+  nome. Ver [e-mail já cadastrado](CHECKPOINT_portal_email_ja_cadastrado.md).
 - Cada código novo é vinculado ao navegador que o pediu ou à visita em que foi
   solicitado. Reenvios no mesmo contexto preservam as tentativas já usadas
   enquanto o desafio anterior está ativo. A conta e as duas rotas de visita

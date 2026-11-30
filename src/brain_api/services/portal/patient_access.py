@@ -47,6 +47,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
 from brain_api.config import get_settings
+from brain_api.core.email_mask import mask_email
 from brain_api.core.invite_codes import parse_invite
 from brain_api.core.logging import get_logger
 from brain_api.core.ratelimit import PersistentWindowLimiter
@@ -977,12 +978,42 @@ async def find_pending_identity(
     return row
 
 
+@dataclass(frozen=True)
+class PendingEmailClaim:
+    """What `claim_pending_email` hands back: whether the claimed address is a RETURN.
+
+    `account_exists` lets secretarIA ask the right next question: a name for a newcomer, the
+    six-digit code straight away for somebody who already has an account. Restored by TASK-102
+    (2026-11-29) on the owner's decision — S2-04 ("the chat reveals that an address has an
+    account") is an ACCEPTED risk (`docs/CHECKPOINT_portal_email_ja_cadastrado.md`).
+
+    `email_masked` is `mask_email` of that same normalized address, and ONLY when
+    `account_exists` is true. It is built HERE so no layer above this one ever holds the raw
+    address to mask, and it is byte for byte the mask `PendingOtpRequestOut.email_masked`
+    later carries for this visit.
+    """
+
+    account_exists: bool
+    email_masked: str | None
+
+
 async def claim_pending_email(
     session: AsyncSession, tenant_id: UUID, patient_ref: UUID, email: str
-) -> bool:
-    """Record an unproven address on its live visit without looking up any account."""
+) -> PendingEmailClaim | None:
+    """Record an unproven address on its live visit and say whether it is an account's.
+
+    `None` when no live visit matched (unknown, dead, verified, wrong clinic) — one answer for
+    every reason. The account is only READ, in the same transaction the claim commits, so the
+    answer and the claim describe one snapshot; nothing here creates, adopts or links an
+    account (`_ensure_account`/`_adopt` stay behind a proven code).
+    """
     now = datetime.now(UTC)
     address = normalize_email(email)
+    account_exists = (
+        await session.scalar(
+            select(MessagePatientAccount.id).where(MessagePatientAccount.email == address)
+        )
+    ) is not None
     claimed = await session.scalar(
         update(MessagePendingSession)
         .where(
@@ -1003,7 +1034,12 @@ async def claim_pending_email(
         .returning(MessagePendingSession.id)
     )
     await session.commit()
-    return claimed is not None
+    if claimed is None:
+        return None
+    return PendingEmailClaim(
+        account_exists=account_exists,
+        email_masked=mask_email(address) if account_exists else None,
+    )
 
 
 async def issue_pending_otp(

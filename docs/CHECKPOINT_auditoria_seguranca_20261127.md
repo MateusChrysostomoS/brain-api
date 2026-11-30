@@ -4,7 +4,7 @@ TASK-100. Alterações locais nos worktrees de brain-api, secretarIA, Brain Mess
 
 | Achados | Proteção |
 |---|---|
-| F1 e F4 | Cadastro comprova acesso ao e-mail antes de consultar a existência de conta. O chat segue o mesmo fluxo para qualquer e-mail antes da confirmação. |
+| F1 e F4 | Cadastro comprova acesso ao e-mail antes de consultar a existência de conta (F1, mantido). **F4 foi revertido pela TASK-102 (2026-11-29)** por decisão do dono (S2-04 é risco aceito): o chat volta a dizer "seu e-mail já está no nosso sistema" e manda o código na hora para quem já tem conta ([checkpoint](CHECKPOINT_portal_email_ja_cadastrado.md)). |
 | F2, F3 e F8 | Teto de chaves em memória, expiração de baldes ociosos, endereço entregue pelo servidor após validação do proxy e limite de login persistente por e-mail normalizado. |
 | F5, F12 e F20 | Só quem tem permissão de cobrança reinicia o teste. Cada clínica pode reiniciar uma vez. A migração inicia o registro na publicação. |
 | F6 e F13 | A Meta deve confirmar o vínculo entre o número e a conta do WhatsApp usando o token emitido no onboarding. Os dois serviços suprimem os logs de requisições HTTP que continham as credenciais. |

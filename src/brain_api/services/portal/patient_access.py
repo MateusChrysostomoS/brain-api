@@ -43,6 +43,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import and_, case, delete, exists, insert, literal, or_, select, update
 from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
@@ -997,6 +998,15 @@ class PendingEmailClaim:
     email_masked: str | None
 
 
+class PendingEmailClaimFailed(Exception):
+    """The claim's database work failed. Deliberately carries NO detail.
+
+    A SQLAlchemy error formats its bound parameters into `str(exc)` — here, the raw address —
+    and an unhandled one reaches the server log with its traceback. So the original is dropped
+    (`raise ... from None`) and only its TYPE is logged (TASK-102 review finding).
+    """
+
+
 async def claim_pending_email(
     session: AsyncSession, tenant_id: UUID, patient_ref: UUID, email: str
 ) -> PendingEmailClaim | None:
@@ -1006,34 +1016,49 @@ async def claim_pending_email(
     every reason. The account is only READ, in the same transaction the claim commits, so the
     answer and the claim describe one snapshot; nothing here creates, adopts or links an
     account (`_ensure_account`/`_adopt` stay behind a proven code).
+
+    Raises `PendingEmailClaimFailed` — never the database error itself, whose text carries the
+    address — when the read, the write or the commit fails.
     """
     now = datetime.now(UTC)
     address = normalize_email(email)
-    account_exists = (
-        await session.scalar(
-            select(MessagePatientAccount.id).where(MessagePatientAccount.email == address)
+    try:
+        account_exists = (
+            await session.scalar(
+                select(MessagePatientAccount.id).where(MessagePatientAccount.email == address)
+            )
+        ) is not None
+        claimed = await session.scalar(
+            update(MessagePendingSession)
+            .where(
+                MessagePendingSession.patient_id == patient_ref,
+                MessagePendingSession.tenant_id == tenant_id,
+                MessagePendingSession.revoked_at.is_(None),
+                MessagePendingSession.verified_at.is_(None),
+                MessagePendingSession.expires_at > now,
+            )
+            .values(
+                email=address,
+                claimed_at=now,
+                otp_requested_at=case(
+                    (
+                        MessagePendingSession.email == address,
+                        MessagePendingSession.otp_requested_at,
+                    ),
+                    else_=None,
+                ),
+            )
+            .returning(MessagePendingSession.id)
         )
-    ) is not None
-    claimed = await session.scalar(
-        update(MessagePendingSession)
-        .where(
-            MessagePendingSession.patient_id == patient_ref,
-            MessagePendingSession.tenant_id == tenant_id,
-            MessagePendingSession.revoked_at.is_(None),
-            MessagePendingSession.verified_at.is_(None),
-            MessagePendingSession.expires_at > now,
+        await session.commit()
+    except SQLAlchemyError as exc:
+        # The type only: the message and the parameters name the inbox.
+        logger.warning(
+            "patient_pending_email_claim_failed",
+            tenant_id=str(tenant_id),
+            error_type=type(exc).__name__,
         )
-        .values(
-            email=address,
-            claimed_at=now,
-            otp_requested_at=case(
-                (MessagePendingSession.email == address, MessagePendingSession.otp_requested_at),
-                else_=None,
-            ),
-        )
-        .returning(MessagePendingSession.id)
-    )
-    await session.commit()
+        raise PendingEmailClaimFailed from None
     if claimed is None:
         return None
     return PendingEmailClaim(

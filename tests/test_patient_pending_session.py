@@ -1180,3 +1180,50 @@ async def test_the_claim_leaks_neither_the_raw_address_nor_the_mask_into_a_log(
     assert any("pending_email_claimed" in repr(c) for c in logged), logged
     assert PATIENT_EMAIL not in repr(logged)
     assert "p***e" not in repr(logged)
+
+
+async def test_a_database_failure_on_the_claim_names_no_inbox_anywhere(pclient, monkeypatch):
+    """TASK-102 review: a SQLAlchemy error formats its bound parameters — the raw address —
+    into its text, and an unhandled one reaches the server log with its traceback. The claim
+    turns it into a bare 503 and logs the error TYPE only."""
+    from sqlalchemy.exc import DBAPIError
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from brain_api.api.portal import internal as internal_api
+
+    client, sessionmaker, seed = pclient
+    handle = (await _open(client, sessionmaker, seed.both)).json()["patient_ref"]
+
+    leaky = DBAPIError(
+        "SELECT id FROM message_patient_accounts WHERE email = $1",
+        (PATIENT_EMAIL,),
+        Exception("connection lost"),
+    )
+    assert PATIENT_EMAIL in str(leaky), "precondition: the raw error does carry the address"
+
+    async def _boom(self, *args, **kwargs):
+        raise leaky
+
+    logged: list[tuple] = []
+
+    def _record(*args: object, **kwargs: object) -> None:
+        logged.append((args, kwargs))
+
+    for module in (internal_api, patient_access):
+        for level in ("debug", "info", "warning", "error", "exception"):
+            monkeypatch.setattr(module.logger, level, _record, raising=False)
+    headers = _internal_key(monkeypatch)
+    with monkeypatch.context() as broken:
+        broken.setattr(AsyncSession, "scalar", _boom)
+        resp = await client.post(
+            "/internal/brain-message/pending-email",
+            headers=headers,
+            json={"tenant_id": str(seed.both), "external_id": str(handle), "email": PATIENT_EMAIL},
+        )
+
+    assert resp.status_code == 503, resp.text
+    assert resp.json() == {"detail": "claim_unavailable"}
+    assert PATIENT_EMAIL not in resp.text
+    assert any("patient_pending_email_claim_failed" in repr(c) for c in logged), logged
+    assert PATIENT_EMAIL not in repr(logged)
+    assert PATIENT_EMAIL.split("@")[0] not in repr(logged)

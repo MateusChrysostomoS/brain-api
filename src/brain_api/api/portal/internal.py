@@ -116,9 +116,14 @@ async def claim_pending_email(
     `tenant_id` and `external_id` must BOTH match the visit, so a clinic's key cannot move an
     address onto another clinic's conversation.
     """
-    claim = await patient_access.claim_pending_email(
-        session, payload.tenant_id, payload.external_id, payload.email
-    )
+    try:
+        claim = await patient_access.claim_pending_email(
+            session, payload.tenant_id, payload.external_id, payload.email
+        )
+    except patient_access.PendingEmailClaimFailed:
+        # The service already logged the error TYPE; the original error (whose text holds the
+        # address) never reaches this layer. secretarIA reads any non-200 as "unavailable".
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "claim_unavailable") from None
     if claim is None:
         logger.info("pending_email_claim_not_found", tenant_id=str(payload.tenant_id))
         raise HTTPException(status.HTTP_404_NOT_FOUND, "pending_session_not_found")

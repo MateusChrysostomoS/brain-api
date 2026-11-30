@@ -26,8 +26,9 @@ TASK-100, correções locais de F4, F7, F16, F17, F21, F22, F26 e F27.
   pendentes é por endereço de origem e só é consumido por um arquivo validado.
 
 Aplique a migração aditiva `0038_patient_security` antes de publicar a nova
-API. Atualize a API e o worker da Secretaria para que o consumidor também
-ignore os campos antigos do registro de e-mail. Versões antigas da API podem
+API. (A instrução de a Secretaria ignorar `account_exists`/`email_masked` do
+registro de e-mail caiu com a TASK-102: os campos voltaram e a Secretaria os lê.)
+Versões antigas da API podem
 validar códigos antigos durante a transição, até a expiração. Códigos novos
 usam a API atualizada para a validação. O login avulso exige que o pedido e a
 digitação do código ocorram no mesmo navegador, em HTTPS, com o cookie

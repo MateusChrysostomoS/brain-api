@@ -4,7 +4,13 @@ TASK-093 Plano 3 (2026-11-24): `POST /internal/tenants/{id}/whatsapp-connected` 
 
 TASK-083 (2026-11-13): `GET /internal/tenants/{id}/professional-accounts` → lista nua `[{professional_id, account_id}]` só de vínculos aceitos e ativos (pendente/revogado/conta desativada ficam de fora); a secretarIA usa para dividir a agenda da mesma pessoa entre clínicas. LOCAL, sem migração, sem deploy; esta rota vai ANTES da secretarIA: [checkpoint](docs/CHECKPOINT_agenda_multi_unidades.md) (feature completa: `secretarIA/docs/CHECKPOINT_agenda_multi_unidades.md`). Contrato em `CONTRACTS.md` §16.6.
 
+Planejamento out-of-MVP (2026-10-21): [ordem e prompts das sessões](../z_prompts/PROMPT_OUT_OF_MVP_ORDEM_SESSOES.md) — sessões 02 e 06; aceite integrado 08. Planejado em 2026-10-21 e hoje EXECUTADO na maior parte (em `main` desde 2026-10-27); o roteiro fica como histórico, sessões sequenciais em worktrees de tarefa. Continuidade central em `../tasks/TASK-066/CONTINUACAO_OUT_OF_MVP.md`.
+
 Separação de produtos (2026-10-19, decisão do fundador: "secretarIA e PreCheck compartilham o Portal e nada mais"): a perna Portal do `POST /internal/precheck-handoff` fica desligada por padrão (`PORTAL_PRECHECK_HANDOFF_ENABLED=false` → `403 precheck_portal_handoff_disabled`, nada vai ao PreCheck); WhatsApp intacto. Contrato em `CONTRACTS.md` §12.3.2 e `docs/PORTAL_MESSAGING_API.md` §8.6. Par no Brain-Message-Frontend. Branch `fix/portal-product-separation`, sem deploy, sem migração.
+
+Planejamento 2026-10-13: [equipe, conta multi-clínica e clínica própria](../z_prompts/ROTEIRO_EQUIPE_CONTA_MULTI_CLINICA.md), prompts 1/2/4 e contrato de 3. Planejado em 2026-10-13 e hoje EXECUTADO (conta única multi-clínica, criação de clínica com conta existente — TASK-062/065, em `main`); o roteiro fica como histórico.
+
+Roteiro revisado após TASK-056: manter recuperação por código/mailer próprio; fase 1 antes de 2/3 paralelas com ownership isolado; fase 4 após consolidação. Sem correção de produto nesta revisão de prompts.
 
 TASK-055: bases públicas únicas e rotas derivadas; configuração por serviço em [URLs públicas](docs/CHECKPOINT_urls_publicas.md). Commit e push para origin/main autorizados; sem deploy manual.
 

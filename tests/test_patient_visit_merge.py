@@ -55,8 +55,8 @@ async def test_completing_a_superseded_visit_tells_secretaria_to_merge(pclient, 
     resp = await client.post("/patient-access/pending/complete", headers=headers)
     assert resp.status_code == 200
 
-    # TASK-107: asked once when the code was verified (the body is the old one, no flag), and
-    # again by the complete, which adds `browser_completed`.
+    # TASK-107: asked once when the code was verified (explicit `browser_completed: false`)
+    # and again by the complete, whose body is EXACTLY the legacy one (no key at all).
     merges = [c for c in calls if c["url"] == "/internal/brain-message/visits/merge"]
     assert len(merges) == 2
     body = {
@@ -64,8 +64,8 @@ async def test_completing_a_superseded_visit_tells_secretaria_to_merge(pclient, 
         "visit_external_id": visit_ref,
         "into_external_id": old_ref,
     }
-    assert merges[0]["json"] == body
-    assert merges[1]["json"] == {**body, "browser_completed": True}
+    assert merges[0]["json"] == {**body, "browser_completed": False}
+    assert merges[1]["json"] == body
 
 
 async def test_completing_a_first_time_visit_does_not_merge_anything(pclient, monkeypatch):
@@ -101,7 +101,12 @@ async def test_merge_is_fail_soft_when_transport_raises(monkeypatch):
         raise httpx.InvalidURL("invalid synthetic URL")
 
     monkeypatch.setattr(httpx.AsyncClient, "request", broken)
-    assert await merge_visit(tenant_id=uuid4(), visit_ref="visit", into_ref="account") == "failed"
+    assert (
+        await merge_visit(
+            tenant_id=uuid4(), visit_ref="visit", into_ref="account", early=False
+        )
+        == "failed"
+    )
 
 
 async def test_merge_is_fail_soft_when_unconfigured(monkeypatch):
@@ -112,6 +117,8 @@ async def test_merge_is_fail_soft_when_unconfigured(monkeypatch):
 
     monkeypatch.setattr(get_settings(), "SECRETARIA_BASE_URL", "")
     assert (
-        await merge_visit(tenant_id=uuid4(), visit_ref="visit", into_ref="account")
+        await merge_visit(
+            tenant_id=uuid4(), visit_ref="visit", into_ref="account", early=False
+        )
         == "unconfigured"
     )

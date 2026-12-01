@@ -258,7 +258,7 @@ agenda inteira; local, não deployado; deploy ANTES da secretarIA R7.
   `POST /pending/complete` uma única vez (a segunda chamada devolve `401`), com `patient_ref`
   preservado e a visita sobrevivendo a F5 via cookie `__Host-`. O contrato deste repo não mudou;
   o defeito corrigido estava na secretarIA. Ver `docs/CHECKPOINT_portal_sessao_pendente.md` §12.
-- TASK-107 (2026-12-01, LOCAL, sem migração, sem deploy): a junção da visita na conta é pedida na verificação (`/internal/brain-message/pending-otp/verify`) e o `pending → complete` acima ganhou o campo aditivo `merge` em `/pending/status` (consulta `visits/merge-state` à secretarIA) e `browser_completed` no `complete`; ver `docs/PORTAL_MESSAGING_API.md` ("Visita fundida na conta"). Deploy: secretarIA antes do brain-api.
+- TASK-107 (2026-12-01, LOCAL, sem migração, sem deploy): a junção da visita na conta é pedida na verificação (`/internal/brain-message/pending-otp/verify`) e o `pending → complete` acima ganhou o campo aditivo `merge` em `/pending/status` (consulta `visits/merge-state` à secretarIA) e o pedido de junção com dois corpos (`browser_completed: false` na verificação, com 3 tentativas e reconciliação horária `visit_merge_reconcile`; corpo legado no `complete`); ver `docs/PORTAL_MESSAGING_API.md` ("Visita fundida na conta"). Deploy: secretarIA antes do brain-api.
 - `z_prompts/PROMPT_BRAIN_MESSAGE_ABERTURA_EMAIL_NOME_1_BRAIN_API.md` (raiz de BRAIN, gerado
   2026-09-20 via `/prompt-generator`, parte 1/2 — parte 2 é `..._2_SECRETARIA.md` na secretarIA) —
   item 2 da Prioridade 1 de `PLANO_PORTAL_COMO_WHATSAPP.md`: `services/portal/patient_access.py::claim_pending_email`

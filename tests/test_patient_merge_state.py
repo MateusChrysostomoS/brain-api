@@ -10,13 +10,24 @@ What each group here exists to catch:
   422) or an unset mesh means "no opinion" (`null`, the Portal completes as it always did); a
   broken hop means "wait" — it must never decide that the merge is over.
 - **The merge is requested at VERIFICATION, not only at the browser's `complete`**, so it does
-  not depend on the tab staying open; `complete` only adds `browser_completed`.
+  not depend on the tab staying open. The two bodies differ on purpose (H-08): the early one
+  says `browser_completed: false`; the one after `complete` is the LEGACY body (no key),
+  which a new secretarIA reads as "the browser already switched".
+- **The early request is not lost in silence (M-08).** It is tried up to 3 times on a
+  network error, timeout, 5xx or any non-202 answer (never on 404/405/422), and a periodic
+  reconciliation re-sends it for verified, not yet switched, unexpired visits.
 - **`complete` returns every clinic of the account** (the Portal reads `clinics` since 108).
 """
+
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import httpx
 import pytest
 
+from brain_api.services import message_switchboard
+from brain_api.services.portal import visit_merge_reconcile
+from brain_api.services.portal.visit_merge_reconcile import reconcile_early_merge_requests
 from tests.test_patient_access import (
     PATIENT_EMAIL,
     _bearer,
@@ -29,6 +40,14 @@ from tests.test_patient_pending_session import _claim, _identity_call, _open
 _MERGE = "/internal/brain-message/visits/merge"
 _MERGE_STATE = "/internal/brain-message/visits/merge-state"
 _OPEN = "/internal/brain-message/open"
+
+
+_REAL_RETRY_DELAYS = message_switchboard._MERGE_RETRY_DELAYS
+
+
+@pytest.fixture(autouse=True)
+def _no_wait_between_merge_attempts(monkeypatch):
+    monkeypatch.setattr(message_switchboard, "_MERGE_RETRY_DELAYS", (0.0, 0.0, 0.0))
 
 
 class _Reply:
@@ -54,6 +73,7 @@ def _mesh(monkeypatch, *, state=None, merge=None, events=None):
     _configure_mesh(monkeypatch)
     calls: list[dict] = []
     real_request = httpx.AsyncClient.request
+    merge_queue = list(merge) if isinstance(merge, list) else None
     answers = {
         _MERGE: merge if merge is not None else _Reply(202, {"status": "queued"}),
         _MERGE_STATE: state if state is not None else _Reply(200, {"state": "none"}),
@@ -67,6 +87,8 @@ def _mesh(monkeypatch, *, state=None, merge=None, events=None):
                 self, method, url, headers=headers, json=json, params=params, **kw
             )
         answer = answers[str(url)]
+        if str(url) == _MERGE and merge_queue is not None:
+            answer = merge_queue.pop(0) if len(merge_queue) > 1 else merge_queue[0]
         if str(url) == _OPEN:
             return answer
         calls.append(
@@ -298,11 +320,12 @@ async def test_verifying_a_visit_with_a_twin_asks_secretaria_to_merge(pclient, m
 
     merges = _only(calls, _MERGE)
     assert len(merges) == 1
-    # Exactly the body of the old fire-and-forget: no `browser_completed` key at all.
+    # The EARLY body: the three legacy fields plus an explicit `browser_completed: false`.
     assert merges[0]["json"] == {
         "tenant_id": str(seed.both),
         "visit_external_id": handle,
         "into_external_id": twin_ref,
+        "browser_completed": False,
     }
     assert merges[0]["headers"] == {"X-Internal-Api-Key": "secretaria-key-AAA"}
 
@@ -349,23 +372,96 @@ async def test_a_wrong_code_asks_for_no_merge(pclient, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "refusal",
-    [_Reply(404, {"detail": "nope"}), _Reply(500, None), httpx.ConnectError("down")],
-    ids=["404", "500", "network"],
+    ("refusal", "attempts"),
+    [
+        (_Reply(404, {"detail": "nope"}), 1),
+        (_Reply(405, None), 1),
+        (_Reply(422, {"detail": "old secretaria"}), 1),
+        (_Reply(500, None), 3),
+        (_Reply(200, {"status": "ok"}), 3),
+        (httpx.ConnectError("down"), 3),
+        (httpx.ReadTimeout("slow"), 3),
+    ],
+    ids=["404", "405", "422", "500", "not-202", "network", "timeout"],
 )
-async def test_a_failed_merge_request_never_breaks_the_verification(pclient, monkeypatch, refusal):
-    """`_verified_visit` itself asserts the verify answered 200 — that is the whole test."""
+async def test_a_failed_merge_request_never_breaks_the_verification_and_is_retried_when_it_may(
+    pclient, monkeypatch, refusal, attempts
+):
+    """`_verified_visit` itself asserts the verify answered 200; the count says who is retried."""
     client, sessionmaker, seed = pclient
     calls = _mesh(monkeypatch, merge=refusal)
     _, _, headers = await _verified_visit(client, sessionmaker, seed, monkeypatch, twin=True)
-    assert len(_only(calls, _MERGE)) == 1
+    assert len(_only(calls, _MERGE)) == attempts
     assert (await _status(client, headers))["state"] == "verified"
 
 
-# --- 4) `complete` tells secretarIA the browser has already switched ------------------------
+async def test_the_early_request_stops_as_soon_as_secretaria_accepts(pclient, monkeypatch):
+    client, sessionmaker, seed = pclient
+    calls = _mesh(monkeypatch, merge=[_Reply(500, None), _Reply(202, {"status": "queued"})])
+    await _verified_visit(client, sessionmaker, seed, monkeypatch, twin=True)
+    merges = _only(calls, _MERGE)
+    assert len(merges) == 2
+    # Every attempt is the same early body.
+    assert merges[0]["json"] == merges[1]["json"]
+    assert merges[1]["json"]["browser_completed"] is False
 
 
-async def test_complete_asks_again_telling_that_the_browser_switched(pclient, monkeypatch):
+async def test_the_attempts_are_spaced_now_then_2_then_8_seconds(monkeypatch):
+    from uuid import uuid4
+
+    assert _REAL_RETRY_DELAYS == (0, 2, 8)
+    monkeypatch.setattr(message_switchboard, "_MERGE_RETRY_DELAYS", _REAL_RETRY_DELAYS)
+    slept: list[float] = []
+
+    async def _sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(message_switchboard.asyncio, "sleep", _sleep)
+    calls = _mesh(monkeypatch, merge=_Reply(503, None))
+    result = await message_switchboard.merge_visit_early(
+        tenant_id=uuid4(), visit_ref="v", into_ref="a"
+    )
+    assert result == "failed"
+    assert len(_only(calls, _MERGE)) == 3
+    assert slept == [2, 8]
+
+
+async def test_an_unset_mesh_is_not_retried(monkeypatch):
+    from uuid import uuid4
+
+    from brain_api.config import get_settings
+
+    calls = _mesh(monkeypatch)
+    monkeypatch.setattr(get_settings(), "SECRETARIA_API_KEY", "")
+    result = await message_switchboard.merge_visit_early(
+        tenant_id=uuid4(), visit_ref="v", into_ref="a"
+    )
+    assert result == "unconfigured"
+    assert _only(calls, _MERGE) == []
+
+
+async def test_the_retry_logs_carry_no_identifier(monkeypatch):
+    from uuid import uuid4
+
+    _mesh(monkeypatch, merge=_Reply(500, None))
+    logged: list[tuple] = []
+
+    def _record(*args: object, **kwargs: object) -> None:
+        logged.append((args, kwargs))
+
+    for level in ("debug", "info", "warning", "error"):
+        monkeypatch.setattr(message_switchboard.logger, level, _record, raising=False)
+    await message_switchboard.merge_visit_early(
+        tenant_id=uuid4(), visit_ref="visit-handle-xyz", into_ref="account-handle-xyz"
+    )
+    assert logged, "non-vacuous: the failed attempts were logged"
+    assert "handle-xyz" not in repr(logged)
+
+
+# --- 4) `complete` sends the LEGACY body: "the browser already switched" ------------------
+
+
+async def test_complete_asks_again_with_the_legacy_body(pclient, monkeypatch):
     client, sessionmaker, seed = pclient
     calls = _mesh(monkeypatch)
     handle, twin_ref, headers = await _verified_visit(
@@ -381,8 +477,11 @@ async def test_complete_asks_again_telling_that_the_browser_switched(pclient, mo
         "visit_external_id": handle,
         "into_external_id": twin_ref,
     }
-    assert merges[0]["json"] == base  # from the verification
-    assert merges[1]["json"] == {**base, "browser_completed": True}  # from the complete
+    # From the verification: an explicit `false`. From the complete: EXACTLY the legacy body,
+    # which an old secretarIA understands and a new one reads as "already switched".
+    assert merges[0]["json"] == {**base, "browser_completed": False}
+    assert merges[1]["json"] == base
+    assert "browser_completed" not in merges[1]["json"]
 
 
 async def test_complete_without_a_twin_still_merges_nothing(pclient, monkeypatch):
@@ -394,7 +493,7 @@ async def test_complete_without_a_twin_still_merges_nothing(pclient, monkeypatch
     assert _only(calls, _MERGE) == []
 
 
-async def test_the_complete_body_is_unchanged_by_the_new_flag(pclient, monkeypatch):
+async def test_the_complete_body_is_unchanged_by_the_new_fields(pclient, monkeypatch):
     client, sessionmaker, seed = pclient
     _mesh(monkeypatch)
     _, twin_ref, headers = await _verified_visit(client, sessionmaker, seed, monkeypatch, twin=True)
@@ -403,25 +502,30 @@ async def test_the_complete_body_is_unchanged_by_the_new_flag(pclient, monkeypat
     assert body["patient_ref"] == twin_ref
 
 
-async def test_merge_visit_body_has_the_flag_only_when_asked(monkeypatch):
+async def test_merge_visit_bodies_early_and_legacy(monkeypatch):
     from uuid import uuid4
-
-    from brain_api.services.message_switchboard import merge_visit
 
     calls = _mesh(monkeypatch)
     tenant = uuid4()
-    assert await merge_visit(tenant_id=tenant, visit_ref="v", into_ref="a") == "queued"
-    assert (
-        await merge_visit(tenant_id=tenant, visit_ref="v", into_ref="a", browser_completed=True)
-        == "queued"
-    )
-    plain, flagged = _only(calls, _MERGE)
-    assert plain["json"] == {
+    merge_visit = message_switchboard.merge_visit
+    assert await merge_visit(tenant_id=tenant, visit_ref="v", into_ref="a", early=True) == "queued"
+    assert await merge_visit(tenant_id=tenant, visit_ref="v", into_ref="a", early=False) == "queued"
+    early, legacy = _only(calls, _MERGE)
+    assert legacy["json"] == {
         "tenant_id": str(tenant),
         "visit_external_id": "v",
         "into_external_id": "a",
     }
-    assert flagged["json"] == {**plain["json"], "browser_completed": True}
+    assert early["json"] == {**legacy["json"], "browser_completed": False}
+
+
+def test_the_two_callers_cannot_be_confused():
+    """`early` has no default: a caller must say which of the two bodies it means."""
+    import inspect
+
+    param = inspect.signature(message_switchboard.merge_visit).parameters["early"]
+    assert param.default is inspect.Parameter.empty
+    assert param.kind is inspect.Parameter.KEYWORD_ONLY
 
 
 # --- 5) The Portal reads `clinics` of the complete (contract for TASK-108) -----------------
@@ -459,3 +563,159 @@ async def test_complete_returns_every_clinic_of_the_account_with_its_own_token(
         assert clinic["access_token"]
         assert isinstance(clinic["expires_in"], int) and clinic["expires_in"] > 0
         assert clinic["tenant_id"] and clinic["patient_ref"]
+
+
+# --- 6) Reconciliation: the early request is re-sent for visits that never got it ----------
+
+
+async def _verified_row(
+    sessionmaker,
+    tenant_id,
+    *,
+    twin=True,
+    verified_ago=timedelta(minutes=30),
+    expires_in=timedelta(hours=10),
+    revoked=False,
+):
+    """A verified visit as the internal verify leaves it. Returns `(visit_ref, into_ref)`."""
+    from brain_api.models.patient_access import MessagePatient, MessagePendingSession
+
+    async with sessionmaker() as session, session.begin():
+        twin_row = MessagePatient(tenant_id=tenant_id, email=f"{uuid4().hex}@exemplo.com")
+        visit_row = MessagePatient(tenant_id=tenant_id)
+        session.add_all([twin_row, visit_row])
+        await session.flush()
+        now = datetime.now(UTC)
+        session.add(
+            MessagePendingSession(
+                patient_id=visit_row.id,
+                tenant_id=tenant_id,
+                token_hash=uuid4().hex + uuid4().hex,
+                expires_at=now + expires_in,
+                verified_at=now - verified_ago,
+                superseded_by=twin_row.id if twin else None,
+                revoked_at=now if revoked else None,
+            )
+        )
+        return str(visit_row.id), str(twin_row.id)
+
+
+async def test_reconciliation_resends_the_early_request_for_a_stranded_visit(pclient, monkeypatch):
+    client, sessionmaker, seed = pclient
+    calls = _mesh(monkeypatch)
+    visit_ref, into_ref = await _verified_row(sessionmaker, seed.both)
+
+    sent = await reconcile_early_merge_requests(sessionmaker)
+
+    assert sent == 1
+    merges = _only(calls, _MERGE)
+    assert [m["json"] for m in merges] == [
+        {
+            "tenant_id": str(seed.both),
+            "visit_external_id": visit_ref,
+            "into_external_id": into_ref,
+            "browser_completed": False,
+        }
+    ]
+    assert merges[0]["headers"] == {"X-Internal-Api-Key": "secretaria-key-AAA"}
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"twin": False},  # the visit became the account in place: nothing to merge
+        {"revoked": True},  # already switched (complete ran)
+        {"expires_in": timedelta(minutes=-1)},  # expired
+        {"verified_ago": timedelta(seconds=30)},  # the normal path is still in flight
+    ],
+    ids=["no-twin", "switched", "expired", "too-fresh"],
+)
+async def test_reconciliation_leaves_alone_what_is_not_stranded(pclient, monkeypatch, row):
+    client, sessionmaker, seed = pclient
+    calls = _mesh(monkeypatch)
+    await _verified_row(sessionmaker, seed.both, **row)
+    assert await reconcile_early_merge_requests(sessionmaker) == 0
+    assert _only(calls, _MERGE) == []
+
+
+async def test_reconciliation_skips_unverified_visits(pclient, monkeypatch):
+    client, sessionmaker, seed = pclient
+    calls = _mesh(monkeypatch)
+    await _open(client, sessionmaker, seed.both)
+    assert await reconcile_early_merge_requests(sessionmaker) == 0
+    assert _only(calls, _MERGE) == []
+
+
+async def test_reconciliation_is_bounded_and_sends_the_oldest_first(pclient, monkeypatch):
+    client, sessionmaker, seed = pclient
+    calls = _mesh(monkeypatch)
+    monkeypatch.setattr(visit_merge_reconcile, "_BATCH_SIZE", 2)
+    oldest = await _verified_row(sessionmaker, seed.both, verified_ago=timedelta(hours=5))
+    older = await _verified_row(sessionmaker, seed.both, verified_ago=timedelta(hours=3))
+    await _verified_row(sessionmaker, seed.both, verified_ago=timedelta(hours=1))
+
+    assert await reconcile_early_merge_requests(sessionmaker) == 2
+    assert [m["json"]["visit_external_id"] for m in _only(calls, _MERGE)] == [oldest[0], older[0]]
+
+
+async def test_reconciliation_serves_each_clinic_its_own_pair(pclient, monkeypatch):
+    client, sessionmaker, seed = pclient
+    calls = _mesh(monkeypatch)
+    a = await _verified_row(sessionmaker, seed.both)
+    b = await _verified_row(sessionmaker, seed.only_secretaria)
+    assert await reconcile_early_merge_requests(sessionmaker) == 2
+    pairs = {(m["json"]["tenant_id"], m["json"]["visit_external_id"]) for m in _only(calls, _MERGE)}
+    assert pairs == {(str(seed.both), a[0]), (str(seed.only_secretaria), b[0])}
+
+
+async def test_reconciliation_survives_a_secretaria_that_is_down(pclient, monkeypatch):
+    client, sessionmaker, seed = pclient
+    calls = _mesh(monkeypatch, merge=httpx.ConnectError("down"))
+    for _ in range(5):
+        await _verified_row(sessionmaker, seed.both)
+    # Never raises, and stops after a few failures in a row instead of hammering the same hole.
+    assert await reconcile_early_merge_requests(sessionmaker) == 0
+    assert len(_only(calls, _MERGE)) == 3
+
+
+async def test_reconciliation_logs_counts_only(pclient, monkeypatch):
+    client, sessionmaker, seed = pclient
+    _mesh(monkeypatch)
+    visit_ref, into_ref = await _verified_row(sessionmaker, seed.both)
+    logged: list[tuple] = []
+
+    def _record(*args: object, **kwargs: object) -> None:
+        logged.append((args, kwargs))
+
+    for level in ("debug", "info", "warning", "error"):
+        monkeypatch.setattr(visit_merge_reconcile.logger, level, _record, raising=False)
+    await reconcile_early_merge_requests(sessionmaker)
+    assert any("visit_merge_reconcile" in repr(c) for c in logged)
+    assert visit_ref not in repr(logged) and into_ref not in repr(logged)
+
+
+async def test_the_hourly_maintenance_loop_runs_the_reconciliation(pclient, monkeypatch):
+    import asyncio
+
+    from brain_api.services.portal import patient_access
+
+    client, sessionmaker, seed = pclient
+    ran: list[object] = []
+
+    async def _reconcile(factory):
+        ran.append(factory)
+        return 0
+
+    monkeypatch.setattr(visit_merge_reconcile, "reconcile_early_merge_requests", _reconcile)
+    ticks = 0
+
+    async def _sleep(seconds):
+        nonlocal ticks
+        ticks += 1
+        if ticks > 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(patient_access.asyncio, "sleep", _sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await patient_access.otp_expiry_loop(sessionmaker)
+    assert ran == [sessionmaker, sessionmaker]  # once per tick

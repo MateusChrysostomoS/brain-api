@@ -288,7 +288,14 @@ async def verify_account_otp(
 
 
 async def otp_expiry_loop(session_factory: async_sessionmaker[AsyncSession]) -> None:
-    """Discard the new OTP state after its last possible use."""
+    """Discard the new OTP state after its last possible use.
+
+    Also the hourly home of `visit_merge_reconcile` (TASK-107): this is the one always-on
+    maintenance loop of the API process, and the reconciliation must not depend on the opt-in
+    retention job being enabled.
+    """
+    from brain_api.services.portal.visit_merge_reconcile import reconcile_early_merge_requests
+
     while True:
         await asyncio.sleep(3600)
         now = datetime.now(UTC)
@@ -304,6 +311,7 @@ async def otp_expiry_loop(session_factory: async_sessionmaker[AsyncSession]) -> 
                 await purge_expired_codes(session)
         except Exception as exc:  # noqa: BLE001 - a transient DB failure can retry next round
             logger.warning("patient_otp_expiry_failed", error_type=type(exc).__name__)
+        await reconcile_early_merge_requests(session_factory)  # never raises
 
 
 # --- The account -------------------------------------------------------------------------

@@ -277,8 +277,10 @@ de 90 dias torna isso raro.
 
 **TASK-107 (2026-12-01) — a junção deixou de ser "custo aceito".** O brain-api pede a junção da
 conversa da visita na conversa da conta já na **verificação** (`verify_pending_otp_internal`, só na
-verificação nova com `superseded_by` diferente do handle), e o `/pending/complete` repete o pedido
-com `browser_completed: true`. O Portal segue como visita (não chama o `complete`) enquanto
+verificação nova com `superseded_by` diferente do handle; corpo com `browser_completed: false`
+explícito, até 3 tentativas — 0/+2/+8 s —, mais a reconciliação horária `visit_merge_reconcile` para
+visitas verificadas, não trocadas e não expiradas), e o `/pending/complete` repete o pedido com o
+corpo LEGADO (sem a chave: "o navegador já trocou", como o brain-api antigo sempre mandou). O Portal segue como visita (não chama o `complete`) enquanto
 `GET /pending/status` devolver `merge` diferente de `null`/`merged`; a consulta é síncrona à
 secretarIA (`message_switchboard.merge_state`, 3 s, uma tentativa). Contrato completo em
 `PORTAL_MESSAGING_API.md` ("Visita fundida na conta").
@@ -470,7 +472,7 @@ Esse navegador conclui a promoção por:
 | Método e rota | Contrato |
 |---|---|
 | `GET /patient-access/pending/status` | bearer pendente → `{state: pending_unclaimed | pending_claimed | otp_sent | verified, merge: waiting | merging | merged | null}` sem PII. `otp_sent` dura somente o TTL real do desafio. `merge` (TASK-107, aditivo) só sai de `null` com `verified` + `superseded_by`: consulta síncrona `visits/merge-state` na secretarIA a cada poll (§6.5). |
-| `POST /patient-access/pending/complete` | bearer pendente já verificado → `PatientAccountOut` (com `clinics` de toda a conta), cookie HttpOnly de conta e revogação atômica da visita; `409` antes da verificação. Com `superseded_by`, repete o pedido de junção com `browser_completed: true` (TASK-107). |
+| `POST /patient-access/pending/complete` | bearer pendente já verificado → `PatientAccountOut` (com `clinics` de toda a conta), cookie HttpOnly de conta e revogação atômica da visita; `409` antes da verificação. Com `superseded_by`, repete o pedido de junção com o corpo LEGADO, sem `browser_completed` (TASK-107). |
 
 `POST /patient-access/pending/verify-otp` continua compatível para clientes antigos: verifica e faz
 a mesma troca atômica em uma chamada. Uma falha depois da verificação pode ser retomada porque uma

@@ -288,7 +288,8 @@ async def verify_pending_otp_internal(
     secretarIA to fold the visit's conversation into the account's (TASK-107). It is asked
     here, not only at `/pending/complete`, so the merge does not depend on the browser
     staying open; the Portal keeps polling `merge` on `/pending/status` until it is done.
-    Fire and forget like the old leg: a failure is only a log line. The idempotent retry
+    Fire and forget like the old leg, but tried up to 3 times (now, +2 s, +8 s), and
+    re-sent hourly by `visit_merge_reconcile` while the visit stays unswitched. The idempotent retry
     below returns before this, so it never asks twice.
     """
     pending = await patient_access.find_pending_identity(
@@ -308,7 +309,7 @@ async def verify_pending_otp_internal(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid_or_expired_code")
     if pending.superseded_by is not None and pending.superseded_by != pending.patient_id:
         background_tasks.add_task(
-            message_switchboard.merge_visit,
+            message_switchboard.merge_visit_early,
             tenant_id=pending.tenant_id,
             visit_ref=str(pending.patient_id),
             into_ref=str(pending.superseded_by),

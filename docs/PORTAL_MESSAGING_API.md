@@ -1247,8 +1247,12 @@ e-mail address, a cookie, or a JWT from this channel.
   for a well-formed caller.
 - **2026-12-01** — TASK-107 (visita fundida, **seção final "Visita fundida na conta"**): `GET /patient-access/pending/status`
   ganha o campo aditivo `merge` (`waiting | merging | merged | null`; `state` intacto); `verify` interno passa a pedir a
-  junção (`visits/merge`) já na verificação; `complete` repete o pedido com `browser_completed: true`; nova consulta
+  junção (`visits/merge`) já na verificação; nova consulta
   síncrona à secretarIA `POST /internal/brain-message/visits/merge-state` (3 s, uma tentativa, nunca levanta). Sem migração.
+- **2026-12-01** — TASK-107 B2 (revisão do Codex, H-08/M-08): o corpo do pedido de junção **inverteu**: a verificação interna manda
+  `"browser_completed": false` explícito e o `complete` manda o corpo LEGADO (sem a chave); o pedido da verificação é tentado
+  até 3 vezes (0/+2/+8 s; 404/405/422 não repetem) e reenviado a cada hora por `visit_merge_reconcile` para visitas verificadas,
+  com `superseded_by`, ainda não trocadas e não expiradas (lote 50). Sem migração, sem rota nova.
 
 ## Typing — o contrato de digitação, qualquer produto
 
@@ -1312,14 +1316,18 @@ e não há nada a juntar.
 1. **O pedido sai na verificação, não só no `complete`.** Na primeira verificação bem-sucedida
    (`POST /internal/brain-message/pending-otp/verify`; o retorno idempotente de visita já
    verificada não repete), o brain-api chama em background
-   `POST {secretarIA}/internal/brain-message/visits/merge` com `tenant_id`, `visit_external_id` e
-   `into_external_id`. Assim a junção não depende de o navegador continuar aberto.
+   `POST {secretarIA}/internal/brain-message/visits/merge` com `tenant_id`, `visit_external_id`,
+   `into_external_id` e **`"browser_completed": false` explícito** (pedido antecipado: o navegador
+   ainda não trocou). Assim a junção não depende de o navegador continuar aberto.
 2. **A secretarIA junta quando a visita está quieta** (sem Pix nem pergunta em andamento) e o
-   Portal continua como visita até lá. `POST /patient-access/pending/complete` repete o pedido com
-   `"browser_completed": true` no corpo (nas demais chamadas a chave não existe), avisando que a aba
-   já trocou para a conversa da conta. O corpo de resposta do `complete` não mudou: `clinics`
-   traz todas as clínicas da conta, cada uma com `access_token`, `tenant_id`, `patient_ref`,
-   `expires_in`; o nível de cima é a clínica do `complete`.
+   Portal continua como visita até lá. `POST /patient-access/pending/complete` repete o pedido com o
+   corpo **LEGADO, exatamente o de antes da TASK-107 (sem a chave `browser_completed`)**: é o que
+   o brain-api antigo sempre mandou depois do `complete`, e a secretarIA nova lê a AUSÊNCIA da chave
+   como "o navegador já trocou". (O contrário, `true` explícito no complete, quebraria a convivência
+   de versões durante o deploy: H-08.) Uma secretarIA antiga recusa o corpo antecipado com 422 e
+   nada acontece, que é a degradação desejada. O corpo de resposta do `complete` não mudou:
+   `clinics` traz todas as clínicas da conta, cada uma com `access_token`, `tenant_id`,
+   `patient_ref`, `expires_in`; o nível de cima é a clínica do `complete`.
 3. **`GET /patient-access/pending/status` ganha `merge`** (campo aditivo; `state` não muda e não
    ganha valores): `"waiting" | "merging" | "merged" | null`. Só é calculado com `state == "verified"`
    e `superseded_by` diferente do handle; nos demais casos é `null` e não há chamada à secretarIA.
@@ -1330,8 +1338,17 @@ e não há nada a juntar.
    `merged` passam; `none` ou valor desconhecido, config ausente e 404/405/422 (secretarIA antiga,
    sem a rota) viram `null` (o Portal completa como antes); erro de rede, timeout, 5xx e qualquer
    outro status viram `"waiting"` (não decide nada; o próximo poll pergunta de novo).
-4. Falha do pedido de junção continua sendo só log (fail-soft). Nenhum identificador nem e-mail vai
-   para o log desta perna.
+4. **O pedido antecipado não se perde em silêncio (M-08).** Na tarefa de fundo da verificação ele é
+   tentado até 3 vezes (na hora, +2 s, +8 s) em erro de rede, timeout, 5xx ou qualquer resposta
+   diferente de 202; 404/405/422 (secretarIA antiga) e configuração ausente não são repetidos.
+   Falhas continuam sem quebrar a resposta da verificação. Como rede de segurança, a rotina horária
+   de manutenção do processo da API (`services/portal/patient_access.py::otp_expiry_loop`, sempre
+   ligada) chama `services/portal/visit_merge_reconcile.py::reconcile_early_merge_requests`: reenvia
+   o pedido antecipado de cada visita verificada, com `superseded_by` diferente do handle, ainda
+   não trocada (`revoked_at` nulo), não expirada e verificada há mais de 5 min, mais antigas
+   primeiro, no máximo 50 por rodada, parando após 3 falhas seguidas. O pedido é idempotente na
+   secretarIA (uma linha por clínica e visita). Não depende de `VISIT_RETENTION_ENABLED`.
+5. Nenhum identificador nem e-mail vai para o log desta perna (só clínica, tentativa, contagens).
 
 Estado, validação e ordem de deploy em `secretarIA/docs/CHECKPOINT_portal_visita_fundida.md`.
 Ordem de deploy da TASK-107: secretarIA (rota `merge-state` + fila) antes do brain-api; o brain-api

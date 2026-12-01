@@ -2200,8 +2200,8 @@ async def complete_pending(
             tenant_id=tenant_id,
             visit_ref=visit_ref,
             into_ref=into_ref,
-            # The tab has switched to the account's conversation for good (TASK-107).
-            browser_completed=True,
+            # The LEGACY body (no `browser_completed`): the tab has switched for good.
+            early=False,
         )
     return await _account_body(
         session,

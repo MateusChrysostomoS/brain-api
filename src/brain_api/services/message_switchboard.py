@@ -25,6 +25,7 @@ never be spelled the same as "the service is down" (502/503), or a support call 
 missing tab becomes unanswerable.
 """
 
+import asyncio
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
 from dataclasses import dataclass
@@ -501,11 +502,15 @@ _MERGE_PATH = "/internal/brain-message/visits/merge"
 MERGE_QUEUED = "queued"
 MERGE_UNCONFIGURED = "unconfigured"
 MERGE_FAILED = "failed"
+# 404/405/422: a secretarIA that does not know the route or the early body (an OLD one,
+# during the rollout). Retrying cannot help, so it is told apart from `MERGE_FAILED`.
+MERGE_REFUSED = "refused"
+_MERGE_REFUSALS = frozenset({404, 405, 422})
+# Seconds to wait BEFORE each attempt of `merge_visit_early`: now, +2 s, +8 s later.
+_MERGE_RETRY_DELAYS: tuple[float, ...] = (0, 2, 8)
 
 
-async def merge_visit(
-    *, tenant_id: UUID, visit_ref: str, into_ref: str, browser_completed: bool = False
-) -> str:
+async def merge_visit(*, tenant_id: UUID, visit_ref: str, into_ref: str, early: bool) -> str:
     """Ask secretarIA to fold a visit's conversation into the account's — FIRE AND FORGET.
 
     Same contract as `open_conversation`: it never raises, because it runs after a response
@@ -513,11 +518,17 @@ async def merge_visit(
     the route yet answers 404 — the visit's chat is then simply left orphaned, exactly
     today's behaviour. Handles are ids, never logged.
 
-    Since TASK-107 it is requested already when the code is VERIFIED (so the merge does not
-    depend on the browser staying open) and once more by `POST /pending/complete` with
-    `browser_completed=True`: the body then carries `"browser_completed": true`, telling
-    secretarIA the tab has already switched to the account's conversation. Without the flag
-    the body is exactly what it always was.
+    Since TASK-107 it is asked at two moments, and `early` — which has NO default, so a
+    caller cannot forget to choose — says which one, because the BODY differs (H-08):
+
+    - `early=False`, from `POST /pending/complete`: the LEGACY body, exactly as before
+      TASK-107, with no `browser_completed` key. It is what an old brain-api has always
+      sent after the complete, so a new secretarIA reads its absence as "the browser
+      already switched".
+    - `early=True`, from the internal code verification: the same body plus an explicit
+      `"browser_completed": false` (the browser has NOT switched yet; the merge may only
+      run when the visit is quiet). An old secretarIA refuses it with 422 and nothing
+      happens, which is the wanted degradation.
     """
     try:
         base, headers = _upstream(PRODUCT_SECRETARIA)
@@ -529,8 +540,8 @@ async def merge_visit(
         "visit_external_id": visit_ref,
         "into_external_id": into_ref,
     }
-    if browser_completed:
-        body["browser_completed"] = True
+    if early:
+        body["browser_completed"] = False
     try:
         async with httpx.AsyncClient(
             base_url=base, timeout=get_settings().SECRETARIA_TIMEOUT_SECONDS
@@ -549,7 +560,35 @@ async def merge_visit(
     logger.warning(
         "brain_message_merge_refused", tenant_id=str(tenant_id), upstream_status=resp.status_code
     )
-    return MERGE_FAILED
+    return MERGE_REFUSED if resp.status_code in _MERGE_REFUSALS else MERGE_FAILED
+
+
+async def merge_visit_early(*, tenant_id: UUID, visit_ref: str, into_ref: str) -> str:
+    """The early merge request, tried up to 3 times (now, +2 s, +8 s) — FIRE AND FORGET.
+
+    Runs as a background task after the code verification, where one lost POST would leave
+    no durable request on secretarIA's side (TASK-107, M-08). Retried on a network error,
+    timeout, 5xx or any answer that is not 202; NOT on 404/405/422 (an old secretarIA) nor
+    when the mesh is unset. Never raises. The hourly reconciliation
+    (`services/portal/visit_merge_reconcile.py`) is the net under whatever this misses.
+    Logs carry the clinic and the attempt number, never a handle.
+    """
+    result = MERGE_FAILED
+    for attempt, delay in enumerate(_MERGE_RETRY_DELAYS, start=1):
+        if delay:
+            await asyncio.sleep(delay)
+        result = await merge_visit(
+            tenant_id=tenant_id, visit_ref=visit_ref, into_ref=into_ref, early=True
+        )
+        if result != MERGE_FAILED:
+            return result
+        logger.warning(
+            "brain_message_merge_early_attempt_failed",
+            tenant_id=str(tenant_id),
+            attempt=attempt,
+            attempts=len(_MERGE_RETRY_DELAYS),
+        )
+    return result
 
 
 _MERGE_STATE_PATH = "/internal/brain-message/visits/merge-state"

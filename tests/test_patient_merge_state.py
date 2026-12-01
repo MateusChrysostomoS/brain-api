@@ -89,6 +89,8 @@ def _mesh(monkeypatch, *, state=None, merge=None, events=None):
         answer = answers[str(url)]
         if str(url) == _MERGE and merge_queue is not None:
             answer = merge_queue.pop(0) if len(merge_queue) > 1 else merge_queue[0]
+        if str(url) == _MERGE and callable(merge):
+            answer = merge(json)  # per-request behaviour, keyed on the body
         if str(url) == _OPEN:
             return answer
         calls.append(
@@ -659,7 +661,7 @@ async def test_reconciliation_skips_unverified_visits(pclient, monkeypatch):
 async def test_reconciliation_is_bounded_and_sends_the_oldest_first(pclient, monkeypatch):
     client, sessionmaker, seed = pclient
     calls = _mesh(monkeypatch)
-    monkeypatch.setattr(visit_merge_reconcile, "_BATCH_SIZE", 2)
+    monkeypatch.setattr(visit_merge_reconcile, "_MAX_PER_PASS", 2)
     oldest = await _verified_row(sessionmaker, seed.both, verified_ago=timedelta(hours=5))
     older = await _verified_row(sessionmaker, seed.both, verified_ago=timedelta(hours=3))
     await _verified_row(sessionmaker, seed.both, verified_ago=timedelta(hours=1))
@@ -681,11 +683,11 @@ async def test_reconciliation_serves_each_clinic_its_own_pair(pclient, monkeypat
 async def test_reconciliation_survives_a_secretaria_that_is_down(pclient, monkeypatch):
     client, sessionmaker, seed = pclient
     calls = _mesh(monkeypatch, merge=httpx.ConnectError("down"))
-    for _ in range(5):
+    for _ in range(12):
         await _verified_row(sessionmaker, seed.both)
-    # Never raises, and stops after a few failures in a row instead of hammering the same hole.
+    # Never raises, and stops after 10 failures in a row instead of hammering the same hole.
     assert await reconcile_merge_requests(sessionmaker) == 0
-    assert len(_only(calls, _MERGE)) == 3
+    assert len(_only(calls, _MERGE)) == 10
 
 
 async def test_reconciliation_logs_counts_only(pclient, monkeypatch):

@@ -1249,6 +1249,7 @@ e-mail address, a cookie, or a JWT from this channel.
   ganha o campo aditivo `merge` (`waiting | merging | merged | null`; `state` intacto); `verify` interno passa a pedir a
   junção (`visits/merge`) já na verificação; nova consulta
   síncrona à secretarIA `POST /internal/brain-message/visits/merge-state` (3 s, uma tentativa, nunca levanta). Sem migração.
+- **2026-12-01** — TASK-107 B4 (revisão do Codex, rodada 3, M-21/M-22): `/pending/verify-otp` (rota pública legada) não carimba `completed_at` e continua sem junção; a reconciliação dá uma tentativa por candidata e percorre todas as elegíveis em páginas (teto 500), parando só após 10 falhas seguidas. Sem migração nova.
 - **2026-12-01** — TASK-107 B3 (revisão do Codex, rodada 2, H-12/M-15): migração aditiva `0041_pending_merge_acks` (`merge_early_acked_at`, `merge_switched_acked_at`, `completed_at` em `message_pending_sessions`); o pedido pós-`complete` ganha as mesmas 3 tentativas; os dois pedidos registram o aceite (202); a reconciliação horária reenvia o que ficou sem aceite (antecipado para visita não trocada, corpo LEGADO para visita trocada pelo `complete`) e deixa de repetir o já aceito. **Deploy: migração `0041` antes do brain-api.**
 - **2026-12-01** — TASK-107 B2 (revisão do Codex, H-08/M-08): o corpo do pedido de junção **inverteu**: a verificação interna manda
   `"browser_completed": false` explícito e o `complete` manda o corpo LEGADO (sem a chave); o pedido da verificação é tentado
@@ -1345,8 +1346,10 @@ e não há nada a juntar.
    (secretarIA antiga) e configuração ausente não são repetidos. Falhas não quebram a resposta.
    **O aceite fica registrado** em `message_pending_sessions` (migração aditiva
    `0041_pending_merge_acks`): `merge_early_acked_at` (202 do pedido antecipado),
-   `merge_switched_acked_at` (202 do pedido do `complete`) e `completed_at` (o `complete` que
-   transformou a visita em login; carimbado no mesmo UPDATE que revoga a visita). `revoked_at`
+   `merge_switched_acked_at` (202 do pedido do `complete`) e `completed_at` (o `POST /pending/complete`
+   que transformou a visita em login; carimbado no mesmo UPDATE que revoga a visita). A rota pública
+   legada `/pending/verify-otp` usa a mesma troca mas NÃO carimba `completed_at` (nem pede junção, como
+   antes da TASK-107): `complete_pending_identity(..., owes_merge_request=)` não tem default. `revoked_at`
    sozinho não diz "trocada": o logout de uma visita verificada e não trocada também o preenche.
    A rotina horária de manutenção do processo da API (`services/portal/patient_access.py::
    otp_expiry_loop`, sempre ligada) chama `services/portal/visit_merge_reconcile.py::
@@ -1354,9 +1357,11 @@ e não há nada a juntar.
    diferente do handle, reenvia (a) o pedido ANTECIPADO das ainda não trocadas (`revoked_at`
    nulo), não expiradas, verificadas há mais de 5 min e sem `merge_early_acked_at`; e (b) o corpo
    LEGADO das já trocadas (`completed_at` preenchido, há mais de 5 min) sem
-   `merge_switched_acked_at`, mesmo expiradas. Visita aceita sai da seleção, então o lote (50, mais
-   antigas primeiro) avança; a rodada para após 3 falhas seguidas (404/405/422 não contam como
-   falha, mas ficam sem aceite). O pedido é idempotente na secretarIA (uma linha por clínica e
+   `merge_switched_acked_at`, mesmo expiradas. Visita aceita sai da seleção. Cada rodada dá UMA tentativa a cada
+   candidata e percorre TODAS as elegíveis, mais antigas primeiro, em páginas de 50 (teto de 500 por
+   rodada), sem parar nas primeiras falhas: poucas visitas que falham sempre não seguram as outras
+   (M-21). Só para com 10 falhas SEGUIDAS ou configuração ausente (404/405/422 não contam como falha,
+   mas ficam sem aceite). O pedido é idempotente na secretarIA (uma linha por clínica e
    visita). Não depende de `VISIT_RETENTION_ENABLED`.
 5. Nenhum identificador nem e-mail vai para o log desta perna (só clínica, tentativa, contagens).
 

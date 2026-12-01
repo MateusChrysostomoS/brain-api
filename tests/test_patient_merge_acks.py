@@ -257,17 +257,30 @@ async def test_each_kind_of_visit_gets_its_own_body_in_one_pass(pclient, monkeyp
     assert "browser_completed" not in bodies[both[0]]
 
 
-async def test_rounds_over_more_candidates_than_the_batch_serve_them_all(pclient, monkeypatch):
+async def test_one_pass_walks_every_candidate_page_by_page(pclient, monkeypatch):
     client, sessionmaker, seed = pclient
     calls = _mesh(monkeypatch)
-    monkeypatch.setattr(visit_merge_reconcile, "_BATCH_SIZE", 2)
+    monkeypatch.setattr(visit_merge_reconcile, "_PAGE_SIZE", 2)
     refs = [
         (await _verified_row(sessionmaker, seed.both, verified_ago=timedelta(hours=h)))[0]
         for h in (5, 4, 3, 2, 1)
     ]
-    assert [await _pass(sessionmaker) for _ in range(4)] == [2, 2, 1, 0]
+    assert [await _pass(sessionmaker) for _ in range(2)] == [5, 0]
     sent = [m["json"]["visit_external_id"] for m in _only(calls, _MERGE)]
     assert sent == refs  # oldest first, each exactly once
+
+
+async def test_a_pass_has_a_safety_cap_and_the_next_one_goes_on(pclient, monkeypatch):
+    client, sessionmaker, seed = pclient
+    calls = _mesh(monkeypatch)
+    monkeypatch.setattr(visit_merge_reconcile, "_PAGE_SIZE", 2)
+    monkeypatch.setattr(visit_merge_reconcile, "_MAX_PER_PASS", 4)
+    refs = [
+        (await _verified_row(sessionmaker, seed.both, verified_ago=timedelta(hours=h)))[0]
+        for h in (6, 5, 4, 3, 2)
+    ]
+    assert [await _pass(sessionmaker) for _ in range(3)] == [4, 1, 0]
+    assert [m["json"]["visit_external_id"] for m in _only(calls, _MERGE)] == refs
 
 
 async def test_a_refusing_secretaria_does_not_stall_the_pass(pclient, monkeypatch):
@@ -291,3 +304,128 @@ async def test_reconciliation_records_the_ack_of_what_it_sent(pclient, monkeypat
     assert (await _row(sessionmaker, waiting[0])).merge_switched_acked_at is None
     assert (await _row(sessionmaker, switched[0])).merge_switched_acked_at is not None
     assert (await _row(sessionmaker, switched[0])).merge_early_acked_at is None
+
+
+# --- 4) M-21: a few visits that always fail do not hold the others back --------------------
+
+
+async def test_visits_that_always_fail_do_not_hold_the_healthy_ones_back(pclient, monkeypatch):
+    client, sessionmaker, seed = pclient
+    monkeypatch.setattr(visit_merge_reconcile, "_PAGE_SIZE", 2)
+    stuck = [
+        (await _verified_row(sessionmaker, seed.both, verified_ago=timedelta(hours=h)))[0]
+        for h in (9, 8, 7)
+    ]
+    healthy = [
+        (await _verified_row(sessionmaker, seed.both, verified_ago=timedelta(hours=h)))[0]
+        for h in (6, 5, 4, 3)
+    ]
+    calls = _mesh(
+        monkeypatch,
+        merge=lambda body: (
+            _Reply(500, None)
+            if body["visit_external_id"] in stuck
+            else _Reply(202, {"status": "queued"})
+        ),
+    )
+
+    assert await _pass(sessionmaker) == 4  # every healthy one, in the FIRST pass
+    for ref in healthy:
+        assert (await _row(sessionmaker, ref)).merge_early_acked_at is not None
+    for ref in stuck:
+        assert (await _row(sessionmaker, ref)).merge_early_acked_at is None
+
+    # And in every pass after: the stuck ones get ONE try each, the healthy are not re-sent.
+    before = len(_only(calls, _MERGE))
+    assert await _pass(sessionmaker) == 0
+    again = [m["json"]["visit_external_id"] for m in _only(calls, _MERGE)[before:]]
+    assert again == stuck
+
+
+async def test_each_candidate_gets_one_try_per_pass_not_three(pclient, monkeypatch):
+    client, sessionmaker, seed = pclient
+    calls = _mesh(monkeypatch, merge=_Reply(500, None))
+    for _ in range(3):
+        await _verified_row(sessionmaker, seed.both)
+    assert await _pass(sessionmaker) == 0
+    assert len(_only(calls, _MERGE)) == 3
+
+
+async def test_a_pass_stops_after_ten_failures_in_a_row(pclient, monkeypatch):
+    client, sessionmaker, seed = pclient
+    calls = _mesh(monkeypatch, merge=_Reply(503, None))
+    for _ in range(14):
+        await _verified_row(sessionmaker, seed.both)
+    assert await _pass(sessionmaker) == 0
+    assert len(_only(calls, _MERGE)) == 10
+
+
+async def test_a_success_resets_the_run_of_failures(pclient, monkeypatch):
+    client, sessionmaker, seed = pclient
+    monkeypatch.setattr(visit_merge_reconcile, "_PAGE_SIZE", 5)
+    refs = [
+        (await _verified_row(sessionmaker, seed.both, verified_ago=timedelta(minutes=600 - i)))[0]
+        for i in range(19)
+    ]
+    calls = _mesh(
+        monkeypatch,
+        merge=lambda body: (
+            _Reply(202, {"status": "queued"})
+            if body["visit_external_id"] == refs[9]
+            else _Reply(500, None)
+        ),
+    )
+    # 9 failures, 1 success, 9 failures: never 10 in a row, so all 19 are tried.
+    assert await _pass(sessionmaker) == 1
+    assert len(_only(calls, _MERGE)) == 19
+
+
+async def test_an_unset_mesh_ends_the_pass_at_once(pclient, monkeypatch):
+    from brain_api.config import get_settings
+
+    client, sessionmaker, seed = pclient
+    calls = _mesh(monkeypatch)
+    for _ in range(3):
+        await _verified_row(sessionmaker, seed.both)
+    monkeypatch.setattr(get_settings(), "SECRETARIA_API_KEY", "")
+    assert await _pass(sessionmaker) == 0
+    assert _only(calls, _MERGE) == []
+
+
+# --- 5) M-22: the old public route has no merge, as in production ---------------------------
+
+
+async def test_the_public_verify_otp_route_is_never_a_switched_visit(pclient, monkeypatch):
+    from brain_api.services import secretaria_provisioning
+    from tests.test_patient_access import PATIENT_EMAIL, _seed_identity
+    from tests.test_patient_pending_session import _claim, _open, _prove
+
+    async def queued(to, template, variables):
+        return True
+
+    monkeypatch.setattr(secretaria_provisioning, "send_notification_email", queued)
+    client, sessionmaker, seed = pclient
+    calls = _mesh(monkeypatch)
+    await _seed_identity(sessionmaker, seed.both, PATIENT_EMAIL)  # the twin
+    opened = (await _open(client, sessionmaker, seed.both)).json()
+    handle = opened["patient_ref"]
+    await _claim(client, monkeypatch, seed.both, handle)
+
+    done = await _prove(client, sessionmaker, opened["pending_token"])
+    assert done.status_code == 200, done.text
+
+    row = await _row(sessionmaker, handle)
+    assert row.superseded_by is not None and row.revoked_at is not None
+    assert row.completed_at is None, "only POST /pending/complete asks for the merge"
+    assert await _pass(sessionmaker) == 0
+    assert _only(calls, _MERGE) == []
+
+
+async def test_the_complete_route_still_stamps_completed_at(pclient, monkeypatch):
+    client, sessionmaker, seed = pclient
+    _mesh(monkeypatch)
+    handle, _, headers = await _verified_visit(client, sessionmaker, seed, monkeypatch, twin=True)
+    assert (
+        await client.post("/patient-access/pending/complete", headers=headers)
+    ).status_code == 200
+    assert (await _row(sessionmaker, handle)).completed_at is not None

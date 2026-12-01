@@ -2191,7 +2191,9 @@ async def complete_pending(
     pending_id = pending.id
     # The background task outlives this request's session: it gets its own.
     ack_factory = visit_merge_reconcile.factory_of(session)
-    completed = await patient_access.complete_pending_identity(session, pending)
+    completed = await patient_access.complete_pending_identity(
+        session, pending, owes_merge_request=True
+    )
     if completed is None:
         raise HTTPException(status.HTTP_409_CONFLICT, "pending_verification_incomplete")
     account, canonical, raw_session, session_id = completed
@@ -2329,7 +2331,10 @@ async def verify_pending_otp(
     if pending.verified_at is None and verified is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, _OTP_INVALID)
 
-    completed = await patient_access.complete_pending_identity(session, pending)
+    # The legacy public route: it has never asked for a merge and must not start (M-22).
+    completed = await patient_access.complete_pending_identity(
+        session, pending, owes_merge_request=False
+    )
     if completed is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, _OTP_INVALID)
     account, canonical, raw_session, session_id = completed

@@ -23,12 +23,16 @@ and cannot carry a safety net). It selects verified visits replaced by another i
       set), switched at least `_MIN_AGE` ago, without `merge_switched_acked_at` -> the legacy
       body. It does not depend on the visit being unexpired: the browser is already gone.
 
-A visit that was accepted leaves the selection, so the bounded batch advances (M-15). The request
-is idempotent on secretarIA's side (one row per clinic and visit). A pass is oldest first and
-bounded, and stops after a few failures in a row instead of hammering a secretarIA that is down.
-A 404/405/422 (an old secretarIA) says nothing about the next visit: it is not counted as a
-failure -- but it stays unacknowledged, so a long rollout against an old secretarIA keeps those
-visits in the selection until they leave the 48 h window.
+A visit that was accepted leaves the selection (M-15). The request is idempotent on secretarIA's
+side (one row per clinic and visit).
+
+A pass gives each candidate ONE try (the pass itself is the retry, an hour later) and walks ALL
+the eligible ones, oldest first, in keyset pages of `_PAGE_SIZE` up to `_MAX_PER_PASS`, so a
+few visits that always fail (M-21) cannot hold the healthy ones behind them: failures are not
+remembered, the cursor just moves on. It stops early only after `_MAX_CONSECUTIVE_FAILURES`
+failures IN A ROW (secretarIA is down) or an unset mesh. A 404/405/422 (an old secretarIA)
+shows secretarIA is reachable: it is not a failure and breaks the run -- but it stays
+unacknowledged, so those visits are tried again each pass until they leave the 48 h window.
 
 The log is counts only: never a handle, never an address.
 """
@@ -45,14 +49,15 @@ from brain_api.services import message_switchboard
 
 logger = get_logger(__name__)
 
-# Visits asked per pass.
-_BATCH_SIZE = 50
+# Rows read per query (a keyset page), and the safety cap of visits tried in one pass.
+_PAGE_SIZE = 50
+_MAX_PER_PASS = 500
 # A request younger than this is left to the one already on its way (and its retries).
 _MIN_AGE = timedelta(minutes=5)
 # Visits verified longer ago than this are let go.
 _WINDOW = timedelta(hours=48)
-# A pass stops after this many failed requests in a row.
-_MAX_CONSECUTIVE_FAILURES = 3
+# A pass stops after this many failed requests IN A ROW (secretarIA is down).
+_MAX_CONSECUTIVE_FAILURES = 10
 
 
 def factory_of(session: AsyncSession) -> async_sessionmaker[AsyncSession]:
@@ -132,58 +137,97 @@ def _unacknowledged(now: datetime):
     return and_(*verified, or_(waiting, switched))
 
 
+async def _next_page(
+    session_factory: async_sessionmaker[AsyncSession],
+    now: datetime,
+    after: tuple[datetime, UUID] | None,
+    limit: int,
+):
+    """The next `limit` unacknowledged visits after the keyset cursor `(verified_at, id)`."""
+    query = select(
+        MessagePendingSession.id,
+        MessagePendingSession.tenant_id,
+        MessagePendingSession.patient_id,
+        MessagePendingSession.superseded_by,
+        MessagePendingSession.completed_at.is_not(None),
+        MessagePendingSession.verified_at,
+    ).where(_unacknowledged(now))
+    if after is not None:
+        verified_at, row_id = after
+        query = query.where(
+            or_(
+                MessagePendingSession.verified_at > verified_at,
+                and_(
+                    MessagePendingSession.verified_at == verified_at,
+                    MessagePendingSession.id > row_id,
+                ),
+            )
+        )
+    async with session_factory() as session:
+        return (
+            await session.execute(
+                query.order_by(MessagePendingSession.verified_at, MessagePendingSession.id).limit(
+                    limit
+                )
+            )
+        ).all()
+
+
 async def reconcile_merge_requests(
     session_factory: async_sessionmaker[AsyncSession], *, now: datetime | None = None
 ) -> int:
-    """One bounded pass. Returns how many requests secretarIA accepted. Never raises."""
-    current = now or datetime.now(UTC)
-    try:
-        async with session_factory() as session:
-            rows = (
-                await session.execute(
-                    select(
-                        MessagePendingSession.id,
-                        MessagePendingSession.tenant_id,
-                        MessagePendingSession.patient_id,
-                        MessagePendingSession.superseded_by,
-                        MessagePendingSession.completed_at.is_not(None),
-                    )
-                    .where(_unacknowledged(current))
-                    .order_by(MessagePendingSession.verified_at)
-                    .limit(_BATCH_SIZE)
-                )
-            ).all()
-    except Exception as exc:  # noqa: BLE001 - a transient DB failure retries next pass
-        logger.warning("visit_merge_reconcile_failed", error_type=type(exc).__name__)
-        return 0
+    """One pass over every eligible visit. Returns how many requests secretarIA accepted.
 
-    accepted = failed = refused = 0
+    One try per candidate, all of them (keyset pages, at most `_MAX_PER_PASS`), oldest first;
+    it ends early only on `_MAX_CONSECUTIVE_FAILURES` failures in a row or an unset mesh.
+    Never raises.
+    """
+    current = now or datetime.now(UTC)
+    accepted = failed = refused = tried = 0
     failures_in_a_row = 0
-    for pending_id, tenant_id, visit_id, into_id, switched in rows:
-        # One try per visit here: the pass itself is the retry.
-        result = await message_switchboard.merge_visit(
-            tenant_id=tenant_id,
-            visit_ref=str(visit_id),
-            into_ref=str(into_id),
-            early=not switched,
-        )
-        if result == message_switchboard.MERGE_QUEUED:
-            accepted += 1
-            failures_in_a_row = 0
-            await _record(session_factory, pending_id, early=not switched)
-        elif result == message_switchboard.MERGE_REFUSED:
-            refused += 1
-        else:
-            failed += 1
-            failures_in_a_row += 1
-            if (
-                result == message_switchboard.MERGE_UNCONFIGURED
-                or failures_in_a_row >= _MAX_CONSECUTIVE_FAILURES
-            ):
-                break
+    after: tuple[datetime, UUID] | None = None
+    stop = False
+    while not stop and tried < _MAX_PER_PASS:
+        try:
+            rows = await _next_page(
+                session_factory, current, after, min(_PAGE_SIZE, _MAX_PER_PASS - tried)
+            )
+        except Exception as exc:  # noqa: BLE001 - a transient DB failure retries next pass
+            logger.warning("visit_merge_reconcile_failed", error_type=type(exc).__name__)
+            break
+        if not rows:
+            break
+        for pending_id, tenant_id, visit_id, into_id, switched, verified_at in rows:
+            after = (verified_at, pending_id)
+            tried += 1
+            # One try per visit here: the next pass, an hour later, is the retry.
+            result = await message_switchboard.merge_visit(
+                tenant_id=tenant_id,
+                visit_ref=str(visit_id),
+                into_ref=str(into_id),
+                early=not switched,
+            )
+            if result == message_switchboard.MERGE_QUEUED:
+                accepted += 1
+                failures_in_a_row = 0
+                await _record(session_factory, pending_id, early=not switched)
+            elif result == message_switchboard.MERGE_REFUSED:
+                refused += 1  # secretarIA answered: it is reachable, just not for this route
+                failures_in_a_row = 0
+            else:
+                failed += 1
+                failures_in_a_row += 1
+                if (
+                    result == message_switchboard.MERGE_UNCONFIGURED
+                    or failures_in_a_row >= _MAX_CONSECUTIVE_FAILURES
+                ):
+                    stop = True
+                    break
+        if len(rows) < _PAGE_SIZE:
+            break
     logger.info(
         "visit_merge_reconcile_round",
-        candidates=len(rows),
+        candidates=tried,
         accepted=accepted,
         failed=failed,
         refused=refused,

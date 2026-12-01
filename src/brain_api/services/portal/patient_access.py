@@ -1249,13 +1249,19 @@ async def verify_pending_identity(
 
 
 async def complete_pending_identity(
-    session: AsyncSession, pending: MessagePendingSession
+    session: AsyncSession, pending: MessagePendingSession, *, owes_merge_request: bool
 ) -> tuple[MessagePatientAccount, MessagePatient, str, UUID] | None:
     """Atomically exchange a verified visit for the browser's revocable account session.
 
     The conditional revoke is the one-time claim. The login row and revoke commit together,
     so a failed issuance leaves the pending bearer usable and concurrent completions cannot
     mint two live browser sessions from one visit.
+
+    `owes_merge_request` has no default, so each caller must choose (TASK-107, M-22): the
+    flow that asks secretarIA for the merge (`POST /pending/complete`) passes True and the
+    visit is stamped `completed_at`, which is what the reconciliation re-sends for. The
+    legacy public `/pending/verify-otp` shares this exchange but has never asked for a
+    merge, and must not gain one: it passes False and leaves `completed_at` NULL.
     """
     now = datetime.now(UTC)
     if not _pending_is_accessible(pending, now) or pending.verified_at is None:
@@ -1277,7 +1283,7 @@ async def complete_pending_identity(
         )
         # `completed_at` is how the merge reconciliation tells THIS revocation (a login was
         # issued) from a logout's (TASK-107).
-        .values(revoked_at=now, completed_at=now)
+        .values(revoked_at=now, **({"completed_at": now} if owes_merge_request else {}))
         .execution_options(synchronize_session=False)
     )
     if claimed.rowcount != 1:

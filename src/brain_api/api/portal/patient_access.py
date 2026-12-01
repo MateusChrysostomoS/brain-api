@@ -2133,18 +2133,32 @@ async def open_pending(
 )
 async def pending_status(
     visit: tuple[MessagePatient, MessagePendingSession] = Depends(get_current_pending),
+    session: AsyncSession = Depends(get_session),
 ) -> PendingProgressOut:
-    """The typed state the Portal uses for its composer; no copy matching required."""
+    """The typed state the Portal uses for its composer; no copy matching required.
+
+    A verified visit that a twin identity replaces also reports `merge` (TASK-107), asked of
+    secretarIA live on every poll; every other state costs no upstream call.
+    """
     _, pending = visit
-    if pending.verified_at is not None:
-        state = "verified"
-    elif patient_access.pending_otp_is_active(pending):
-        state = "otp_sent"
-    elif pending.email is not None:
-        state = "pending_claimed"
-    else:
-        state = "pending_unclaimed"
-    return PendingProgressOut(state=state)
+    if pending.verified_at is None:
+        if patient_access.pending_otp_is_active(pending):
+            return PendingProgressOut(state="otp_sent")
+        if pending.email is not None:
+            return PendingProgressOut(state="pending_claimed")
+        return PendingProgressOut(state="pending_unclaimed")
+    if pending.superseded_by is None or pending.superseded_by == pending.patient_id:
+        return PendingProgressOut(state="verified")
+    # Read before releasing the connection, which must not be held through the upstream hop
+    # (the Portal polls this every few seconds).
+    tenant_id = pending.tenant_id
+    visit_ref = str(pending.patient_id)
+    into_ref = str(pending.superseded_by)
+    await session.close()
+    merge = await message_switchboard.merge_state(
+        tenant_id=tenant_id, visit_ref=visit_ref, into_ref=into_ref
+    )
+    return PendingProgressOut(state="verified", merge=merge)
 
 
 @router.post(
@@ -2186,6 +2200,8 @@ async def complete_pending(
             tenant_id=tenant_id,
             visit_ref=visit_ref,
             into_ref=into_ref,
+            # The tab has switched to the account's conversation for good (TASK-107).
+            browser_completed=True,
         )
     return await _account_body(
         session,

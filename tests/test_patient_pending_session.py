@@ -203,7 +203,7 @@ async def test_internal_inline_contract_promotes_only_on_the_browser_leg(
     status_response = await client.get(
         "/patient-access/pending/status", headers=_bearer(token)
     )
-    assert status_response.json() == {"state": "otp_sent"}
+    assert status_response.json() == {"state": "otp_sent", "merge": None}
 
     wrong = await _identity_call(
         client,
@@ -216,7 +216,7 @@ async def test_internal_inline_contract_promotes_only_on_the_browser_leg(
     assert wrong.status_code == 400
     assert (
         await client.get("/patient-access/pending/status", headers=_bearer(token))
-    ).json() == {"state": "otp_sent"}
+    ).json() == {"state": "otp_sent", "merge": None}
 
     # The composer hint is bounded by the real challenge TTL; a historical
     # request must not leave the Portal in code mode for the visit's full day.
@@ -230,7 +230,7 @@ async def test_internal_inline_contract_promotes_only_on_the_browser_leg(
         await session.commit()
     assert (
         await client.get("/patient-access/pending/status", headers=_bearer(token))
-    ).json() == {"state": "pending_claimed"}
+    ).json() == {"state": "pending_claimed", "merge": None}
 
     requested = await _identity_call(
         client, monkeypatch, "pending-otp/request", seed.both, handle
@@ -251,7 +251,7 @@ async def test_internal_inline_contract_promotes_only_on_the_browser_leg(
     assert verified.json() == {"status": "verified", "patient_name": None}
     assert (
         await client.get("/patient-access/pending/status", headers=_bearer(token))
-    ).json() == {"state": "verified"}
+    ).json() == {"state": "verified", "merge": None}
 
     # Still readable until the BROWSER receives its replacement credentials.
     before_exchange = await client.get(
@@ -324,7 +324,7 @@ async def test_the_internal_and_browser_routes_share_the_durable_send_limit(pcli
     assert blocked.status_code == 429
     assert (
         await client.get("/patient-access/pending/status", headers=_bearer(opened["pending_token"]))
-    ).json() == {"state": "pending_claimed"}
+    ).json() == {"state": "pending_claimed", "merge": None}
 
 
 async def test_pending_otp_cancel_drops_the_composer_out_of_code_mode(pclient, monkeypatch):
@@ -353,7 +353,7 @@ async def test_pending_otp_cancel_drops_the_composer_out_of_code_mode(pclient, m
     assert requested.status_code == 200, requested.text
     assert (
         await client.get("/patient-access/pending/status", headers=_bearer(token))
-    ).json() == {"state": "otp_sent"}
+    ).json() == {"state": "otp_sent", "merge": None}
 
     cancelled = await _identity_call(
         client, monkeypatch, "pending-otp/cancel", seed.both, handle
@@ -363,7 +363,7 @@ async def test_pending_otp_cancel_drops_the_composer_out_of_code_mode(pclient, m
     # The composer unlocks (no longer `otp_sent`)...
     assert (
         await client.get("/patient-access/pending/status", headers=_bearer(token))
-    ).json() == {"state": "pending_claimed"}
+    ).json() == {"state": "pending_claimed", "merge": None}
     # ...but the address itself is untouched — a re-claim still overwrites it, not this call.
     async with sessionmaker() as session:
         row = await session.scalar(
@@ -450,7 +450,7 @@ async def test_internal_inline_request_never_promises_an_unqueued_code(
         "/patient-access/pending/status",
         headers=_bearer(opened["pending_token"]),
     )
-    assert progress.json() == {"state": "pending_claimed"}
+    assert progress.json() == {"state": "pending_claimed", "merge": None}
 
 
 async def test_the_handle_is_the_same_id_from_the_first_message_to_the_code(pclient, monkeypatch):

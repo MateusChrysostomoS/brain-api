@@ -503,24 +503,34 @@ MERGE_UNCONFIGURED = "unconfigured"
 MERGE_FAILED = "failed"
 
 
-async def merge_visit(*, tenant_id: UUID, visit_ref: str, into_ref: str) -> str:
-    """Tell secretarIA to throw a merged visit's conversation away — FIRE AND FORGET.
+async def merge_visit(
+    *, tenant_id: UUID, visit_ref: str, into_ref: str, browser_completed: bool = False
+) -> str:
+    """Ask secretarIA to fold a visit's conversation into the account's — FIRE AND FORGET.
 
-    Same contract as `open_conversation`: it never raises, because it runs after the response
-    to `POST /pending/complete` has been written and there is nobody to show an error to. A
-    secretarIA that has not got the route yet answers 404 — the visit's chat is then simply
-    left orphaned, exactly today's behaviour. Handles are ids, never logged.
+    Same contract as `open_conversation`: it never raises, because it runs after a response
+    has been written and there is nobody to show an error to. A secretarIA that has not got
+    the route yet answers 404 — the visit's chat is then simply left orphaned, exactly
+    today's behaviour. Handles are ids, never logged.
+
+    Since TASK-107 it is requested already when the code is VERIFIED (so the merge does not
+    depend on the browser staying open) and once more by `POST /pending/complete` with
+    `browser_completed=True`: the body then carries `"browser_completed": true`, telling
+    secretarIA the tab has already switched to the account's conversation. Without the flag
+    the body is exactly what it always was.
     """
     try:
         base, headers = _upstream(PRODUCT_SECRETARIA)
     except HTTPException:
         logger.warning("brain_message_merge_unconfigured", tenant_id=str(tenant_id))
         return MERGE_UNCONFIGURED
-    body = {
+    body: dict[str, Any] = {
         "tenant_id": str(tenant_id),
         "visit_external_id": visit_ref,
         "into_external_id": into_ref,
     }
+    if browser_completed:
+        body["browser_completed"] = True
     try:
         async with httpx.AsyncClient(
             base_url=base, timeout=get_settings().SECRETARIA_TIMEOUT_SECONDS
@@ -540,6 +550,82 @@ async def merge_visit(*, tenant_id: UUID, visit_ref: str, into_ref: str) -> str:
         "brain_message_merge_refused", tenant_id=str(tenant_id), upstream_status=resp.status_code
     )
     return MERGE_FAILED
+
+
+_MERGE_STATE_PATH = "/internal/brain-message/visits/merge-state"
+MERGE_STATE_WAITING = "waiting"
+MERGE_STATE_MERGING = "merging"
+MERGE_STATE_MERGED = "merged"
+_MERGE_STATES = frozenset({MERGE_STATE_WAITING, MERGE_STATE_MERGING, MERGE_STATE_MERGED})
+# A secretarIA that does not have the route yet (rollout order) answers one of these.
+_MERGE_STATE_NO_ROUTE = frozenset(
+    {
+        status.HTTP_404_NOT_FOUND,
+        status.HTTP_405_METHOD_NOT_ALLOWED,
+        422,  # the constant's name changed across Starlette versions; the number did not
+    }
+)
+
+
+async def merge_state(*, tenant_id: UUID, visit_ref: str, into_ref: str) -> str | None:
+    """Where secretarIA's merge of this visit stands — SYNCHRONOUS, one try, never raises.
+
+    Asked on every `/pending/status` poll of a verified visit that a twin identity replaces
+    (TASK-107), so the Portal knows when it may switch. Returns what the status route puts in
+    its `merge` field:
+
+    - `"waiting"` / `"merging"` / `"merged"` -> the same word;
+    - `None` -> "no opinion", the Portal completes as it always did: `{"state": "none"}`, a
+      word this code does not know, an unset mesh, or a secretarIA without the route
+      (404/405/422);
+    - `"waiting"` also for a broken hop (network, timeout, 5xx, any other status): a failure
+      says nothing about the merge, so it must never be read as "done" — the next poll asks
+      again.
+
+    The short timeout is its own setting. Handles are ids and never logged.
+    """
+    try:
+        base, headers = _upstream(PRODUCT_SECRETARIA)
+    except HTTPException:
+        logger.warning("brain_message_merge_state_unconfigured", tenant_id=str(tenant_id))
+        return None
+    body = {
+        "tenant_id": str(tenant_id),
+        "visit_external_id": visit_ref,
+        "into_external_id": into_ref,
+    }
+    try:
+        async with httpx.AsyncClient(
+            base_url=base, timeout=get_settings().SECRETARIA_MERGE_STATE_TIMEOUT_SECONDS
+        ) as client:
+            resp = await client.request("POST", _MERGE_STATE_PATH, headers=headers, json=body)
+    except Exception as exc:  # noqa: BLE001 - "never raises" must hold for EVERY exception
+        logger.warning(
+            "brain_message_merge_state_unreachable",
+            tenant_id=str(tenant_id),
+            error=type(exc).__name__,
+        )
+        return MERGE_STATE_WAITING
+    if resp.status_code in _MERGE_STATE_NO_ROUTE:
+        logger.info(
+            "brain_message_merge_state_no_route",
+            tenant_id=str(tenant_id),
+            upstream_status=resp.status_code,
+        )
+        return None
+    if resp.status_code != status.HTTP_200_OK:
+        logger.warning(
+            "brain_message_merge_state_refused",
+            tenant_id=str(tenant_id),
+            upstream_status=resp.status_code,
+        )
+        return MERGE_STATE_WAITING
+    try:
+        payload = resp.json()
+    except ValueError:
+        payload = None
+    answer = payload.get("state") if isinstance(payload, dict) else None
+    return answer if isinstance(answer, str) and answer in _MERGE_STATES else None
 
 
 _DISCARD_PATH = "/internal/brain-message/visits/discard"

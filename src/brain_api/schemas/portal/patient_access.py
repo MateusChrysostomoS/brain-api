@@ -396,9 +396,17 @@ class PendingProgressOut(BaseModel):
     login challenge requested elsewhere for the same inbox cannot switch this composer into
     code mode. `verified` means the service leg accepted the code and `/pending/complete` is
     now allowed.
+
+    `merge` (TASK-107) is ADDITIVE and only ever set while `state == "verified"` and the
+    clinic already had another identity for the address (the visit's conversation is to be
+    folded into it): `waiting` (secretarIA is holding the merge until the visit is quiet),
+    `merging`, `merged`. `null` is "nothing to wait for" — the Portal may complete. It is a
+    separate field because a new VALUE of `state` would stop the published Portal from
+    completing.
     """
 
     state: Literal["pending_unclaimed", "pending_claimed", "otp_sent", "verified"]
+    merge: Literal["waiting", "merging", "merged"] | None = None
 
 
 class PendingVerifyIn(BaseModel):

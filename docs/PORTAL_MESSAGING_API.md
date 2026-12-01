@@ -1245,6 +1245,10 @@ e-mail address, a cookie, or a JWT from this channel.
   body nested past the recursion limit or a client disconnect mid-body escaped as a 500. Now: nested → 422
   `invalid_options_request` (like any unreadable body), disconnect → 400 as on the text route. No contract change
   for a well-formed caller.
+- **2026-12-01** — TASK-107 (visita fundida, **seção final "Visita fundida na conta"**): `GET /patient-access/pending/status`
+  ganha o campo aditivo `merge` (`waiting | merging | merged | null`; `state` intacto); `verify` interno passa a pedir a
+  junção (`visits/merge`) já na verificação; `complete` repete o pedido com `browser_completed: true`; nova consulta
+  síncrona à secretarIA `POST /internal/brain-message/visits/merge-state` (3 s, uma tentativa, nunca levanta). Sem migração.
 
 ## Typing — o contrato de digitação, qualquer produto
 
@@ -1298,14 +1302,40 @@ Para integrar um produto novo:
 
 Estado local e provas: `docs/CHECKPOINT_digitando_backend.md`. Ordem de deploy autorizado:
 `secretaria_api` + `secretaria-worker` → brain-api. Sem migração.
-# Visita fundida na conta (TASK-034)
+# Visita fundida na conta (TASK-034, redesenhada na TASK-107)
 
-Ao completar uma visita cujo e-mail já tinha identidade na clínica, o brain-api chama
-`POST {secretarIA}/internal/brain-message/visits/merge` em background. O corpo contém
-`tenant_id`, `visit_external_id` e `into_external_id`. A secretarIA descarta a conversa
-da visita e mostra o menu na conversa da conta; primeira visita mantém sua identidade
-e não dispara este aviso. Falha ou rota ausente não interrompe o login.
+Quando o e-mail provado já tinha identidade na clínica (`message_pending_sessions.superseded_by`
+preenchido e diferente do handle da visita), a conversa da visita precisa ser juntada à da conta.
+Se a clínica não tinha identidade para o e-mail, a visita vira a conta no lugar (mesmo `patient_ref`)
+e não há nada a juntar.
+
+1. **O pedido sai na verificação, não só no `complete`.** Na primeira verificação bem-sucedida
+   (`POST /internal/brain-message/pending-otp/verify`; o retorno idempotente de visita já
+   verificada não repete), o brain-api chama em background
+   `POST {secretarIA}/internal/brain-message/visits/merge` com `tenant_id`, `visit_external_id` e
+   `into_external_id`. Assim a junção não depende de o navegador continuar aberto.
+2. **A secretarIA junta quando a visita está quieta** (sem Pix nem pergunta em andamento) e o
+   Portal continua como visita até lá. `POST /patient-access/pending/complete` repete o pedido com
+   `"browser_completed": true` no corpo (nas demais chamadas a chave não existe), avisando que a aba
+   já trocou para a conversa da conta. O corpo de resposta do `complete` não mudou: `clinics`
+   traz todas as clínicas da conta, cada uma com `access_token`, `tenant_id`, `patient_ref`,
+   `expires_in`; o nível de cima é a clínica do `complete`.
+3. **`GET /patient-access/pending/status` ganha `merge`** (campo aditivo; `state` não muda e não
+   ganha valores): `"waiting" | "merging" | "merged" | null`. Só é calculado com `state == "verified"`
+   e `superseded_by` diferente do handle; nos demais casos é `null` e não há chamada à secretarIA.
+   Cada consulta é síncrona: `POST {secretarIA}/internal/brain-message/visits/merge-state` com o
+   mesmo cabeçalho de chave interna e corpo `{tenant_id, visit_external_id, into_external_id}`,
+   uma tentativa, timeout `SECRETARIA_MERGE_STATE_TIMEOUT_SECONDS` (3 s), resposta esperada
+   `200 {"state": "none" | "waiting" | "merging" | "merged"}`. Mapeamento: `waiting`/`merging`/
+   `merged` passam; `none` ou valor desconhecido, config ausente e 404/405/422 (secretarIA antiga,
+   sem a rota) viram `null` (o Portal completa como antes); erro de rede, timeout, 5xx e qualquer
+   outro status viram `"waiting"` (não decide nada; o próximo poll pergunta de novo).
+4. Falha do pedido de junção continua sendo só log (fail-soft). Nenhum identificador nem e-mail vai
+   para o log desta perna.
+
 Estado, validação e ordem de deploy em `secretarIA/docs/CHECKPOINT_portal_visita_fundida.md`.
+Ordem de deploy da TASK-107: secretarIA (rota `merge-state` + fila) antes do brain-api; o brain-api
+novo contra uma secretarIA antiga degrada para `merge: null`.
 
 # Retenção de visitas vazias (TASK-042)
 

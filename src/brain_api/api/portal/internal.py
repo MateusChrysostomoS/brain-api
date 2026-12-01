@@ -12,7 +12,7 @@ logged. During a rotation window `SECRETARIA_API_KEY_PREVIOUS` is also accepted
 (verification only — docs/key-rotation.md).
 """
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from brain_api.api.internal import require_internal_api_key
@@ -35,7 +35,7 @@ from brain_api.schemas.portal.internal import (
     PendingOtpVerifyIn,
     PendingOtpVerifyOut,
 )
-from brain_api.services import mailer
+from brain_api.services import mailer, message_switchboard
 from brain_api.services.portal import patient_access
 
 logger = get_logger(__name__)
@@ -275,6 +275,7 @@ async def cancel_pending_otp_internal(
 )
 async def verify_pending_otp_internal(
     payload: PendingOtpVerifyIn,
+    background_tasks: BackgroundTasks,
     session: AsyncSession = Depends(get_session),
 ) -> PendingOtpVerifyOut:
     """Prove the address without attempting to mint a browser credential on this leg.
@@ -282,6 +283,13 @@ async def verify_pending_otp_internal(
     A successful retry is idempotent while the browser has not completed the exchange. The
     visitor's pending bearer remains readable until `/patient-access/pending/complete` sets
     the HttpOnly account cookie and returns the ordinary account tokens.
+
+    A NEW verification of a visit that a twin identity replaces (`superseded_by`) also asks
+    secretarIA to fold the visit's conversation into the account's (TASK-107). It is asked
+    here, not only at `/pending/complete`, so the merge does not depend on the browser
+    staying open; the Portal keeps polling `merge` on `/pending/status` until it is done.
+    Fire and forget like the old leg: a failure is only a log line. The idempotent retry
+    below returns before this, so it never asks twice.
     """
     pending = await patient_access.find_pending_identity(
         session, payload.tenant_id, payload.external_id
@@ -298,6 +306,13 @@ async def verify_pending_otp_internal(
     verified = await patient_access.verify_pending_identity(session, pending, payload.code)
     if verified is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid_or_expired_code")
+    if pending.superseded_by is not None and pending.superseded_by != pending.patient_id:
+        background_tasks.add_task(
+            message_switchboard.merge_visit,
+            tenant_id=pending.tenant_id,
+            visit_ref=str(pending.patient_id),
+            into_ref=str(pending.superseded_by),
+        )
     return await _verified_out(session, address)
 
 

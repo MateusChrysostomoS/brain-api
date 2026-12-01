@@ -186,6 +186,10 @@ class Settings(BaseSettings):
     SECRETARIA_ADMIN_TOKEN: str = ""
     # Timeout (seconds) for the secretaria admin httpx client.
     SECRETARIA_TIMEOUT_SECONDS: float = 10.0
+    # Timeout (seconds) of the visit-merge STATE question asked on every `/pending/status` poll
+    # of a verified visit (TASK-107). Much shorter than the general one: the Portal polls every
+    # 4 s, and a slow answer is simply "keep waiting".
+    SECRETARIA_MERGE_STATE_TIMEOUT_SECONDS: float = 3.0
 
     # --- Stripe billing (stripe-billing-entitlements skill) ---
     # Secret API key (sk_test_... / sk_live_...). Empty disables the billing endpoints

@@ -280,7 +280,8 @@ conversa da visita na conversa da conta já na **verificação** (`verify_pendin
 verificação nova com `superseded_by` diferente do handle; corpo com `browser_completed: false`
 explícito, até 3 tentativas — 0/+2/+8 s —, mais a reconciliação horária `visit_merge_reconcile` para
 visitas verificadas, não trocadas e não expiradas), e o `/pending/complete` repete o pedido com o
-corpo LEGADO (sem a chave: "o navegador já trocou", como o brain-api antigo sempre mandou). O Portal segue como visita (não chama o `complete`) enquanto
+corpo LEGADO (sem a chave: "o navegador já trocou", como o brain-api antigo sempre mandou).
+**B3 (revisão rodada 2):** os dois pedidos têm 3 tentativas e registram o aceite (202) na própria visita (`merge_early_acked_at`, `merge_switched_acked_at`; `completed_at` marca o `complete` que virou login, ao contrário de `revoked_at`, que o logout também preenche); a reconciliação reenvia só o que ficou sem aceite, nas últimas 48 h, então o lote avança. Migração `0041_pending_merge_acks` (aditiva) ANTES do brain-api. O Portal segue como visita (não chama o `complete`) enquanto
 `GET /pending/status` devolver `merge` diferente de `null`/`merged`; a consulta é síncrona à
 secretarIA (`message_switchboard.merge_state`, 3 s, uma tentativa). Contrato completo em
 `PORTAL_MESSAGING_API.md` ("Visita fundida na conta").

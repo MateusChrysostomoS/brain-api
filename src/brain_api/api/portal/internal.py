@@ -35,8 +35,8 @@ from brain_api.schemas.portal.internal import (
     PendingOtpVerifyIn,
     PendingOtpVerifyOut,
 )
-from brain_api.services import mailer, message_switchboard
-from brain_api.services.portal import patient_access
+from brain_api.services import mailer
+from brain_api.services.portal import patient_access, visit_merge_reconcile
 
 logger = get_logger(__name__)
 
@@ -309,10 +309,13 @@ async def verify_pending_otp_internal(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid_or_expired_code")
     if pending.superseded_by is not None and pending.superseded_by != pending.patient_id:
         background_tasks.add_task(
-            message_switchboard.merge_visit_early,
+            visit_merge_reconcile.send_and_record,
+            visit_merge_reconcile.factory_of(session),
+            pending_id=pending.id,
             tenant_id=pending.tenant_id,
             visit_ref=str(pending.patient_id),
             into_ref=str(pending.superseded_by),
+            early=True,
         )
     return await _verified_out(session, address)
 

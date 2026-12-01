@@ -118,7 +118,7 @@ from brain_api.schemas.portal.patient_access import (
 )
 from brain_api.services import mailer, message_switchboard
 from brain_api.services.entitlements import resolve_entitlement
-from brain_api.services.portal import patient_access
+from brain_api.services.portal import patient_access, visit_merge_reconcile
 
 logger = get_logger(__name__)
 
@@ -2188,6 +2188,9 @@ async def complete_pending(
     visit_ref = str(pending.patient_id)
     into_ref = str(pending.superseded_by) if pending.superseded_by else None
     tenant_id = pending.tenant_id
+    pending_id = pending.id
+    # The background task outlives this request's session: it gets its own.
+    ack_factory = visit_merge_reconcile.factory_of(session)
     completed = await patient_access.complete_pending_identity(session, pending)
     if completed is None:
         raise HTTPException(status.HTTP_409_CONFLICT, "pending_verification_incomplete")
@@ -2195,12 +2198,15 @@ async def complete_pending(
     set_patient_session_cookie(response, raw_session)
     clear_patient_pending_cookie(response)
     if into_ref is not None and into_ref != visit_ref:
+        # The LEGACY body (no `browser_completed`): the tab has switched for good. Tried 3
+        # times, the 202 recorded, and re-sent by the hourly pass until it is (H-12).
         background_tasks.add_task(
-            message_switchboard.merge_visit,
+            visit_merge_reconcile.send_and_record,
+            ack_factory,
+            pending_id=pending_id,
             tenant_id=tenant_id,
             visit_ref=visit_ref,
             into_ref=into_ref,
-            # The LEGACY body (no `browser_completed`): the tab has switched for good.
             early=False,
         )
     return await _account_body(

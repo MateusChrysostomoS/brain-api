@@ -27,7 +27,7 @@ import pytest
 
 from brain_api.services import message_switchboard
 from brain_api.services.portal import visit_merge_reconcile
-from brain_api.services.portal.visit_merge_reconcile import reconcile_early_merge_requests
+from brain_api.services.portal.visit_merge_reconcile import reconcile_merge_requests
 from tests.test_patient_access import (
     PATIENT_EMAIL,
     _bearer,
@@ -576,8 +576,15 @@ async def _verified_row(
     verified_ago=timedelta(minutes=30),
     expires_in=timedelta(hours=10),
     revoked=False,
+    completed=False,
+    early_acked=False,
+    switched_acked=False,
 ):
-    """A verified visit as the internal verify leaves it. Returns `(visit_ref, into_ref)`."""
+    """A verified visit as the internal verify leaves it. Returns `(visit_ref, into_ref)`.
+
+    `revoked` alone is a LOGGED-OUT visit; `completed` is one `POST /pending/complete` turned
+    into a login (revoked AND `completed_at`).
+    """
     from brain_api.models.patient_access import MessagePatient, MessagePendingSession
 
     async with sessionmaker() as session, session.begin():
@@ -594,7 +601,10 @@ async def _verified_row(
                 expires_at=now + expires_in,
                 verified_at=now - verified_ago,
                 superseded_by=twin_row.id if twin else None,
-                revoked_at=now if revoked else None,
+                revoked_at=now if (revoked or completed) else None,
+                completed_at=now - timedelta(minutes=20) if completed else None,
+                merge_early_acked_at=now if early_acked else None,
+                merge_switched_acked_at=now if switched_acked else None,
             )
         )
         return str(visit_row.id), str(twin_row.id)
@@ -605,7 +615,7 @@ async def test_reconciliation_resends_the_early_request_for_a_stranded_visit(pcl
     calls = _mesh(monkeypatch)
     visit_ref, into_ref = await _verified_row(sessionmaker, seed.both)
 
-    sent = await reconcile_early_merge_requests(sessionmaker)
+    sent = await reconcile_merge_requests(sessionmaker)
 
     assert sent == 1
     merges = _only(calls, _MERGE)
@@ -624,17 +634,17 @@ async def test_reconciliation_resends_the_early_request_for_a_stranded_visit(pcl
     "row",
     [
         {"twin": False},  # the visit became the account in place: nothing to merge
-        {"revoked": True},  # already switched (complete ran)
+        {"revoked": True},  # logged out, never switched: not a "switched" visit
         {"expires_in": timedelta(minutes=-1)},  # expired
         {"verified_ago": timedelta(seconds=30)},  # the normal path is still in flight
     ],
-    ids=["no-twin", "switched", "expired", "too-fresh"],
+    ids=["no-twin", "logged-out", "expired", "too-fresh"],
 )
 async def test_reconciliation_leaves_alone_what_is_not_stranded(pclient, monkeypatch, row):
     client, sessionmaker, seed = pclient
     calls = _mesh(monkeypatch)
     await _verified_row(sessionmaker, seed.both, **row)
-    assert await reconcile_early_merge_requests(sessionmaker) == 0
+    assert await reconcile_merge_requests(sessionmaker) == 0
     assert _only(calls, _MERGE) == []
 
 
@@ -642,7 +652,7 @@ async def test_reconciliation_skips_unverified_visits(pclient, monkeypatch):
     client, sessionmaker, seed = pclient
     calls = _mesh(monkeypatch)
     await _open(client, sessionmaker, seed.both)
-    assert await reconcile_early_merge_requests(sessionmaker) == 0
+    assert await reconcile_merge_requests(sessionmaker) == 0
     assert _only(calls, _MERGE) == []
 
 
@@ -654,7 +664,7 @@ async def test_reconciliation_is_bounded_and_sends_the_oldest_first(pclient, mon
     older = await _verified_row(sessionmaker, seed.both, verified_ago=timedelta(hours=3))
     await _verified_row(sessionmaker, seed.both, verified_ago=timedelta(hours=1))
 
-    assert await reconcile_early_merge_requests(sessionmaker) == 2
+    assert await reconcile_merge_requests(sessionmaker) == 2
     assert [m["json"]["visit_external_id"] for m in _only(calls, _MERGE)] == [oldest[0], older[0]]
 
 
@@ -663,7 +673,7 @@ async def test_reconciliation_serves_each_clinic_its_own_pair(pclient, monkeypat
     calls = _mesh(monkeypatch)
     a = await _verified_row(sessionmaker, seed.both)
     b = await _verified_row(sessionmaker, seed.only_secretaria)
-    assert await reconcile_early_merge_requests(sessionmaker) == 2
+    assert await reconcile_merge_requests(sessionmaker) == 2
     pairs = {(m["json"]["tenant_id"], m["json"]["visit_external_id"]) for m in _only(calls, _MERGE)}
     assert pairs == {(str(seed.both), a[0]), (str(seed.only_secretaria), b[0])}
 
@@ -674,7 +684,7 @@ async def test_reconciliation_survives_a_secretaria_that_is_down(pclient, monkey
     for _ in range(5):
         await _verified_row(sessionmaker, seed.both)
     # Never raises, and stops after a few failures in a row instead of hammering the same hole.
-    assert await reconcile_early_merge_requests(sessionmaker) == 0
+    assert await reconcile_merge_requests(sessionmaker) == 0
     assert len(_only(calls, _MERGE)) == 3
 
 
@@ -689,7 +699,7 @@ async def test_reconciliation_logs_counts_only(pclient, monkeypatch):
 
     for level in ("debug", "info", "warning", "error"):
         monkeypatch.setattr(visit_merge_reconcile.logger, level, _record, raising=False)
-    await reconcile_early_merge_requests(sessionmaker)
+    await reconcile_merge_requests(sessionmaker)
     assert any("visit_merge_reconcile" in repr(c) for c in logged)
     assert visit_ref not in repr(logged) and into_ref not in repr(logged)
 
@@ -706,7 +716,7 @@ async def test_the_hourly_maintenance_loop_runs_the_reconciliation(pclient, monk
         ran.append(factory)
         return 0
 
-    monkeypatch.setattr(visit_merge_reconcile, "reconcile_early_merge_requests", _reconcile)
+    monkeypatch.setattr(visit_merge_reconcile, "reconcile_merge_requests", _reconcile)
     ticks = 0
 
     async def _sleep(seconds):

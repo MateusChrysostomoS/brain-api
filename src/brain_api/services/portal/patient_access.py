@@ -294,7 +294,7 @@ async def otp_expiry_loop(session_factory: async_sessionmaker[AsyncSession]) -> 
     maintenance loop of the API process, and the reconciliation must not depend on the opt-in
     retention job being enabled.
     """
-    from brain_api.services.portal.visit_merge_reconcile import reconcile_early_merge_requests
+    from brain_api.services.portal.visit_merge_reconcile import reconcile_merge_requests
 
     while True:
         await asyncio.sleep(3600)
@@ -311,7 +311,7 @@ async def otp_expiry_loop(session_factory: async_sessionmaker[AsyncSession]) -> 
                 await purge_expired_codes(session)
         except Exception as exc:  # noqa: BLE001 - a transient DB failure can retry next round
             logger.warning("patient_otp_expiry_failed", error_type=type(exc).__name__)
-        await reconcile_early_merge_requests(session_factory)  # never raises
+        await reconcile_merge_requests(session_factory)  # never raises
 
 
 # --- The account -------------------------------------------------------------------------
@@ -1275,7 +1275,9 @@ async def complete_pending_identity(
             MessagePendingSession.revoked_at.is_(None),
             MessagePendingSession.verified_at.is_not(None),
         )
-        .values(revoked_at=now)
+        # `completed_at` is how the merge reconciliation tells THIS revocation (a login was
+        # issued) from a logout's (TASK-107).
+        .values(revoked_at=now, completed_at=now)
         .execution_options(synchronize_session=False)
     )
     if claimed.rowcount != 1:

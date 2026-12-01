@@ -396,6 +396,19 @@ class MessagePendingSession(Base):
     retention_discard_requested_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # TASK-107 (0041): the exchange that turned this visit into a login. `revoked_at` alone
+    # cannot say so: a logout revokes a verified, unexchanged visit too. Stamped by the
+    # complete's own claim UPDATE.
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # TASK-107 (0041): secretarIA answered 202 to the EARLY merge request (sent when the code
+    # was verified) / to the one sent after the complete (legacy body). NULL = not accepted
+    # yet, which is what `visit_merge_reconcile` re-sends.
+    merge_early_acked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    merge_switched_acked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True
     )

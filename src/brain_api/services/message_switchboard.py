@@ -563,32 +563,53 @@ async def merge_visit(*, tenant_id: UUID, visit_ref: str, into_ref: str, early: 
     return MERGE_REFUSED if resp.status_code in _MERGE_REFUSALS else MERGE_FAILED
 
 
+async def _merge_with_retries(
+    *, tenant_id: UUID, visit_ref: str, into_ref: str, early: bool
+) -> str:
+    result = MERGE_FAILED
+    for attempt, delay in enumerate(_MERGE_RETRY_DELAYS, start=1):
+        if delay:
+            await asyncio.sleep(delay)
+        result = await merge_visit(
+            tenant_id=tenant_id, visit_ref=visit_ref, into_ref=into_ref, early=early
+        )
+        if result != MERGE_FAILED:
+            return result
+        logger.warning(
+            "brain_message_merge_attempt_failed",
+            tenant_id=str(tenant_id),
+            early=early,
+            attempt=attempt,
+            attempts=len(_MERGE_RETRY_DELAYS),
+        )
+    return result
+
+
 async def merge_visit_early(*, tenant_id: UUID, visit_ref: str, into_ref: str) -> str:
     """The early merge request, tried up to 3 times (now, +2 s, +8 s) — FIRE AND FORGET.
 
     Runs as a background task after the code verification, where one lost POST would leave
     no durable request on secretarIA's side (TASK-107, M-08). Retried on a network error,
     timeout, 5xx or any answer that is not 202; NOT on 404/405/422 (an old secretarIA) nor
-    when the mesh is unset. Never raises. The hourly reconciliation
-    (`services/portal/visit_merge_reconcile.py`) is the net under whatever this misses.
-    Logs carry the clinic and the attempt number, never a handle.
+    when the mesh is unset. Never raises. Whoever sends it records the 202 (see
+    `services/portal/visit_merge_reconcile.py`), and the hourly pass there re-sends it
+    until it is accepted. Logs carry the clinic and the attempt, never a handle.
     """
-    result = MERGE_FAILED
-    for attempt, delay in enumerate(_MERGE_RETRY_DELAYS, start=1):
-        if delay:
-            await asyncio.sleep(delay)
-        result = await merge_visit(
-            tenant_id=tenant_id, visit_ref=visit_ref, into_ref=into_ref, early=True
-        )
-        if result != MERGE_FAILED:
-            return result
-        logger.warning(
-            "brain_message_merge_early_attempt_failed",
-            tenant_id=str(tenant_id),
-            attempt=attempt,
-            attempts=len(_MERGE_RETRY_DELAYS),
-        )
-    return result
+    return await _merge_with_retries(
+        tenant_id=tenant_id, visit_ref=visit_ref, into_ref=into_ref, early=True
+    )
+
+
+async def merge_visit_switched(*, tenant_id: UUID, visit_ref: str, into_ref: str) -> str:
+    """The request that follows `POST /pending/complete` (LEGACY body), with the same 3 tries.
+
+    The complete has already revoked the visit when this runs, so a lost request is not
+    recoverable from the browser (TASK-107, H-12): the 202 is recorded and the hourly
+    reconciliation re-sends it until accepted. Never raises.
+    """
+    return await _merge_with_retries(
+        tenant_id=tenant_id, visit_ref=visit_ref, into_ref=into_ref, early=False
+    )
 
 
 _MERGE_STATE_PATH = "/internal/brain-message/visits/merge-state"

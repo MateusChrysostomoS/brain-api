@@ -1249,6 +1249,7 @@ e-mail address, a cookie, or a JWT from this channel.
   ganha o campo aditivo `merge` (`waiting | merging | merged | null`; `state` intacto); `verify` interno passa a pedir a
   junção (`visits/merge`) já na verificação; nova consulta
   síncrona à secretarIA `POST /internal/brain-message/visits/merge-state` (3 s, uma tentativa, nunca levanta). Sem migração.
+- **2026-12-01** — TASK-107 B3 (revisão do Codex, rodada 2, H-12/M-15): migração aditiva `0041_pending_merge_acks` (`merge_early_acked_at`, `merge_switched_acked_at`, `completed_at` em `message_pending_sessions`); o pedido pós-`complete` ganha as mesmas 3 tentativas; os dois pedidos registram o aceite (202); a reconciliação horária reenvia o que ficou sem aceite (antecipado para visita não trocada, corpo LEGADO para visita trocada pelo `complete`) e deixa de repetir o já aceito. **Deploy: migração `0041` antes do brain-api.**
 - **2026-12-01** — TASK-107 B2 (revisão do Codex, H-08/M-08): o corpo do pedido de junção **inverteu**: a verificação interna manda
   `"browser_completed": false` explícito e o `complete` manda o corpo LEGADO (sem a chave); o pedido da verificação é tentado
   até 3 vezes (0/+2/+8 s; 404/405/422 não repetem) e reenviado a cada hora por `visit_merge_reconcile` para visitas verificadas,
@@ -1338,16 +1339,25 @@ e não há nada a juntar.
    `merged` passam; `none` ou valor desconhecido, config ausente e 404/405/422 (secretarIA antiga,
    sem a rota) viram `null` (o Portal completa como antes); erro de rede, timeout, 5xx e qualquer
    outro status viram `"waiting"` (não decide nada; o próximo poll pergunta de novo).
-4. **O pedido antecipado não se perde em silêncio (M-08).** Na tarefa de fundo da verificação ele é
-   tentado até 3 vezes (na hora, +2 s, +8 s) em erro de rede, timeout, 5xx ou qualquer resposta
-   diferente de 202; 404/405/422 (secretarIA antiga) e configuração ausente não são repetidos.
-   Falhas continuam sem quebrar a resposta da verificação. Como rede de segurança, a rotina horária
-   de manutenção do processo da API (`services/portal/patient_access.py::otp_expiry_loop`, sempre
-   ligada) chama `services/portal/visit_merge_reconcile.py::reconcile_early_merge_requests`: reenvia
-   o pedido antecipado de cada visita verificada, com `superseded_by` diferente do handle, ainda
-   não trocada (`revoked_at` nulo), não expirada e verificada há mais de 5 min, mais antigas
-   primeiro, no máximo 50 por rodada, parando após 3 falhas seguidas. O pedido é idempotente na
-   secretarIA (uma linha por clínica e visita). Não depende de `VISIT_RETENTION_ENABLED`.
+4. **Nenhum pedido se perde em silêncio (M-08, H-12, M-15).** Os dois pedidos (o antecipado, da
+   verificação, e o legado, do `complete`) são tentados até 3 vezes na tarefa de fundo (na hora,
+   +2 s, +8 s) em erro de rede, timeout, 5xx ou qualquer resposta diferente de 202; 404/405/422
+   (secretarIA antiga) e configuração ausente não são repetidos. Falhas não quebram a resposta.
+   **O aceite fica registrado** em `message_pending_sessions` (migração aditiva
+   `0041_pending_merge_acks`): `merge_early_acked_at` (202 do pedido antecipado),
+   `merge_switched_acked_at` (202 do pedido do `complete`) e `completed_at` (o `complete` que
+   transformou a visita em login; carimbado no mesmo UPDATE que revoga a visita). `revoked_at`
+   sozinho não diz "trocada": o logout de uma visita verificada e não trocada também o preenche.
+   A rotina horária de manutenção do processo da API (`services/portal/patient_access.py::
+   otp_expiry_loop`, sempre ligada) chama `services/portal/visit_merge_reconcile.py::
+   reconcile_merge_requests`: entre as visitas verificadas nas últimas 48 h, com `superseded_by`
+   diferente do handle, reenvia (a) o pedido ANTECIPADO das ainda não trocadas (`revoked_at`
+   nulo), não expiradas, verificadas há mais de 5 min e sem `merge_early_acked_at`; e (b) o corpo
+   LEGADO das já trocadas (`completed_at` preenchido, há mais de 5 min) sem
+   `merge_switched_acked_at`, mesmo expiradas. Visita aceita sai da seleção, então o lote (50, mais
+   antigas primeiro) avança; a rodada para após 3 falhas seguidas (404/405/422 não contam como
+   falha, mas ficam sem aceite). O pedido é idempotente na secretarIA (uma linha por clínica e
+   visita). Não depende de `VISIT_RETENTION_ENABLED`.
 5. Nenhum identificador nem e-mail vai para o log desta perna (só clínica, tentativa, contagens).
 
 Estado, validação e ordem de deploy em `secretarIA/docs/CHECKPOINT_portal_visita_fundida.md`.

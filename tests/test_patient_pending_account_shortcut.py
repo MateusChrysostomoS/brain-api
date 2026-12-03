@@ -166,11 +166,12 @@ async def test_a_live_account_opening_a_new_clinic_gets_no_visit_and_no_email_st
     assert threads.status_code == 200, threads.text
     assert {t["product"] for t in threads.json()["data"]} == {"secretaria", "precheck"}
 
-    # What secretarIA asks before its first turn. `verified` is the branch that goes straight
-    # to the menu; `pending_unclaimed` is the one that asked for the e-mail on 2026-09-23.
+    # What secretarIA asks before its first turn. `verified` is the branch that never
+    # asks for the e-mail; `pending_unclaimed` is the one that asked for it on 2026-09-23.
     probe = await _identity_call(client, monkeypatch, "pending-identity", seed.both, handle)
     assert probe.status_code == 200, probe.text
-    assert probe.json() == {"status": "verified"}
+    # Logging in is not accepting the Terms (TASK-112): no "Concordo" was given in this test.
+    assert probe.json() == {"status": "verified", "terms_pending": True}
 
     # And the clinic is saved to the account: the next renewal lists it.
     renewed = await client.post("/patient-access/refresh", headers=_WEB)
@@ -490,7 +491,9 @@ async def test_one_accounts_cookie_never_opens_or_links_the_clinic_for_another_p
     """
     client, sessionmaker, seed = pclient
     async with sessionmaker() as session:
-        other = await patient_access._ensure_account(session, _OTHER_EMAIL)
+        other = await patient_access._ensure_account(
+            session, _OTHER_EMAIL, terms_pending=False
+        )
         await session.commit()
         clinic = await session.get(Tenant, seed.both)
         b_identity = await patient_access.add_clinic(session, other, clinic)

@@ -543,7 +543,9 @@ async def test_complete_returns_every_clinic_of_the_account_with_its_own_token(
     client, sessionmaker, seed = pclient
     _mesh(monkeypatch)
     async with sessionmaker() as session:
-        account = await patient_access._ensure_account(session, PATIENT_EMAIL)
+        account = await patient_access._ensure_account(
+            session, PATIENT_EMAIL, terms_pending=False
+        )
         clinic_a = await session.get(Tenant, seed.only_secretaria)
         ref_a = (await patient_access.add_clinic(session, account, clinic_a)).id
 

@@ -498,6 +498,49 @@ async def open_conversation(
     return OPEN_FAILED
 
 
+_REGISTERED_PATH = "/internal/brain-message/registered-patients"
+
+
+async def announce_registered_patient(
+    *, tenant_id: UUID, patient_ref: str, name: str, email: str
+) -> None:
+    """Tell secretarIA the clinic registered this patient, so its Chat lists them. NEVER RAISES.
+
+    No message is sent to anyone: secretarIA only creates the (empty) conversation. Scheduled
+    after the registration's own answer, and losing it is cheap - booking the consultation
+    creates the same conversation, and looking the patient up again repeats this call. Name and
+    e-mail are PII: forwarded, never logged.
+    """
+    try:
+        base, headers = _upstream(PRODUCT_SECRETARIA)
+        async with httpx.AsyncClient(
+            base_url=base, timeout=get_settings().SECRETARIA_TIMEOUT_SECONDS
+        ) as client:
+            resp = await client.request(
+                "POST",
+                _REGISTERED_PATH,
+                headers=headers,
+                json={
+                    "tenant_id": str(tenant_id),
+                    "external_id": patient_ref,
+                    "name": name,
+                    "email": email,
+                },
+            )
+    except Exception as exc:  # noqa: BLE001 - "never raises" must hold for EVERY exception
+        logger.warning(
+            "registered_patient_announce_failed",
+            tenant_id=str(tenant_id),
+            error=type(exc).__name__,
+        )
+        return
+    logger.info(
+        "registered_patient_announced",
+        tenant_id=str(tenant_id),
+        upstream_status=resp.status_code,
+    )
+
+
 _MERGE_PATH = "/internal/brain-message/visits/merge"
 MERGE_QUEUED = "queued"
 MERGE_UNCONFIGURED = "unconfigured"

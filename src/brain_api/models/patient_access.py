@@ -73,6 +73,10 @@ CONSENT_KIND_CHANNEL_ACCESS = "brain_message_channel_access"
 #: chose that clinic.
 CONSENT_KIND_ACCOUNT_LINK = "brain_message_account_link"
 
+#: The patient tapped "Concordo" in a clinic's conversation (TASK-112, reported by secretarIA).
+#: Recorded once per handle; what it settles is the whole account (`terms_pending`).
+CONSENT_KIND_TERMS_ACCEPTED = "terms_accepted"
+
 #: Same placeholder secretarIA records today, and for the same reason: which LGPD basis
 #: applies (execução de contrato vs. consentimento) is pending a lawyer's sign-off, and a
 #: confidently-wrong basis in an audit trail is worse than an honest marker.
@@ -95,6 +99,12 @@ class MessagePatientAccount(Base):
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     # Lower-cased on write by the service, like `users.email`.
     email: Mapped[str] = mapped_column(String(255), nullable=False)
+    # TASK-112 (0044): nobody accepted the Terms for this account yet, so the first conversation
+    # it opens asks. Set when a code creates the account (a code proves an inbox, it accepts
+    # nothing), cleared by the first "Concordo" at ANY clinic. False on every older account.
+    terms_pending: Mapped[bool] = mapped_column(
+        Boolean, server_default=text("false"), default=False, nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

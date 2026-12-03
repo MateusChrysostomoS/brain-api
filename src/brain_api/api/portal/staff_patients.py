@@ -8,7 +8,7 @@ so no body or query can reach another clinic's patients. Names and e-mails are P
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from brain_api.api.deps import Principal, require_doctor
@@ -31,6 +31,7 @@ from brain_api.schemas.portal.staff_patients import (
     RegistrationResultOut,
     RegistrationVerifyIn,
 )
+from brain_api.services import message_switchboard
 from brain_api.services.portal import staff_patients as service
 from brain_api.services.portal.patient_access import OtpRateLimited, channel_open_tenant
 
@@ -58,6 +59,20 @@ def _registration_out(row: StaffPatientRegistration) -> RegistrationOut:
         code_expires_at=row.expires_at,
         created_at=row.created_at,
     )
+
+
+def _complete(
+    background_tasks: BackgroundTasks, patient: MessagePatient, outcome: str
+) -> RegistrationResultOut:
+    """The clinic has this patient, named: answer it, and have its Chat list them."""
+    background_tasks.add_task(
+        message_switchboard.announce_registered_patient,
+        tenant_id=patient.tenant_id,
+        patient_ref=str(patient.id),
+        name=patient.name or "",
+        email=patient.email or "",
+    )
+    return RegistrationResultOut(status=outcome, patient=_patient_out(patient))
 
 
 def _name_required(row: StaffPatientRegistration) -> RegistrationResultOut:
@@ -146,6 +161,7 @@ async def registrations(
 )
 async def create_registration(
     payload: RegistrationCreateIn,
+    background_tasks: BackgroundTasks,
     principal: Principal = Depends(require_doctor),
     session: AsyncSession = Depends(get_session),
 ) -> RegistrationResultOut:
@@ -156,7 +172,7 @@ async def create_registration(
     if known is not None:
         await service.adopt_account_name(session, known)
     if known is not None and known.name:
-        return RegistrationResultOut(status="already_registered", patient=_patient_out(known))
+        return _complete(background_tasks, known, "already_registered")
     if known is not None:
         return _name_required(await service.await_name(session, known, _actor(principal)))
     return await _send(session, tenant, payload.email, principal)
@@ -188,6 +204,7 @@ async def resend_registration(
 async def verify_registration(
     registration_id: UUID,
     payload: RegistrationVerifyIn,
+    background_tasks: BackgroundTasks,
     principal: Principal = Depends(require_doctor),
     session: AsyncSession = Depends(get_session),
 ) -> RegistrationResultOut:
@@ -199,7 +216,7 @@ async def verify_registration(
     if patient is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid_or_expired_code")
     if patient.name:
-        return RegistrationResultOut(status="registered", patient=_patient_out(patient))
+        return _complete(background_tasks, patient, "registered")
     return _name_required(await _registration(registration_id, principal, session))
 
 
@@ -212,6 +229,7 @@ async def verify_registration(
 async def name_registration(
     registration_id: UUID,
     payload: RegistrationNameIn,
+    background_tasks: BackgroundTasks,
     principal: Principal = Depends(require_doctor),
     session: AsyncSession = Depends(get_session),
 ) -> RegistrationResultOut:
@@ -219,7 +237,7 @@ async def name_registration(
     patient = await service.finish_with_name(session, row, payload.name)
     if patient is None:
         raise HTTPException(status.HTTP_409_CONFLICT, "code_not_verified")
-    return RegistrationResultOut(status="registered", patient=_patient_out(patient))
+    return _complete(background_tasks, patient, "registered")
 
 
 @router.delete(

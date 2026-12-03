@@ -57,6 +57,7 @@ from brain_api.models import Tenant
 from brain_api.models.patient_access import (
     CONSENT_KIND_ACCOUNT_LINK,
     CONSENT_KIND_CHANNEL_ACCESS,
+    CONSENT_KIND_TERMS_ACCEPTED,
     CONSENT_LEGAL_BASIS_PENDING,
     MessagePatient,
     MessagePatientAccount,
@@ -319,12 +320,16 @@ async def otp_expiry_loop(session_factory: async_sessionmaker[AsyncSession]) -> 
 # --- The account -------------------------------------------------------------------------
 
 
-async def _ensure_account(session: AsyncSession, address: str) -> MessagePatientAccount:
+async def _ensure_account(
+    session: AsyncSession, address: str, *, terms_pending: bool
+) -> MessagePatientAccount:
     """The account row of an address, created if missing. No commit, and no rollback: a
-    concurrent creation of the same account is absorbed by `ON CONFLICT DO NOTHING`."""
+    concurrent creation of the same account is absorbed by `ON CONFLICT DO NOTHING`.
+
+    `terms_pending` only ever describes an account this call CREATES."""
     await session.execute(
         _upsert(session, MessagePatientAccount)
-        .values(id=uuid4(), email=address)
+        .values(id=uuid4(), email=address, terms_pending=terms_pending)
         .on_conflict_do_nothing(index_elements=["email"])
     )
     account = await session.scalar(
@@ -340,8 +345,9 @@ async def open_account(session: AsyncSession, email: str) -> MessagePatientAccou
 
     Adopts the address's pre-account identities that carry a confirmed link — nothing else
     (`_adopt`). The clinic the patient came in through is added by the caller (`add_clinic`).
+    A NEW account owes the Terms until somebody accepts them (`record_terms_acceptance`).
     """
-    account = await _ensure_account(session, normalize_email(email))
+    account = await _ensure_account(session, normalize_email(email), terms_pending=True)
     account.last_seen_at = datetime.now(UTC)
     await _adopt(session, account, own=None)
     await session.commit()
@@ -474,8 +480,30 @@ async def add_clinic(
         # The name the account gave at ANOTHER of its clinics, so this clinic's `open` can
         # carry it and the patient is not asked again. Through `account_id` only.
         patient.name = await account_display_name(session, account_id)
-    subject_ref = str(patient.id)
+    recorded = await _record_consent_once(
+        session,
+        tenant_id,
+        str(patient.id),
+        CONSENT_KIND_CHANNEL_ACCESS,
+        CONSENT_LEGAL_BASIS_PENDING,
+    )
+    await session.commit()
+    # The clinic and a count only — no handle: add events seconds apart from one client would
+    # otherwise line up one person's handles across clinics.
+    logger.info(
+        "patient_clinic_added",
+        tenant_id=str(tenant_id),
+        consent_events_recorded=1 if recorded else 0,
+    )
+    return patient
 
+
+async def _record_consent_once(
+    session: AsyncSession, tenant_id: UUID, subject_ref: str, kind: str, legal_basis: str
+) -> bool:
+    """One audit row per (clinic, handle, kind), ever. No commit.
+
+    Call it under the identity's row lock: that is what serializes two calls on Postgres."""
     columns = PatientConsentEvent.__table__.c
     recorded = await session.execute(
         insert(PatientConsentEvent).from_select(
@@ -484,26 +512,111 @@ async def add_clinic(
                 literal(uuid4(), columns.id.type),
                 literal(tenant_id, columns.tenant_id.type),
                 literal(subject_ref, columns.subject_ref.type),
-                literal(CONSENT_KIND_CHANNEL_ACCESS, columns.kind.type),
-                literal(CONSENT_LEGAL_BASIS_PENDING, columns.legal_basis.type),
+                literal(kind, columns.kind.type),
+                literal(legal_basis, columns.legal_basis.type),
             ).where(
                 ~exists().where(
                     columns.tenant_id == tenant_id,
                     columns.subject_ref == subject_ref,
-                    columns.kind == CONSENT_KIND_CHANNEL_ACCESS,
+                    columns.kind == kind,
                 )
             ),
         )
     )
-    await session.commit()
-    # The clinic and a count only — no handle: add events seconds apart from one client would
-    # otherwise line up one person's handles across clinics.
-    logger.info(
-        "patient_clinic_added",
-        tenant_id=str(tenant_id),
-        consent_events_recorded=1 if recorded.rowcount == 1 else 0,
+    return recorded.rowcount == 1
+
+
+# --- The Terms: one acceptance per account (TASK-112) -------------------------------------
+
+_TERMS_LEGAL_BASIS = (
+    "Aceite dos Termos de Uso e da Política de Privacidade no Portal (botão Concordo); "
+    "vale para todas as clínicas da mesma conta (Termos, 3.1)"
+)
+
+
+async def _account_id_of_handle(session: AsyncSession, patient: MessagePatient) -> UUID | None:
+    """The account behind a handle: its own, or the one its proven VISIT joined.
+
+    A visit whose address already had an identity at the clinic keeps its handle and points at
+    that identity (`superseded_by`), so the handle itself never gets an `account_id`.
+    """
+    if patient.account_id is not None:
+        return patient.account_id
+    return await session.scalar(
+        select(MessagePatient.account_id)
+        .join(MessagePendingSession, MessagePendingSession.superseded_by == MessagePatient.id)
+        .where(
+            MessagePendingSession.patient_id == patient.id,
+            MessagePendingSession.tenant_id == patient.tenant_id,
+            MessagePendingSession.verified_at.is_not(None),
+        )
+        .order_by(MessagePendingSession.verified_at.desc())
+        .limit(1)
     )
-    return patient
+
+
+async def owes_terms(session: AsyncSession, patient: MessagePatient) -> bool:
+    """Has nobody accepted the Terms for this person's account yet?"""
+    account_id = await _account_id_of_handle(session, patient)
+    if account_id is None:
+        return False
+    return bool(
+        await session.scalar(
+            select(MessagePatientAccount.terms_pending).where(
+                MessagePatientAccount.id == account_id
+            )
+        )
+    )
+
+
+async def _settle_terms(session: AsyncSession, account_id: UUID) -> None:
+    """No commit."""
+    await session.execute(
+        update(MessagePatientAccount)
+        .where(
+            MessagePatientAccount.id == account_id, MessagePatientAccount.terms_pending.is_(True)
+        )
+        .values(terms_pending=False)
+        .execution_options(synchronize_session=False)
+    )
+
+
+async def record_terms_acceptance(session: AsyncSession, tenant_id: UUID, patient_id: UUID) -> bool:
+    """The patient tapped "Concordo" in this clinic's conversation. Commits. False = no identity.
+
+    Kept as the handle's audit row, and settled for the whole account. A visitor who accepts
+    BEFORE proving an address has no account yet: the row is what `verify_pending_identity`
+    reads when the code creates it.
+    """
+    patient = await session.scalar(
+        select(MessagePatient)
+        .where(MessagePatient.id == patient_id, MessagePatient.tenant_id == tenant_id)
+        .with_for_update()
+    )
+    if patient is None:
+        return False
+    await _record_consent_once(
+        session, tenant_id, str(patient.id), CONSENT_KIND_TERMS_ACCEPTED, _TERMS_LEGAL_BASIS
+    )
+    account_id = await _account_id_of_handle(session, patient)
+    if account_id is not None:
+        await _settle_terms(session, account_id)
+    await session.commit()
+    return True
+
+
+async def _visit_accepted_terms(session: AsyncSession, pending: MessagePendingSession) -> bool:
+    return bool(
+        await session.scalar(
+            select(
+                exists().where(
+                    PatientConsentEvent.tenant_id == pending.tenant_id,
+                    PatientConsentEvent.subject_ref == str(pending.patient_id),
+                    PatientConsentEvent.kind == CONSENT_KIND_TERMS_ACCEPTED,
+                )
+            )
+        )
+    )
 
 
 async def account_display_name(session: AsyncSession, account_id: UUID) -> str | None:
@@ -679,7 +792,8 @@ async def _row_account(
     if patient.account_id is not None:
         account = await session.get(MessagePatientAccount, patient.account_id)
     elif adopt:
-        account = await _ensure_account(session, patient.email)
+        # A login from before the account model: they were already being served.
+        account = await _ensure_account(session, patient.email, terms_pending=False)
     else:
         account = await session.scalar(
             select(MessagePatientAccount).where(MessagePatientAccount.email == patient.email)
@@ -1216,6 +1330,8 @@ async def verify_pending_identity(
     canonical = await add_clinic(session, account, clinic)
     if canonical is None:  # defensive: the address cannot belong to another account
         return None
+    if await _visit_accepted_terms(session, pending):
+        await _settle_terms(session, account.id)
 
     now = datetime.now(UTC)
     verified_at = await session.scalar(

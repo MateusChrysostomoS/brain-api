@@ -185,13 +185,13 @@ async def test_internal_inline_contract_promotes_only_on_the_browser_leg(
         client, monkeypatch, "pending-identity", seed.both, handle
     )
     assert probe.status_code == 200
-    assert probe.json() == {"status": "pending_unclaimed"}
+    assert probe.json() == {"status": "pending_unclaimed", "terms_pending": False}
 
     assert (await _claim(client, monkeypatch, seed.both, handle)).status_code == 200
     probe = await _identity_call(
         client, monkeypatch, "pending-identity", seed.both, handle
     )
-    assert probe.json() == {"status": "pending_claimed"}
+    assert probe.json() == {"status": "pending_claimed", "terms_pending": False}
 
     requested = await _identity_call(
         client, monkeypatch, "pending-otp/request", seed.both, handle
@@ -278,7 +278,8 @@ async def test_internal_inline_contract_promotes_only_on_the_browser_leg(
     probe = await _identity_call(
         client, monkeypatch, "pending-identity", seed.both, handle
     )
-    assert probe.json() == {"status": "verified"}
+    # Logging in is not accepting the Terms (TASK-112): no "Concordo" was given in this test.
+    assert probe.json() == {"status": "verified", "terms_pending": True}
 
 
 async def test_account_logout_revokes_a_verified_unexchanged_visit(pclient, monkeypatch):
@@ -528,7 +529,9 @@ async def test_an_address_that_already_has_an_account_gains_this_clinic(pclient,
     client, sessionmaker, seed = pclient
     # An account that already exists, with `only_secretaria` in it.
     async with sessionmaker() as session:
-        account = await patient_access._ensure_account(session, PATIENT_EMAIL)
+        account = await patient_access._ensure_account(
+            session, PATIENT_EMAIL, terms_pending=False
+        )
         other = await session.get(Tenant, seed.only_secretaria)
         first = await patient_access.add_clinic(session, account, other)
         first_id, account_id = first.id, account.id

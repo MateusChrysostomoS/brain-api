@@ -98,6 +98,14 @@ class PendingIdentityStatusOut(BaseModel):
         "verified",
         "unknown",
     ]
+    # ADDITIVE (TASK-112): a verified person whose ACCOUNT never accepted the Terms - the clinic
+    # registered them, or they only logged in. Their first conversation asks, at whichever
+    # clinic it happens. Only ever true with `verified`.
+    terms_pending: bool = False
+
+
+class TermsAcceptanceOut(BaseModel):
+    status: Literal["recorded"]
 
 
 class PatientContactOut(BaseModel):

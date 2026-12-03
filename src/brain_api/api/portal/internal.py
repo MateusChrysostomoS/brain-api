@@ -34,6 +34,7 @@ from brain_api.schemas.portal.internal import (
     PendingOtpRequestOut,
     PendingOtpVerifyIn,
     PendingOtpVerifyOut,
+    TermsAcceptanceOut,
 )
 from brain_api.services import mailer
 from brain_api.services.portal import patient_access, visit_merge_reconcile
@@ -160,6 +161,7 @@ async def pending_identity_status(
     The answer deliberately carries no address, account id or token. A verified legacy
     identity (address present even if account adoption is waiting for its old cookie) also
     counts as verified: that patient already proved the inbox and must not be asked again.
+    Proving an inbox is not accepting the Terms, which is what `terms_pending` says.
     """
     patient = await session.get(MessagePatient, payload.external_id)
     if patient is None or patient.tenant_id != payload.tenant_id:
@@ -169,13 +171,47 @@ async def pending_identity_status(
     )
     if pending is not None:
         if pending.verified_at is not None:
-            return PendingIdentityStatusOut(status="verified")
+            return await _verified_status(session, patient)
         return PendingIdentityStatusOut(
             status="pending_claimed" if pending.email is not None else "pending_unclaimed"
         )
     if patient.email is not None:
-        return PendingIdentityStatusOut(status="verified")
+        return await _verified_status(session, patient)
     return PendingIdentityStatusOut(status="unknown")
+
+
+async def _verified_status(
+    session: AsyncSession, patient: MessagePatient
+) -> PendingIdentityStatusOut:
+    return PendingIdentityStatusOut(
+        status="verified", terms_pending=await patient_access.owes_terms(session, patient)
+    )
+
+
+@router.post(
+    "/brain-message/terms-acceptance",
+    response_model=TermsAcceptanceOut,
+    summary="Record that the patient accepted the Terms in a conversation (internal)",
+    responses={
+        **_INTERNAL_RESPONSES,
+        404: {"description": "No identity with this handle at this clinic."},
+    },
+)
+async def record_terms_acceptance(
+    payload: PendingIdentityIn,
+    session: AsyncSession = Depends(get_session),
+) -> TermsAcceptanceOut:
+    """secretarIA -> brain-api: the patient tapped "Concordo" (TASK-112). Idempotent.
+
+    One acceptance settles the whole account, so no other clinic asks this person again.
+    """
+    if not await patient_access.record_terms_acceptance(
+        session, payload.tenant_id, payload.external_id
+    ):
+        logger.info("terms_acceptance_identity_not_found", tenant_id=str(payload.tenant_id))
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "patient_not_found")
+    logger.info("terms_acceptance_recorded", tenant_id=str(payload.tenant_id))
+    return TermsAcceptanceOut(status="recorded")
 
 
 @router.post(

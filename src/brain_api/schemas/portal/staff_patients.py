@@ -15,6 +15,13 @@ class PortalPatientOut(BaseModel):
     email: str
 
 
+class PortalPatientSearchIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    q: str = Field("", max_length=120)
+    limit: int = Field(20, ge=1, le=50)
+
+
 class PortalPatientListOut(BaseModel):
     items: list[PortalPatientOut]
     # More patients matched than were returned: the screen asks for a narrower search.

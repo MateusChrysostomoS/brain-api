@@ -1,4 +1,4 @@
-"""`/doctor/portal-patients` and `/doctor/patient-registrations` — the clinic's own patients
+"""`/doctor/portal-patients/search` and `/doctor/patient-registrations` — the clinic's own patients
 (TASK-112): what the agenda's "Nova consulta" lists, and how it registers someone new.
 
 Open to the whole clinic team (`require_doctor` admits doctor, manager and secretary): whoever
@@ -8,7 +8,7 @@ so no body or query can reach another clinic's patients. Names and e-mails are P
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from brain_api.api.deps import Principal, require_doctor
@@ -21,6 +21,7 @@ from brain_api.models.tenant import Tenant
 from brain_api.schemas.portal.staff_patients import (
     PortalPatientListOut,
     PortalPatientOut,
+    PortalPatientSearchIn,
     RegisteredPatientIn,
     RegisteredPatientOut,
     RegistrationCreateIn,
@@ -101,20 +102,23 @@ async def _send(
     )
 
 
-@router.get(
-    "/portal-patients",
+@router.post(
+    "/portal-patients/search",
     response_model=PortalPatientListOut,
     summary="Patients registered at the caller's clinic",
 )
 async def portal_patients(
-    q: str = Query("", max_length=120),
-    limit: int = Query(20, ge=1, le=50),
+    payload: PortalPatientSearchIn,
     principal: Principal = Depends(require_doctor),
     session: AsyncSession = Depends(get_session),
 ) -> PortalPatientListOut:
+    """A POST that changes nothing: what is typed is a person's name or e-mail, and a query string
+    ends up in every access log on the way."""
     if not _search_limiter.allow(principal.user_id):
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "too_many_requests")
-    rows, truncated = await service.search_registered(session, principal.tenant_id, q, limit)
+    rows, truncated = await service.search_registered(
+        session, principal.tenant_id, payload.q, payload.limit
+    )
     return PortalPatientListOut(items=[_patient_out(row) for row in rows], truncated=truncated)
 
 
@@ -149,6 +153,8 @@ async def create_registration(
     whether or not the address has an account at Brain."""
     tenant = await _open_tenant(principal, session)
     known = await service.find_by_email(session, principal.tenant_id, payload.email)
+    if known is not None:
+        await service.adopt_account_name(session, known)
     if known is not None and known.name:
         return RegistrationResultOut(status="already_registered", patient=_patient_out(known))
     if known is not None:

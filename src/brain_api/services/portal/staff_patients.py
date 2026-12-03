@@ -10,7 +10,8 @@ the receptionist finishes the registration. Three rules hold everything here tog
   same whether or not the address has a Brain account; only an address ALREADY registered at
   this very clinic is recognised, and that is the clinic's own data.
 * **The clinic never renames a patient.** A name the patient gave (here or at another clinic of
-  the same account) wins; the clinic only fills an empty one.
+  the same account) wins; the clinic only fills an empty one, and what it typed is never
+  stamped as said by the patient (`name_updated_at`), so it never outranks a name they give.
 
 E-mail addresses and names are PII: never logged.
 """
@@ -35,11 +36,11 @@ from brain_api.services.portal.patient_access import (
     _reserve_otp_send,
     _scoped_code_hash,
     _upsert,
+    account_display_name,
     add_clinic,
     generate_otp_code,
     normalize_email,
     open_account,
-    set_identity_name,
 )
 
 logger = get_logger(__name__)
@@ -280,6 +281,17 @@ async def send_code(
     return row, sent
 
 
+async def adopt_account_name(session: AsyncSession, patient: MessagePatient) -> None:
+    """Give a patient without a name here the one they gave at another of their clinics, if any
+    (what `add_clinic` does for a new clinic). Commits when there was one."""
+    if patient.name or patient.account_id is None:
+        return
+    name = await account_display_name(session, patient.account_id)
+    if name:
+        patient.name = name
+        await session.commit()
+
+
 async def await_name(
     session: AsyncSession, patient: MessagePatient, actor_id: UUID | None
 ) -> StaffPatientRegistration:
@@ -349,8 +361,9 @@ async def finish_with_name(
         return None
     # The patient may have typed their own name in the chat meanwhile: theirs stays.
     await session.refresh(patient)
+    await adopt_account_name(session, patient)
     if not patient.name:
-        await set_identity_name(session, tenant_id, patient.id, name)
+        patient.name = name
     await discard(session, tenant_id, registration_id)
     logger.info("staff_patient_named", tenant_id=str(tenant_id))
     return patient

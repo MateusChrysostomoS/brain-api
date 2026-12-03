@@ -30,6 +30,7 @@ from brain_api.services.portal import staff_patients
 from tests.test_patient_access import PATIENT_EMAIL, _login
 
 TEMPLATE = staff_patients.REGISTRATION_EMAIL_TEMPLATE
+SEARCH = "/doctor/portal-patients/search"
 ROOT = "/doctor/patient-registrations"
 
 
@@ -130,7 +131,7 @@ async def test_a_person_without_an_account_is_registered_with_code_and_name(pcli
     assert named.json()["status"] == "registered"
     assert (patient["name"], patient["email"]) == ("Nova Pessoa", "nova.pessoa@exemplo.com")
     assert await _pending(client, staff) == []
-    found = (await client.get("/doctor/portal-patients?q=nova", headers=staff)).json()
+    found = (await client.post(SEARCH, headers=staff, json={"q": "nova"})).json()
     assert found == {"items": [patient], "truncated": False}
     # The clinic got a patient, not a way into the patient's account.
     assert await _count(sessionmaker, MessagePatientSession) == 0
@@ -220,6 +221,35 @@ async def test_the_patients_own_name_wins_over_the_clinics(pclient):
         f"{ROOT}/{registration['id']}/name", headers=staff, json={"name": "Outro"}
     )
     assert named.json()["patient"]["name"] == "Nome Dito Pela Paciente"
+
+
+async def test_a_name_given_at_another_clinic_wins_over_the_clinics(pclient):
+    """Nameless here, "Maria Silva" elsewhere: the clinic is not even asked for a name."""
+    client, sessionmaker, seed = pclient
+    await _registered(sessionmaker, seed.both, PATIENT_EMAIL, None)
+    staff = await _staff(sessionmaker, seed.both)
+    registration = (await _start(client, staff))["registration"]
+    await _registered(sessionmaker, seed.only_secretaria, PATIENT_EMAIL, "Maria Silva")
+    named = await client.post(
+        f"{ROOT}/{registration['id']}/name", headers=staff, json={"name": "Mari S."}
+    )
+    assert named.json()["patient"]["name"] == "Maria Silva"
+    async with sessionmaker() as session, session.begin():
+        row = await session.get(MessagePatient, uuid.UUID(named.json()["patient"]["patient_ref"]))
+        row.name = None
+    again = await _start(client, staff)
+    assert (again["status"], again["patient"]["name"]) == ("already_registered", "Maria Silva")
+
+
+async def test_the_clinics_name_never_outranks_one_the_patient_gives(pclient):
+    client, sessionmaker, seed = pclient
+    ref = await _registered(sessionmaker, seed.both, PATIENT_EMAIL, None)
+    staff = await _staff(sessionmaker, seed.both)
+    registration = (await _start(client, staff))["registration"]
+    await client.post(f"{ROOT}/{registration['id']}/name", headers=staff, json={"name": "Mari S."})
+    async with sessionmaker() as session:
+        patient = await session.get(MessagePatient, ref)
+        assert (patient.name, patient.name_updated_at) == ("Mari S.", None)
 
 
 # --- The code ------------------------------------------------------------------------------
@@ -392,9 +422,7 @@ async def test_the_list_has_only_this_clinics_registered_patients(pclient):
     staff = await _staff(sessionmaker, seed.both, role="doctor")
 
     async def search(q: str, limit: int = 20) -> dict:
-        resp = await client.get(
-            "/doctor/portal-patients", headers=staff, params={"q": q, "limit": limit}
-        )
+        resp = await client.post(SEARCH, headers=staff, json={"q": q, "limit": limit})
         assert resp.status_code == 200, resp.text
         return resp.json()
 
@@ -408,7 +436,7 @@ async def test_the_list_has_only_this_clinics_registered_patients(pclient):
 async def test_only_the_clinic_team_enters(pclient):
     anonymous, _, _ = pclient
     for method, path in (
-        ("GET", "/doctor/portal-patients"),
+        ("POST", SEARCH),
         ("GET", ROOT),
         ("POST", ROOT),
         ("DELETE", f"{ROOT}/{uuid.uuid4()}"),

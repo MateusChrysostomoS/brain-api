@@ -32,7 +32,7 @@ from brain_api.api import (
     team,
     tenant_patient_cleanup,
 )
-from brain_api.api.portal import internal as portal_internal, patient_access
+from brain_api.api.portal import internal as portal_internal, patient_access, staff_patients
 from brain_api.config import get_settings
 from brain_api.core.database import async_session_factory
 from brain_api.core.logging import get_logger, setup_logging
@@ -103,6 +103,8 @@ def create_app() -> FastAPI:
     app.include_router(patient_access.router)
     app.include_router(internal.router)
     app.include_router(portal_internal.router)
+    app.include_router(staff_patients.router)
+    app.include_router(staff_patients.internal_router)
     app.include_router(internal_precheck.router)
     return app
 

@@ -294,6 +294,7 @@ async def otp_expiry_loop(session_factory: async_sessionmaker[AsyncSession]) -> 
     maintenance loop of the API process, and the reconciliation must not depend on the opt-in
     retention job being enabled.
     """
+    from brain_api.services.portal.staff_patients import purge_stale_registrations
     from brain_api.services.portal.visit_merge_reconcile import reconcile_merge_requests
 
     while True:
@@ -309,6 +310,7 @@ async def otp_expiry_loop(session_factory: async_sessionmaker[AsyncSession]) -> 
                 ))
                 await session.execute(delete(challenge).where(challenge.expires_at < now))
                 await purge_expired_codes(session)
+                await purge_stale_registrations(session)
         except Exception as exc:  # noqa: BLE001 - a transient DB failure can retry next round
             logger.warning("patient_otp_expiry_failed", error_type=type(exc).__name__)
         await reconcile_merge_requests(session_factory)  # never raises

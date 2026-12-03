@@ -106,6 +106,25 @@ TEMPLATES: dict[str, EmailTemplate] = {
             "— Equipe Brain"
         ),
     ),
+    # The clinic is registering this patient — services/portal/staff_patients.py (TASK-112).
+    # Unlike the login code, the patient is EXPECTED to tell this one to the clinic, so the
+    # message says who asked and that silence is the right answer to an unknown request.
+    "staff_patient_registration": EmailTemplate(
+        subject="{clinic_name} quer cadastrar você — Brain",
+        body=(
+            "Olá!\n\n"
+            "{clinic_name} está fazendo o seu cadastro na Brain para marcar e "
+            "acompanhar as suas consultas.\n\n"
+            "Seu código é:\n\n"
+            "{code}\n\n"
+            "Se você está falando com a clínica, diga este código para a pessoa que está "
+            "atendendo você. Ele vale por {ttl_hours} horas, serve só para esse cadastro e "
+            "não abre a sua conta.\n\n"
+            "Se você não reconhece esse pedido, não diga o código a ninguém e ignore este "
+            "e-mail: nada será cadastrado.\n\n"
+            "— Equipe Brain"
+        ),
+    ),
     # Payment overdue or canceled — services/payment_notices.py (TASK-093), to each active
     # gestor of the clinic. ONLY the clinic name and the link to Brain's billing screen.
     "payment_attention": EmailTemplate(

@@ -29,6 +29,7 @@ from brain_api.models.patient_access import (
     PatientConsentEvent,
 )
 from brain_api.models.privacy_request import PrivacyRequest
+from brain_api.models.staff_patient_registration import StaffPatientRegistration
 from brain_api.models.tenant import Tenant
 from brain_api.schemas.tenant_patient_cleanup import CleanupRequest, CleanupResult, ProductResult
 
@@ -112,6 +113,7 @@ async def _brain_scope(session: AsyncSession, tenant_id: UUID, *, lock_accounts:
     )
     scopes = {
         MessagePendingSession: MessagePendingSession.tenant_id == tenant_id,
+        StaffPatientRegistration: StaffPatientRegistration.tenant_id == tenant_id,
         MessagePatientOtp: MessagePatientOtp.tenant_id == tenant_id,
         PatientConsentEvent: PatientConsentEvent.tenant_id == tenant_id,
         MessagePatientSession: or_(

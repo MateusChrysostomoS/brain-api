@@ -36,6 +36,7 @@ from brain_api.models.staff_account import (
     StaffMembershipInvite,
 )
 from brain_api.models.staff_password_reset_code import StaffPasswordResetCode
+from brain_api.models.staff_patient_registration import StaffPatientRegistration
 from brain_api.models.tenant import Tenant
 from brain_api.models.usage_event import UsageEvent
 from brain_api.models.user import User
@@ -63,6 +64,7 @@ __all__ = [
     "SignupIntent",
     "SignupTrialClaim",
     "StaffPasswordResetCode",
+    "StaffPatientRegistration",
     "StaffAccount",
     "StaffAccountResetCode",
     "StaffAccountSession",

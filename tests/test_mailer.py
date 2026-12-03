@@ -31,6 +31,12 @@ CALLER_VARIABLES = {
     },
     "patient_access_otp": {"code": "654321", "ttl_minutes": 10},
     "signup_email_code": {"code": "87654321", "ttl_minutes": 10},
+    # TASK-112 — services/portal/staff_patients.py: the clinic registers a patient.
+    "staff_patient_registration": {
+        "clinic_name": "Clínica X",
+        "code": "123456",
+        "ttl_hours": 24,
+    },
     # TASK-093 — services/payment_notices.py: clinic name + billing link, nothing else.
     "payment_attention": {
         "clinic_name": "Clínica X",

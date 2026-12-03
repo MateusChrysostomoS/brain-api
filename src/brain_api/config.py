@@ -421,6 +421,19 @@ class Settings(BaseSettings):
     # them; while either window is full every guess — right or wrong — is refused.
     PATIENT_OTP_FAIL_MAX_PER_HOUR: int = 10
     PATIENT_OTP_FAIL_MAX_PER_DAY: int = 20
+    # --- The clinic registers a patient by e-mail (TASK-112) ------------------------------
+    # The code is read out to the receptionist, often hours later (the patient checks the
+    # inbox at home), so it lives longer than a login code. What bounds guessing is
+    # PATIENT_OTP_MAX_ATTEMPTS per code plus the send ceilings below; and the code only ever
+    # finishes that one registration, it never opens the account.
+    STAFF_PATIENT_REGISTRATION_CODE_HOURS: int = 24
+    # An unfinished registration leaves the waiting list this long after its last code.
+    STAFF_PATIENT_REGISTRATION_KEEP_DAYS: int = 7
+    # Codes one clinic may send in total, and to one same address. <=0 disables.
+    STAFF_PATIENT_REGISTRATION_MAX_PER_HOUR: int = 60
+    STAFF_PATIENT_REGISTRATION_MAX_PER_DAY: int = 200
+    STAFF_PATIENT_REGISTRATION_EMAIL_MAX_PER_HOUR: int = 3
+    STAFF_PATIENT_REGISTRATION_EMAIL_MAX_PER_DAY: int = 5
     # Per-ACCOUNT budget for the authenticated routes that hand out a clinic session without
     # a code: POST /patient-access/clinics (the invite) and the transition-only
     # POST /patient-access/siblings/{tenant_id}/confirm. Keyed by the account, not the IP

@@ -37,7 +37,8 @@ The rules each part follows:
 import asyncio
 import hmac
 import secrets
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -51,7 +52,7 @@ from brain_api.config import get_settings
 from brain_api.core.email_mask import mask_email
 from brain_api.core.invite_codes import parse_invite
 from brain_api.core.logging import get_logger
-from brain_api.core.ratelimit import PersistentWindowLimiter
+from brain_api.core.ratelimit import PersistentWindowLimiter, SlidingWindowLimiter
 from brain_api.core.security import generate_refresh_token, hash_refresh_token
 from brain_api.models import Tenant
 from brain_api.models.patient_access import (
@@ -67,6 +68,7 @@ from brain_api.models.patient_access import (
     MessagePendingSession,
     PatientConsentEvent,
 )
+from brain_api.services.portal import pending_email
 from brain_api.services.signup_verification import purge_expired_codes
 
 logger = get_logger(__name__)
@@ -133,6 +135,34 @@ class OtpRateLimited(Exception):
     """The inbox has reached its durable send budget."""
 
 
+class PendingOtpUnavailable(Exception):
+    """Storage refused an OTP operation. The original error may include personal data."""
+
+
+@contextmanager
+def protect_pending_otp_storage(tenant_id: UUID, operation: str = "read"):
+    try:
+        yield
+    except (SQLAlchemyError, pending_email.EmailStoreUnavailable) as exc:
+        logger.warning(
+            "patient_pending_otp_storage_unavailable",
+            operation=operation,
+            tenant_id=str(tenant_id),
+            error_type=type(exc).__name__,
+        )
+        raise PendingOtpUnavailable from None
+
+
+pending_otp_request_limiter = SlidingWindowLimiter(
+    "pending_otp_request",
+    lambda: get_settings().PATIENT_OTP_EMAIL_RATE_LIMIT_PER_MIN,
+)
+pending_otp_verify_limiter = SlidingWindowLimiter(
+    "pending_otp_verify",
+    lambda: get_settings().PATIENT_VERIFY_RATE_LIMIT_PER_MIN,
+)
+
+
 _legacy_fail_ceiling = PersistentWindowLimiter(
     "patient_otp_fail",
     lambda: (
@@ -150,6 +180,36 @@ async def _reserve_otp_send(session: AsyncSession, address: str, now: datetime) 
     if minute_limit <= 0 and hour_limit <= 0 and day_limit <= 0:
         return
     budget = MessagePatientOtpBudget
+    address_key = pending_email.otp_address_key(address)
+    # Move existing counters under the new key before reserving another send. DELETE locks
+    # the old row, so two concurrent first requests cannot both copy or discard the budget.
+    windows = (
+        ("minute", timedelta(minutes=1)),
+        ("hour", timedelta(hours=1)),
+        ("day", timedelta(days=1)),
+    )
+    counter_columns = [
+        getattr(budget, f"{name}_{suffix}")
+        for name, _ in windows
+        for suffix in ("started_at", "count")
+    ]
+    legacy = (await session.execute(
+        delete(budget).where(budget.email == address).returning(*counter_columns)
+    )).mappings().one_or_none()
+    if legacy is not None:
+        moved = _upsert(session, budget).values(email=address_key, **legacy)
+        merged = {}
+        for name, duration in windows:
+            start, count = f"{name}_started_at", f"{name}_count"
+            stamp, hits = getattr(budget, start), getattr(budget, count)
+            old_stamp, old_hits = getattr(moved.excluded, start), getattr(moved.excluded, count)
+            cutoff = now - duration
+            merged[start] = case((stamp >= old_stamp, stamp), else_=old_stamp)
+            merged[count] = (
+                case((stamp > cutoff, hits), else_=0)
+                + case((old_stamp > cutoff, old_hits), else_=0)
+            )
+        await session.execute(moved.on_conflict_do_update(index_elements=["email"], set_=merged))
     minute_reset = budget.minute_started_at <= now - timedelta(minutes=1)
     hour_reset = budget.hour_started_at <= now - timedelta(hours=1)
     day_reset = budget.day_started_at <= now - timedelta(days=1)
@@ -163,7 +223,7 @@ async def _reserve_otp_send(session: AsyncSession, address: str, now: datetime) 
     reserved = await session.scalar(
         _upsert(session, budget)
         .values(
-            email=address,
+            email=address_key,
             minute_started_at=now,
             minute_count=1,
             hour_started_at=now,
@@ -193,6 +253,22 @@ async def _issue_scoped_otp(session: AsyncSession, address: str, scope: str, now
     """Reserve a send and issue within the caller's transaction."""
     await _reserve_otp_send(session, address, now)
     challenge = MessagePatientScopedOtp
+    address_key = pending_email.otp_address_key(address)
+    scope_hash = hash_refresh_token(scope)
+    # Preserve the outstanding challenge's failed guesses when the first resend arrives
+    # after deployment. A change of storage key must not open a fresh guessing window.
+    legacy = (await session.execute(
+        delete(challenge)
+        .where(challenge.email == address, challenge.scope_hash == scope_hash)
+        .returning(
+            challenge.code_hash, challenge.expires_at, challenge.attempts, challenge.consumed_at
+        )
+    )).mappings().one_or_none()
+    if legacy is not None:
+        await session.execute(
+            _upsert(session, challenge).values(email=address_key, scope_hash=scope_hash, **legacy)
+            .on_conflict_do_nothing(index_elements=["email", "scope_hash"])
+        )
     code = generate_otp_code()
     fresh = {
         "code_hash": _scoped_code_hash(address, scope, code),
@@ -201,7 +277,7 @@ async def _issue_scoped_otp(session: AsyncSession, address: str, scope: str, now
     }
     issued = await session.scalar(
         _upsert(session, challenge)
-        .values(email=address, scope_hash=hash_refresh_token(scope), attempts=0, **fresh)
+        .values(email=address_key, scope_hash=scope_hash, attempts=0, **fresh)
         .on_conflict_do_update(
             index_elements=["email", "scope_hash"],
             where=or_(
@@ -283,7 +359,14 @@ async def verify_account_otp(
             await _legacy_fail_ceiling.clear(session, address)
         return verified
     challenge = MessagePatientScopedOtp
-    lookup = (challenge.email == address) & (challenge.scope_hash == hash_refresh_token(scope))
+    scope_hash = hash_refresh_token(scope)
+    address_key = pending_email.otp_address_key(address)
+    keyed = await session.scalar(
+        select(challenge.email).where(
+            challenge.email == address_key, challenge.scope_hash == scope_hash
+        )
+    )
+    lookup = (challenge.email == (keyed or address)) & (challenge.scope_hash == scope_hash)
     return await _consume_otp(session, challenge, lookup, _scoped_code_hash(address, scope, code))
 
 
@@ -333,7 +416,9 @@ async def _ensure_account(session: AsyncSession, address: str) -> MessagePatient
     return account
 
 
-async def open_account(session: AsyncSession, email: str) -> MessagePatientAccount:
+async def open_account(
+    session: AsyncSession, email: str, *, commit: bool = True
+) -> MessagePatientAccount:
     """Get-or-create the account of an address a code JUST proved, stamp it, commit.
 
     Adopts the address's pre-account identities that carry a confirmed link — nothing else
@@ -342,7 +427,8 @@ async def open_account(session: AsyncSession, email: str) -> MessagePatientAccou
     account = await _ensure_account(session, normalize_email(email))
     account.last_seen_at = datetime.now(UTC)
     await _adopt(session, account, own=None)
-    await session.commit()
+    if commit:
+        await session.commit()
     return account
 
 
@@ -433,7 +519,7 @@ async def resolve_invite(session: AsyncSession, raw: str) -> Tenant | None:
 
 
 async def add_clinic(
-    session: AsyncSession, account: MessagePatientAccount, tenant: Tenant
+    session: AsyncSession, account: MessagePatientAccount, tenant: Tenant, *, commit: bool = True
 ) -> MessagePatient | None:
     """Put `tenant` in the account and return the account's identity there. Idempotent.
 
@@ -493,7 +579,8 @@ async def add_clinic(
             ),
         )
     )
-    await session.commit()
+    if commit:
+        await session.commit()
     # The clinic and a count only — no handle: add events seconds apart from one client would
     # otherwise line up one person's handles across clinics.
     logger.info(
@@ -525,23 +612,6 @@ async def account_display_name(session: AsyncSession, account_id: UUID) -> str |
         )
         .limit(1)
     )
-
-
-async def account_name_for_proven_email(session: AsyncSession, email: str) -> str | None:
-    """The display name of the account that owns `email` — ONLY once a code proved it.
-
-    Called by the pending-code verification, the moment the address is proven and the
-    visit is about to join that account (`/pending/complete`): the same proof that joins
-    them is what lets the clinic learn the name. Never call it with an unproven address.
-    """
-    account_id = await session.scalar(
-        select(MessagePatientAccount.id).where(
-            MessagePatientAccount.email == normalize_email(email)
-        )
-    )
-    if account_id is None:
-        return None
-    return await account_display_name(session, account_id)
 
 
 async def set_identity_name(
@@ -852,6 +922,7 @@ async def revoke_account_sessions(session: AsyncSession, email: str) -> int:
             MessagePendingSession.revoked_at.is_(None),
             or_(
                 MessagePendingSession.email == address,
+                MessagePendingSession.email_fingerprint == pending_email.fingerprint(address),
                 MessagePendingSession.patient_id.in_(identity_ids),
                 MessagePendingSession.superseded_by.in_(identity_ids),
             ),
@@ -1036,8 +1107,8 @@ async def claim_pending_email(
                 select(MessagePatientAccount.id).where(MessagePatientAccount.email == address)
             )
         ) is not None
-        claimed = await session.scalar(
-            update(MessagePendingSession)
+        pending = await session.scalar(
+            select(MessagePendingSession)
             .where(
                 MessagePendingSession.patient_id == patient_ref,
                 MessagePendingSession.tenant_id == tenant_id,
@@ -1045,21 +1116,19 @@ async def claim_pending_email(
                 MessagePendingSession.verified_at.is_(None),
                 MessagePendingSession.expires_at > now,
             )
-            .values(
-                email=address,
-                claimed_at=now,
-                otp_requested_at=case(
-                    (
-                        MessagePendingSession.email == address,
-                        MessagePendingSession.otp_requested_at,
-                    ),
-                    else_=None,
-                ),
-            )
-            .returning(MessagePendingSession.id)
+            .with_for_update()
         )
+        if pending is None:
+            return None
+        fingerprint = pending_email.fingerprint(address)
+        await pending_email.record(pending, address, fingerprint)
+        if pending.email_fingerprint != fingerprint and pending.email != address:
+            pending.otp_requested_at = None
+        pending.email = None
+        pending.email_fingerprint = fingerprint
+        pending.claimed_at = now
         await session.commit()
-    except SQLAlchemyError as exc:
+    except (SQLAlchemyError, pending_email.EmailStoreUnavailable) as exc:
         # The type only: the message and the parameters name the inbox.
         logger.warning(
             "patient_pending_email_claim_failed",
@@ -1067,44 +1136,64 @@ async def claim_pending_email(
             error_type=type(exc).__name__,
         )
         raise PendingEmailClaimFailed from None
-    if claimed is None:
-        return None
     return PendingEmailClaim(
         account_exists=account_exists,
         email_masked=mask_email(address) if account_exists else None,
     )
 
 
+@dataclass(frozen=True)
+class PendingOtpDelivery:
+    address: str = field(repr=False)
+    code: str = field(repr=False)
+
+
+def _same_pending_claim(pending: MessagePendingSession):
+    return and_(
+        MessagePendingSession.id == pending.id,
+        MessagePendingSession.claimed_at == pending.claimed_at,
+        MessagePendingSession.email == pending.email,
+        MessagePendingSession.email_fingerprint == pending.email_fingerprint,
+    )
+
+
 async def issue_pending_otp(
     session: AsyncSession, pending: MessagePendingSession
-) -> str | None:
+) -> PendingOtpDelivery | None:
     """Issue the account challenge for THIS unverified visit and stamp its chat state.
 
-    Returns the raw code only to the caller that immediately hands it to the transactional
-    e-mail job. It is never stored or logged. `None` means the visit is no longer mutable or
-    has no claimed address.
+    Returns the address and raw code only to the caller that hands them to the mailer.
+    `None` means the visit changed after the caller read it.
     """
     now = datetime.now(UTC)
-    address = await session.scalar(
+    pending_id = await session.scalar(
         update(MessagePendingSession)
         .where(
-            MessagePendingSession.id == pending.id,
-            MessagePendingSession.email == pending.email,
-            MessagePendingSession.email.is_not(None),
+            _same_pending_claim(pending),
             MessagePendingSession.revoked_at.is_(None),
             MessagePendingSession.verified_at.is_(None),
             MessagePendingSession.expires_at > now,
         )
         .values(otp_requested_at=now)
-        .returning(MessagePendingSession.email)
+        .returning(MessagePendingSession.id)
         .execution_options(synchronize_session=False)
     )
+    if pending_id is None:
+        return None
+    address = await pending_email.read(pending)
     if address is None:
         return None
     code = await _issue_scoped_otp(session, address, f"pending:{pending.id}", now)
+    fingerprint = pending_email.fingerprint(address)
+    await pending_email.record(pending, address, fingerprint)
+    await session.execute(
+        update(MessagePendingSession).where(MessagePendingSession.id == pending.id)
+        .values(email=None, email_fingerprint=fingerprint)
+        .execution_options(synchronize_session=False)
+    )
     await session.refresh(pending)
     await session.commit()
-    return code
+    return PendingOtpDelivery(address, code)
 
 
 async def clear_failed_pending_otp_delivery(
@@ -1114,8 +1203,7 @@ async def clear_failed_pending_otp_delivery(
     await session.execute(
         update(MessagePendingSession)
         .where(
-            MessagePendingSession.id == pending.id,
-            MessagePendingSession.email == pending.email,
+            _same_pending_claim(pending),
             MessagePendingSession.otp_requested_at == pending.otp_requested_at,
         )
         .values(otp_requested_at=None)
@@ -1192,26 +1280,50 @@ async def verify_pending_identity(
     and deliberately leaves `revoked_at` empty. The browser that already owns the pending
     bearer exchanges it afterwards; no credential ever rides in the chat transcript.
     """
-    if not _pending_is_live(pending, datetime.now(UTC)) or pending.email is None:
+    if not _pending_is_live(pending, datetime.now(UTC)):
+        return None
+    address = await pending_email.read(pending)
+    if address is None:
         return None
     clinic = await channel_open_tenant(session, pending.tenant_id)
     if clinic is None or not pending_otp_is_active(pending):
         return None
     scope = f"pending:{pending.id}"
-    has_scoped_challenge = await session.scalar(
-        select(MessagePatientScopedOtp.scope_hash).where(
-            MessagePatientScopedOtp.email == pending.email,
-            MessagePatientScopedOtp.scope_hash == hash_refresh_token(scope),
+    if pending.email_fingerprint is None:
+        has_scoped_challenge = await session.scalar(
+            select(MessagePatientScopedOtp.scope_hash).where(
+                MessagePatientScopedOtp.email.in_(
+                    (pending_email.otp_address_key(address), address)
+                ),
+                MessagePatientScopedOtp.scope_hash == hash_refresh_token(scope),
+            ).limit(1)
         )
-    )
-    if not await verify_account_otp(
-        session, pending.email, code, scope=scope if has_scoped_challenge else None
-    ):
+        # Pre-deployment, truly unscoped codes used the previous challenge table.
+        if has_scoped_challenge is None:
+            scope = None
+    if not await verify_account_otp(session, address, code, scope=scope):
         return None
 
-    account = await open_account(session, pending.email)
+    # Verify spends its challenge in its own transaction. Reacquire the visit and require the
+    # exact same claim and send marker before any account, clinic consent or adoption is written.
+    now = datetime.now(UTC)
+    still_current = await session.scalar(
+        select(MessagePendingSession.id)
+        .where(
+            _same_pending_claim(pending),
+            MessagePendingSession.otp_requested_at == pending.otp_requested_at,
+            MessagePendingSession.revoked_at.is_(None),
+            MessagePendingSession.verified_at.is_(None),
+            MessagePendingSession.expires_at > now,
+        )
+        .with_for_update()
+    )
+    if still_current is None:
+        return None
+    fingerprint = pending.email_fingerprint
+    account = await open_account(session, address, commit=False)
     handle_kept = await adopt_pending_identity(session, pending, account.email)
-    canonical = await add_clinic(session, account, clinic)
+    canonical = await add_clinic(session, account, clinic, commit=False)
     if canonical is None:  # defensive: the address cannot belong to another account
         return None
 
@@ -1219,15 +1331,13 @@ async def verify_pending_identity(
     verified_at = await session.scalar(
         update(MessagePendingSession)
         .where(
-            MessagePendingSession.id == pending.id,
-            MessagePendingSession.email == account.email,
-            MessagePendingSession.revoked_at.is_(None),
-            MessagePendingSession.verified_at.is_(None),
-            MessagePendingSession.expires_at > now,
+            MessagePendingSession.id == still_current,
         )
         .values(
             verified_at=now,
             superseded_by=canonical.id if canonical.id != pending.patient_id else None,
+            email=None,
+            email_fingerprint=None,
         )
         .returning(MessagePendingSession.verified_at)
         .execution_options(synchronize_session=False)
@@ -1236,6 +1346,7 @@ async def verify_pending_identity(
     if verified_at is None:
         return None
     await session.refresh(pending)
+    await pending_email.forget(pending, fingerprint)
     logger.info(
         "patient_pending_identity_verified",
         tenant_id=str(pending.tenant_id),
@@ -1246,6 +1357,19 @@ async def verify_pending_identity(
         canonical=canonical,
         handle_kept=handle_kept,
     )
+
+
+async def pending_verified_account_name(
+    session: AsyncSession, pending: MessagePendingSession
+) -> str | None:
+    canonical = await session.get(MessagePatient, pending.superseded_by or pending.patient_id)
+    if (
+        canonical is None
+        or canonical.tenant_id != pending.tenant_id
+        or canonical.account_id is None
+    ):
+        return None
+    return await account_display_name(session, canonical.account_id)
 
 
 async def complete_pending_identity(

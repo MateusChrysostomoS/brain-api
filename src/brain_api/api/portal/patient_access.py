@@ -118,7 +118,7 @@ from brain_api.schemas.portal.patient_access import (
 )
 from brain_api.services import mailer, message_switchboard
 from brain_api.services.entitlements import resolve_entitlement
-from brain_api.services.portal import patient_access, visit_merge_reconcile
+from brain_api.services.portal import patient_access, pending_email, visit_merge_reconcile
 
 logger = get_logger(__name__)
 
@@ -173,6 +173,10 @@ _message_limiter = SlidingWindowLimiter(
 _pending_message_limiter = SlidingWindowLimiter(
     "patient_pending_message",
     lambda: get_settings().PATIENT_PENDING_MESSAGE_RATE_LIMIT_PER_MIN,
+)
+_pending_secretaria_origin_limiter = SlidingWindowLimiter(
+    "patient_pending_secretaria_origin",
+    lambda: get_settings().PATIENT_PENDING_SECRETARIA_ORIGIN_RATE_LIMIT_PER_MIN,
 )
 # An eighth, for the paged lists (TASK-082). Keyed by the patient HANDLE — the identity the session
 # names, so it holds for a pending visitor and a verified patient alike — and spent by every
@@ -1269,6 +1273,8 @@ async def _relay_send(
     if _media_type(request) == "multipart/form-data":
         return await _relay_attachment(request, product, patient, verified)
 
+    if not verified and product == message_switchboard.PRODUCT_SECRETARIA:
+        _require_pending_secretaria_origin(request)
     if not _message_limiter.allow(str(patient.id)) or (
         not verified and not _pending_message_limiter.allow(str(patient.tenant_id))
     ):
@@ -1300,6 +1306,11 @@ def _check_pending_turn_budget(patient: MessagePatient, verified: bool) -> None:
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests")
 
 
+def _require_pending_secretaria_origin(request: Request) -> None:
+    if not _pending_secretaria_origin_limiter.allow(client_ip(request)):
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests")
+
+
 @router.get(
     "/threads/{product}/messages",
     response_model=RelayOut,
@@ -1313,6 +1324,7 @@ def _check_pending_turn_budget(patient: MessagePatient, verified: bool) -> None:
     },
 )
 async def poll_thread_messages(
+    response: Response,
     product: str = Path(description="secretaria | precheck."),
     since: str | None = Query(
         default=None,
@@ -1362,6 +1374,8 @@ async def poll_thread_messages(
         before=before,
         limit=limit,
     )
+    if product == message_switchboard.PRODUCT_SECRETARIA:
+        response.headers["Cache-Control"] = "private, no-store"
     return RelayOut(product=product, payload=result, at=datetime.now(UTC))
 
 
@@ -2111,6 +2125,10 @@ async def open_pending(
 
     # The clinic and whether this was a resume — never the handle, never the address.
     logger.info("patient_pending_opened", tenant_id=str(clinic.id), resumed=resumed)
+    with patient_access.protect_pending_otp_storage(pending.tenant_id):
+        email_claimed = (
+            pending.verified_at is not None or await pending_email.read(pending) is not None
+        )
     return PendingSessionOut(
         session_kind="pending",
         pending_token=create_patient_pending_token(
@@ -2121,7 +2139,7 @@ async def open_pending(
         clinic_name=clinic.clinic_name,
         patient_ref=patient.id,
         products=products,
-        email_claimed=pending.email is not None,
+        email_claimed=email_claimed,
     )
 
 
@@ -2142,11 +2160,13 @@ async def pending_status(
     """
     _, pending = visit
     if pending.verified_at is None:
+        await session.close()
+        with patient_access.protect_pending_otp_storage(pending.tenant_id):
+            if await pending_email.read(pending) is None:
+                return PendingProgressOut(state="pending_unclaimed")
         if patient_access.pending_otp_is_active(pending):
             return PendingProgressOut(state="otp_sent")
-        if pending.email is not None:
-            return PendingProgressOut(state="pending_claimed")
-        return PendingProgressOut(state="pending_unclaimed")
+        return PendingProgressOut(state="pending_claimed")
     if pending.superseded_by is None or pending.superseded_by == pending.patient_id:
         return PendingProgressOut(state="verified")
     # Read before releasing the connection, which must not be held through the upstream hop
@@ -2220,12 +2240,33 @@ async def complete_pending(
     )
 
 
+async def _has_secretaria_portal(session: AsyncSession, tenant_id: UUID) -> bool:
+    settings = get_settings()
+    if not (
+        settings.SECRETARIA_BASE_URL
+        or settings.SECRETARIA_API_KEY
+        or settings.SECRETARIA_API_KEY_PREVIOUS
+    ):
+        return False
+    ent = await resolve_entitlement(session, tenant_id)
+    return message_switchboard.PRODUCT_SECRETARIA in message_switchboard.available_products(ent)
+
+
+async def _pending_otp_is_paused(session: AsyncSession, pending: MessagePendingSession) -> bool:
+    # The read above ends before the network hop. A burst of calls to slow upstream
+    # must not keep the database connections needed by the rest of the Portal.
+    await session.commit()
+    return await message_switchboard.pending_otp_is_paused(
+        tenant_id=pending.tenant_id, patient_ref=pending.patient_id
+    )
+
+
 @router.post(
     "/pending/request-otp",
     response_model=MessageOut,
     summary="E-mail the code to the address THIS conversation captured",
     description=(
-        "Takes no address: the one used is `message_pending_sessions.email`, written by "
+        "Takes no address: the one used was captured by "
         "secretarIA over the internal leg when the patient typed it in the chat. Always the "
         "same 200 body once the visit has one."
     ),
@@ -2233,6 +2274,7 @@ async def complete_pending(
         401: {"description": "Missing or invalid pending token."},
         409: {"description": "This conversation has not captured an e-mail yet."},
         429: {"description": "Rate limited (per-IP and per-address budgets)."},
+        503: {"description": "The conversation's code service is temporarily unavailable."},
     },
 )
 async def request_pending_otp(
@@ -2253,24 +2295,31 @@ async def request_pending_otp(
     inbox a distributed attacker would flood).
     """
     _, pending = visit
-    if pending.email is None:
-        raise HTTPException(status.HTTP_409_CONFLICT, _PENDING_EMAIL_MISSING)
-    address = pending.email
     if not _ip_limiter.allow(client_ip(request)):
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests")
+    if await _has_secretaria_portal(session, pending.tenant_id):
+        _require_pending_secretaria_origin(request)
+        if not patient_access.pending_otp_request_limiter.allow(str(pending.id)):
+            return MessageOut(detail=_OTP_REQUEST_MESSAGE)
+        if await _pending_otp_is_paused(session, pending):
+            return MessageOut(detail=_OTP_REQUEST_MESSAGE)
+    with patient_access.protect_pending_otp_storage(pending.tenant_id):
+        if await pending_email.read(pending) is None:
+            raise HTTPException(status.HTTP_409_CONFLICT, _PENDING_EMAIL_MISSING)
 
     try:
-        code = await patient_access.issue_pending_otp(session, pending)
+        with patient_access.protect_pending_otp_storage(pending.tenant_id, "request"):
+            delivery = await patient_access.issue_pending_otp(session, pending)
     except patient_access.OtpRateLimited:
         return MessageOut(detail=_OTP_REQUEST_MESSAGE)
-    if code is None:
+    if delivery is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, _OTP_INVALID)
     # Fail-soft and AFTER the response (TASK-056), like request_otp above.
     background.add_task(
         mailer.send_email,
-        address,
+        delivery.address,
         _OTP_EMAIL_TEMPLATE,
-        {"code": code, "ttl_minutes": get_settings().PATIENT_OTP_EXPIRE_MINUTES},
+        {"code": delivery.code, "ttl_minutes": get_settings().PATIENT_OTP_EXPIRE_MINUTES},
     )
     logger.info("patient_pending_otp_requested", tenant_id=str(pending.tenant_id))
     return MessageOut(detail=_OTP_REQUEST_MESSAGE)
@@ -2285,6 +2334,7 @@ async def request_pending_otp(
         401: {"description": "Missing or invalid pending token."},
         409: {"description": "This conversation has not captured an e-mail yet."},
         429: {"description": "Rate limited (per-IP verify budget)."},
+        503: {"description": "The conversation's code service is temporarily unavailable."},
     },
 )
 async def verify_pending_otp(
@@ -2320,21 +2370,24 @@ async def verify_pending_otp(
     _, pending = visit
     if not _verify_limiter.allow(client_ip(request)):
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests")
-    if pending.email is None:
-        raise HTTPException(status.HTTP_409_CONFLICT, _PENDING_EMAIL_MISSING)
-
-    verified = (
-        await patient_access.verify_pending_identity(session, pending, payload.code)
-        if pending.verified_at is None
-        else None
-    )
-    if pending.verified_at is None and verified is None:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, _OTP_INVALID)
+    if pending.verified_at is None and await _has_secretaria_portal(session, pending.tenant_id):
+        if not patient_access.pending_otp_verify_limiter.allow(str(pending.id)):
+            raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests")
+        if await _pending_otp_is_paused(session, pending):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, _OTP_INVALID)
+    if pending.verified_at is None:
+        with patient_access.protect_pending_otp_storage(pending.tenant_id, "verify"):
+            if await pending_email.read(pending) is None:
+                raise HTTPException(status.HTTP_409_CONFLICT, _PENDING_EMAIL_MISSING)
+            verified = await patient_access.verify_pending_identity(session, pending, payload.code)
+        if verified is None:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, _OTP_INVALID)
 
     # The legacy public route: it has never asked for a merge and must not start (M-22).
-    completed = await patient_access.complete_pending_identity(
-        session, pending, owes_merge_request=False
-    )
+    with patient_access.protect_pending_otp_storage(pending.tenant_id):
+        completed = await patient_access.complete_pending_identity(
+            session, pending, owes_merge_request=False
+        )
     if completed is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, _OTP_INVALID)
     account, canonical, raw_session, session_id = completed

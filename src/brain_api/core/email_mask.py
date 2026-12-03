@@ -81,6 +81,6 @@ def mask_email(address: str | None) -> str:
     # no character to show, and showing the mark alone would render as a dotted circle.
     if unicodedata.combining(first[0]) or unicodedata.combining(last[0]):
         return MASKED_PLACEHOLDER
-    if len(groups) == 1:
-        return f"{first}{MASKED_PLACEHOLDER}@{domain}"
-    return f"{first}{MASKED_PLACEHOLDER}{last}@{domain}"
+    end = last if len(groups) > 1 else ""
+    masked = f"{first}{MASKED_PLACEHOLDER}{end}@{domain}"
+    return MASKED_PLACEHOLDER if masked == unicodedata.normalize("NFC", address.strip()) else masked

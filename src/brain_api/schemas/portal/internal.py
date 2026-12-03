@@ -131,6 +131,12 @@ class PendingOtpRequestOut(BaseModel):
     email_masked: str
 
 
+class PendingOtpAddressOut(BaseModel):
+    """Short-lived sealed address for the service that renders the patient's help card."""
+
+    email_encrypted: str | None = Field(default=None, repr=False)
+
+
 class PendingOtpCancelOut(BaseModel):
     """`POST /internal/brain-message/pending-otp/cancel` response.
 

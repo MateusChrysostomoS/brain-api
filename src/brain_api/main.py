@@ -9,8 +9,9 @@ import contextlib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from brain_api.api import (
     admin,
@@ -37,7 +38,8 @@ from brain_api.config import get_settings
 from brain_api.core.database import async_session_factory
 from brain_api.core.logging import get_logger, setup_logging
 from brain_api.services import mailer
-from brain_api.services.portal.patient_access import otp_expiry_loop
+from brain_api.services.portal import pending_email
+from brain_api.services.portal.patient_access import PendingOtpUnavailable, otp_expiry_loop
 
 setup_logging()
 logger = get_logger(__name__)
@@ -66,6 +68,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         for task in maintenance:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+        await pending_email.close()
         logger.info("api_stopped")
 
 
@@ -76,6 +79,10 @@ def create_app() -> FastAPI:
         version="0.1.0",
         lifespan=lifespan,
     )
+
+    @app.exception_handler(PendingOtpUnavailable)
+    async def pending_otp_unavailable(_request: Request, _error: PendingOtpUnavailable):
+        return JSONResponse(status_code=503, content={"detail": "otp_unavailable"})
     # CORS for the Next.js Brain portal (origins are configurable per env).
     app.add_middleware(
         CORSMiddleware,

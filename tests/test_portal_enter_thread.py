@@ -33,6 +33,8 @@ def _spy(monkeypatch, status_code=200, payload=None):
         url = str(request.url)
         if "secretaria:8000" not in url and "precheck:8000" not in url:
             return await real_send(self, request, **kwargs)
+        if request.url.path == "/internal/brain-message/otp-silence":
+            return httpx.Response(200, json={"paused": False}, request=request)
         if request.url.path == OPEN_PATH:
             calls.append(
                 {

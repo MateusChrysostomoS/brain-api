@@ -134,6 +134,7 @@ class MessagePatientScopedOtp(Base):
 
     __tablename__ = "message_patient_scoped_otps"
 
+    # Kept under the legacy column name. New rows use a keyed digest of the address.
     email: Mapped[str] = mapped_column(String(255), primary_key=True)
     scope_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     code_hash: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -147,6 +148,7 @@ class MessagePatientOtpBudget(Base):
 
     __tablename__ = "message_patient_otp_budgets"
 
+    # Kept under the legacy column name. New rows use a keyed digest of the address.
     email: Mapped[str] = mapped_column(String(255), primary_key=True)
     minute_started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     minute_count: Mapped[int] = mapped_column(Integer)
@@ -335,11 +337,9 @@ class MessagePendingSession(Base):
     session cannot be mistaken for a login, and `_authenticate_patient` / `/refresh` never see
     one (auth-jwt-multitenant — a new kind of token gets a new kind of row).
 
-    `email` HERE IS CLAIMED, NEVER PROVEN. secretarIA writes it service-to-service when the
-    patient types it in the chat (`POST /internal/brain-message/pending-email`). It is a label
-    on the conversation and grants NOTHING: only `verify-otp` moves an address onto a
-    `MessagePatient` and into an account. Storing it here rather than on the identity is what
-    keeps an unproven address out of every query that means "this person's clinics".
+    A claimed address lives briefly in encrypted Redis. The visit holds a fingerprint for
+    lookup and logout. Only a proven code moves an address onto `MessagePatient` or into an
+    account. The old `email` field is read for visits opened before TASK-109.
 
     Same credential discipline as its siblings: the browser gets a high-entropy opaque token
     once, only its SHA-256 is stored (`token_hash`), and the short leg is a scoped JWT naming
@@ -360,8 +360,9 @@ class MessagePendingSession(Base):
     tenant_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("tenants.id", ondelete="CASCADE"), index=True, nullable=False
     )
-    # CLAIMED, not proven (see above). Lower-cased on write, like every address here.
+    # Read-only compatibility for pre-TASK-109 claims. New writes clear this column.
     email: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    email_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Stamped only after brain-api accepted the request to issue a challenge for THIS visit.
     # The account OTP is keyed by address, so without this visit-local marker a login code

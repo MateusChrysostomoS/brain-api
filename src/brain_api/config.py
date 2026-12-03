@@ -3,6 +3,7 @@
 import json
 from functools import lru_cache
 
+from pydantic import PositiveInt, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -449,6 +450,11 @@ class Settings(BaseSettings):
     # in which a stolen device resumes someone else's conversation; lowering it below a few
     # hours starts dropping real bookings mid-flow.
     PATIENT_PENDING_EXPIRE_HOURS: int = 24
+    # The address remains transient until the code proves it. Missing Redis refuses new claims.
+    PATIENT_PENDING_EMAIL_REDIS_URL: SecretStr = SecretStr("")
+    PATIENT_PENDING_EMAIL_TTL_SECONDS: PositiveInt = 3600
+    # Dedicated Fernet key shared with secretarIA for the authenticated recovery of its card copy.
+    PORTAL_OTP_PRESENTATION_KEY: SecretStr = SecretStr("")
     # --- Retention of EMPTY visits (TASK-042, owner 2026-10-09) ---------------------------
     # A visit that only opened the link (no e-mail typed, not verified, secretarIA confirms
     # no patient message) is deleted on both sides after VISIT_RETENTION_HOURS. A visit with
@@ -491,6 +497,9 @@ class Settings(BaseSettings):
     # (same shape as the two attachment budgets above). An idempotent replay spends nothing.
     PATIENT_MESSAGE_RATE_LIMIT_PER_MIN: int = 20
     PATIENT_PENDING_MESSAGE_RATE_LIMIT_PER_MIN: int = 60
+    # Before verification, an origin can use more than one visit. This additional
+    # per-process bucket covers secretarIA text and the legacy visit's code request.
+    PATIENT_PENDING_SECRETARIA_ORIGIN_RATE_LIMIT_PER_MIN: int = 30
     # Per-PATIENT budget for the paged-list route `.../messages/{id}/options` (TASK-082: the
     # Portal's scroll and search through a long list). Keyed by the identity, for the reason
     # `PATIENT_ATTACHMENT_RATE_LIMIT_PER_MIN` is (an IP key fails behind the portal proxy). One

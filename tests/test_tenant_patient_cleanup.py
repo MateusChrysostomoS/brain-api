@@ -8,12 +8,15 @@ from brain_api.models.patient_access import (
     MessagePatient,
     MessagePatientAccount,
     MessagePatientAccountOtp,
+    MessagePatientOtpBudget,
+    MessagePatientScopedOtp,
     MessagePatientSession,
     MessagePendingSession,
 )
 from brain_api.models.tenant import Tenant
 from brain_api.schemas.tenant_patient_cleanup import CleanupRequest, ProductResult
 from brain_api.services import tenant_patient_cleanup as service
+from brain_api.services.portal.pending_email import otp_address_key
 
 
 async def seed(db):
@@ -76,6 +79,21 @@ async def seed(db):
 @pytest.mark.asyncio
 async def test_preview_and_cleanup_keep_shared_accounts_and_other_clinic(db_session, monkeypatch):
     target, other, outsider, shared, orphan, login = await seed(db_session)
+    shared_otp_key = otp_address_key("shared@example.test")
+    orphan_otp_key = otp_address_key("orphan@example.test")
+    now = datetime.now(UTC)
+    for key in (shared_otp_key, orphan_otp_key, "orphan@example.test"):
+        db_session.add_all([
+            MessagePatientOtpBudget(
+                email=key, minute_started_at=now, minute_count=1, hour_started_at=now,
+                hour_count=1, day_started_at=now, day_count=1,
+            ),
+            MessagePatientScopedOtp(
+                email=key, scope_hash="scope", code_hash="otp",
+                expires_at=now + timedelta(minutes=10),
+            ),
+        ])
+    await db_session.commit()
     calls = []
 
     async def product(name, tid, payload=None):
@@ -101,6 +119,8 @@ async def test_preview_and_cleanup_keep_shared_accounts_and_other_clinic(db_sess
     assert kept_login is not None and kept_login.patient_id is kept_login.tenant_id is None
     assert len(list(await db_session.scalars(select(MessagePatientSession)))) == 1
     assert len(list(await db_session.scalars(select(MessagePatientAccountOtp)))) == 1
+    for model in (MessagePatientOtpBudget, MessagePatientScopedOtp):
+        assert list(await db_session.scalars(select(model.email))) == [shared_otp_key]
     assert list(await db_session.scalars(select(MessagePendingSession))) == []
     assert "@example.test" not in result.model_dump_json()
     repeated = await service.cleanup_patients(

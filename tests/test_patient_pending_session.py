@@ -47,7 +47,7 @@ from brain_api.models.patient_access import (
     MessagePendingSession,
     PatientConsentEvent,
 )
-from brain_api.services.portal import patient_access
+from brain_api.services.portal import patient_access, pending_email
 from tests.test_patient_access import (
     CLINIC_BOTH,
     PATIENT_EMAIL,
@@ -371,7 +371,8 @@ async def test_pending_otp_cancel_drops_the_composer_out_of_code_mode(pclient, m
                 MessagePendingSession.patient_id == uuid.UUID(handle)
             )
         )
-        assert row.email == PATIENT_EMAIL
+        assert row.email is None
+        assert await pending_email.read(row) == PATIENT_EMAIL
         assert row.otp_requested_at is None
 
     # A second cancel, with nothing left to cancel, is a 200 and not an error.
@@ -631,7 +632,7 @@ async def test_the_browser_cannot_name_the_address_a_code_goes_to(pclient, monke
         await _count(
             sessionmaker,
             MessagePatientScopedOtp,
-            MessagePatientScopedOtp.email == _OTHER_EMAIL,
+            MessagePatientScopedOtp.email == pending_email.otp_address_key(_OTHER_EMAIL),
         )
         == 0
     ), "a code was minted for an inbox the conversation never named"
@@ -639,7 +640,7 @@ async def test_the_browser_cannot_name_the_address_a_code_goes_to(pclient, monke
         await _count(
             sessionmaker,
             MessagePatientScopedOtp,
-            MessagePatientScopedOtp.email == PATIENT_EMAIL,
+            MessagePatientScopedOtp.email == pending_email.otp_address_key(PATIENT_EMAIL),
         )
         == 1
     )
@@ -987,6 +988,7 @@ async def test_precheck_is_reachable_with_no_appointment_anywhere_in_sight(pclie
 
     # (c) with an account: still listed, still with no booking.
     await _claim(client, monkeypatch, seed.both, opened["patient_ref"])
+    _spy_transport(monkeypatch, payload={"paused": False})
     account_body = (await _prove(client, sessionmaker, opened["pending_token"])).json()
     after = await client.get(
         "/patient-access/threads",
@@ -1126,8 +1128,8 @@ async def test_an_address_that_already_has_an_account_comes_back_masked(pclient,
 async def test_a_known_address_is_still_claimed_and_no_account_is_created_or_linked(
     pclient, monkeypatch
 ):
-    """Detection READS. The visit records the address exactly as before — `issue_pending_otp`
-    mails the code off `pending.email`, so a branch that skipped the write would break the code
+    """Detection READS. The visit records the temporary address so the code can be mailed.
+    A branch that skipped the write would break the code
     for precisely the returning patients it exists to serve — and no second account appears:
     an account is still only ever opened behind a proven code."""
     client, sessionmaker, seed = pclient
@@ -1139,7 +1141,8 @@ async def test_a_known_address_is_still_claimed_and_no_account_is_created_or_lin
 
     async with sessionmaker() as session:
         visit = await session.scalar(select(MessagePendingSession))
-    assert visit.email == PATIENT_EMAIL
+    assert visit.email is None
+    assert await pending_email.read(visit) == PATIENT_EMAIL
     assert visit.claimed_at is not None
     assert await _count(sessionmaker, MessagePatientAccount) == 1
 

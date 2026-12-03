@@ -283,6 +283,28 @@ def _refusal_code(resp: httpx.Response) -> str | None:
     return code if isinstance(code, str) else None
 
 
+async def pending_otp_is_paused(*, tenant_id: UUID, patient_ref: UUID) -> bool:
+    """Let the legacy OTP routes respect the same pause as the Portal conversation."""
+    try:
+        payload = await _call(
+            PRODUCT_SECRETARIA,
+            "GET",
+            "/internal/brain-message/otp-silence",
+            params={"tenant_id": str(tenant_id), "external_id": str(patient_ref)},
+            timeout=2.0,
+        )
+    except (HTTPException, httpx.InvalidURL):
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "product_temporarily_unavailable"
+        ) from None
+    if not isinstance(payload, dict) or not isinstance(payload.get("paused"), bool):
+        logger.warning("switchboard_pending_otp_pause_contract")
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "product_temporarily_unavailable"
+        )
+    return payload["paused"]
+
+
 async def send_message(
     product: str,
     *,

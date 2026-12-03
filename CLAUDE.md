@@ -402,3 +402,5 @@ TASK-042: retenção de visitas vazias do Portal (job, migração 0027, e-mail d
 TASK-082: rota do paciente para as listas longas do Portal (`POST .../messages/{id}/options`, corpo JSON, sem eco, endurecida); mesclado no `main` local, sem deploy: `docs/CHECKPOINT_listas_paginadas.md` e `docs/PORTAL_MESSAGING_API.md` §5.1.
 
 TASK-093 (Plano 1): médico sem pagamento em dia continua entrando (token do hub não trava mais por pagamento; só PreCheck segue recusado), `GET /entitlements` com `payment_state`/`can_manage_billing`/`secretaria_access` e e-mail ao gestor no atraso/cancelamento. LOCAL na branch `task/TASK-093-pagamento-portal`, sem push/deploy: `docs/CHECKPOINT_pagamento_sem_bloqueio_portal.md`.
+
+TASK-112: a clínica cadastra o paciente por e-mail e código dito por ele, com lista de pendentes, e busca os pacientes cadastrados (migração 0043 antes do código; conflita em `down_revision` com a 0042 da TASK-109): `docs/CHECKPOINT_cadastro_paciente_pela_clinica.md`. Local, não deployado.

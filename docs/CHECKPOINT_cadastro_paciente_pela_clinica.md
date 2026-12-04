@@ -1,7 +1,7 @@
 # CHECKPOINT — a clínica cadastra o paciente por e-mail e código (TASK-112)
 
-**Estado (2026-12-03):** construído, testado e commitado na branch `task/TASK-112-consulta-revisao`. Sem push, sem
-deploy. **Migrações `0043_staff_patient_registrations` (só cria uma tabela) e `0044_account_terms_pending` (só cria uma
+**Estado (2026-12-04):** construído, testado e na `main`. Deploy feito pelo dono; ainda não confirmado em produção.
+**Migrações `0043_staff_patient_registrations` (só cria uma tabela) e `0044_account_terms_pending` (só cria uma
 coluna) antes do código.**
 Registro completo: `C:\TECH\BRAIN\tasks\TASK-112\TASK.md`.
 

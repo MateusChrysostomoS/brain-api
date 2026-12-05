@@ -487,7 +487,10 @@ secretarIA already uses for WhatsApp (`secretaria/src/secretaria/models/message.
   ],
   "button_label": null,              // "list" only
   "section_title": null,             // "list" only
-  "calendar": { "days": ["2026-12-14", "2027-01-05"] },  // optional, "list" only — see below
+  "calendar": { "days": ["2026-12-14", "2027-01-05"],
+                "slots": { "2026-12-14": ["09:00", "09:30"] },   // optional — the day's free times
+                "held":  { "2026-12-14": ["10:00"] } },          // optional — held by another patient
+                                                         // "calendar" is optional, "list" only — see below
   "source": { "kind": "service", "total": 37, "pinned_ids": ["svchelp|0"],
               "next_cursor": "eyJ2IjoxLCJvIjoxMH0" }       // optional, "list" only — see §5.1
 }
@@ -505,6 +508,14 @@ sits outside `options`, so the 10-row list cap does not apply to it. A tap on a 
 `interactive_reply_id: "day|<date>|0"`, and secretarIA accepts only dates on a recent card. This
 repo passes the field through unchanged. Details in
 `secretarIA/docs/CHECKPOINT_calendario_outra_data.md`.
+
+Since 2026-12-04 the same object may carry the times of each day, so the Portal shows them the
+moment a day is tapped: `slots` maps a date of `days` to the `HH:MM` the patient may pick, and
+`held` to the ones another conversation is holding (shown, never pickable). Both keys are optional
+and absent on a card without times, which is then exactly the card above. A tap on a time comes
+back as `interactive_reply_id: "slot|<date>T<HH:MM>"` (the day and the time in one answer), and
+secretarIA accepts it only for a time a recent card offered, then checks it against the agenda
+again. Details in `secretarIA/docs/CHECKPOINT_calendario_direto.md`.
 
 `source` is optional too (absent on old cards, WhatsApp cards, calendar cards and button cards; TASK-082,
 `tasks/TASK-082/CONTRACT.md` §c3) and marks a list that is **longer than the card shows**: `options` then
@@ -1255,6 +1266,10 @@ e-mail address, a cookie, or a JWT from this channel.
   `"browser_completed": false` explícito e o `complete` manda o corpo LEGADO (sem a chave); o pedido da verificação é tentado
   até 3 vezes (0/+2/+8 s; 404/405/422 não repetem) e reenviado a cada hora por `visit_merge_reconcile` para visitas verificadas,
   com `superseded_by`, ainda não trocadas e não expiradas (lote 50). Sem migração, sem rota nova.
+- **2026-12-04** — Calendar with the times of each day. **§5**: `interactive.calendar` gains the optional
+  `slots` and `held` maps and a time tap answers with `slot|<date>T<HH:MM>`. No code change in this repo: the
+  blob and the reply id pass through the switchboard untouched. Pair in
+  `secretarIA/docs/CHECKPOINT_calendario_direto.md`.
 
 ## Typing — o contrato de digitação, qualquer produto
 

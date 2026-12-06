@@ -464,6 +464,14 @@ class PatientAccountProfileOut(BaseModel):
     name: str | None
 
 
+class PatientEmailChangeOut(PatientAccountProfileOut):
+    """`PATCH /patient-access/account/email`: the profile, plus whether the address was ANOTHER
+    account's — then this browser is now logged into that account (new cookie) and neither
+    address changed (owner decision, 2026-12-06)."""
+
+    switched_account: bool = False
+
+
 class PatientAccountNameIn(BaseModel):
     """`PATCH /patient-access/account/name` (CONTRACT.md B2)."""
 

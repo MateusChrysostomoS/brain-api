@@ -751,16 +751,28 @@ class EmailInUse(Exception):
     this account's clinics. Nothing was changed."""
 
 
-async def _email_taken(session: AsyncSession, account_id: UUID, address: str) -> bool:
-    other_account = await session.scalar(
-        select(
-            exists().where(
-                MessagePatientAccount.email == address, MessagePatientAccount.id != account_id
+class EmailOfAnotherAccount(EmailInUse):
+    """The new address is ANOTHER account's own address (checked first). The code just proved the
+    patient holds that inbox, so the caller logs them into that account instead (owner decision,
+    2026-12-06): neither account changes."""
+
+
+async def _other_account_owns(session: AsyncSession, account_id: UUID, address: str) -> bool:
+    return bool(
+        await session.scalar(
+            select(
+                exists().where(
+                    MessagePatientAccount.email == address,
+                    MessagePatientAccount.id != account_id,
+                )
             )
         )
     )
-    if other_account:
-        return True
+
+
+async def _email_taken(session: AsyncSession, account_id: UUID, address: str) -> bool:
+    """Another identity at one of this account's clinics has the address (the account is checked
+    apart, by `_other_account_owns`)."""
     account_tenants = select(MessagePatient.tenant_id).where(
         MessagePatient.account_id == account_id
     )
@@ -785,17 +797,20 @@ async def change_account_email(
 ) -> list[tuple[UUID, UUID]]:
     """Move the account and every one of its identities to `new_email`, in ONE transaction.
 
-    Call ONLY after `verify_email_change_otp` proved the new inbox. Raises `EmailInUse` with
-    nothing written when the address is another account's, or another identity's at one of
-    this account's clinics (the unique `(tenant_id, email)` key would refuse it anyway). A race
-    that slips past the check is refused by those same unique keys at commit: the transaction
-    is rolled back and `EmailInUse` raised — the caller holds nothing it reads afterwards.
+    Call ONLY after `verify_email_change_otp` proved the new inbox. Raises `EmailOfAnotherAccount`
+    with nothing written when the address is another account's, and `EmailInUse` when it is
+    another identity's at one of this account's clinics (the unique `(tenant_id, email)` key would
+    refuse it anyway). A race that slips past the check is refused by those same unique keys at
+    commit: the transaction is rolled back and `EmailInUse` raised — the caller holds nothing it
+    reads afterwards.
 
     Sessions are keyed by `account_id`, never by address, so every open login stays valid.
     Returns the `(tenant_id, patient_id)` of the identities moved.
     """
     address = normalize_email(new_email)
     account_id = account.id
+    if await _other_account_owns(session, account_id, address):
+        raise EmailOfAnotherAccount
     if await _email_taken(session, account_id, address):
         raise EmailInUse
     refs = await _account_identity_refs(session, account_id)

@@ -1419,11 +1419,15 @@ Contrato congelado em `tasks/TASK-113/CONTRACT.md` (raiz de BRAIN), seção B. S
   nunca vale aqui); mesmo orçamento durável por caixa de entrada do login; e-mail enviado depois da resposta
   (template `patient_email_change_code`). Mesmo endereço → `422 email_unchanged`. `429` pelos baldes por IP
   (`_ip_limiter`) e por conta (`_link_limiter`, chave `email-change:<account_id>`).
-- **B4** `PATCH /patient-access/account/email` `{email, code}` → `{email, name}`. Ordem: `422 email_unchanged` →
-  `429` (`_verify_limiter`) → código (`400 "Código inválido ou expirado"`, gasta a tentativa) → conflito
-  (`409 email_in_use`: outra conta tem o endereço, ou alguma clínica da conta já tem outra identidade com ele;
-  nada muda) → conta + todas as identidades numa transação (corrida na chave única também vira `409`). Sessões
-  continuam válidas (são por `account_id`).
+- **B4** `PATCH /patient-access/account/email` `{email, code}` → `{email, name, switched_account}`
+  (`PatientEmailChangeOut`). Ordem: `422 email_unchanged` → `429` (`_verify_limiter`) → código
+  (`400 "Código inválido ou expirado"`, gasta a tentativa) → **endereço de OUTRA CONTA** (decisão do dono,
+  2026-12-06): nada muda em nenhuma conta; abre-se um login DAQUELA conta neste navegador (cookie
+  `__Host-patient_session` trocado, `_switch_to_account`) e a resposta traz o perfil dela com
+  `switched_account: true` — o Portal avisa e recarrega pelo `/refresh`; o login atual não é revogado (os tokens
+  curtos expiram sozinhos; o cookie dele já foi substituído) → `409 email_in_use` só quando alguma clínica da
+  conta já tem outra identidade SEM conta com esse endereço (nada muda) → conta + todas as identidades numa
+  transação (corrida na chave única também vira `409`). Sessões continuam válidas (são por `account_id`).
 - Depois do commit de B2/B4, `PATCH {SECRETARIA}/internal/brain-message/patient` (A1) para cada clínica da conta
   com a Secretaria no canal, em tarefa de fundo: falha só é logada (clínica + status, sem nome/e-mail) e não
   desfaz nada.

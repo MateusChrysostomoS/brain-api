@@ -309,7 +309,7 @@ async def test_email_change_round_trip_moves_every_identity_and_keeps_sessions(
 
     resp = await _change(client, account_token, variables["code"])
     assert resp.status_code == 200, resp.text
-    assert resp.json() == {"email": _NEW_EMAIL, "name": None}
+    assert resp.json() == {"email": _NEW_EMAIL, "name": None, "switched_account": False}
     assert (await _account_row(sessionmaker)).email == _NEW_EMAIL
     moved = await _identities(sessionmaker)
     assert len(moved) == 2 and all(p.email == _NEW_EMAIL for p in moved)
@@ -430,9 +430,11 @@ async def test_the_change_code_cannot_log_in_and_a_login_code_cannot_change(pcli
     assert resp.status_code == 400
 
 
-async def test_address_of_another_account_is_409_and_nothing_changes(
+async def test_address_of_another_account_logs_into_it_and_changes_nothing(
     pclient, mail_spy, monkeypatch
 ):
+    """Owner decision (2026-12-06): the code proved that inbox, which is another account's own
+    login — this browser enters THAT account; neither account's address changes."""
     client, sessionmaker, seed = pclient
     _configure_mesh(monkeypatch)
     calls = _spy_transport(monkeypatch, status_code=204)
@@ -447,12 +449,37 @@ async def test_address_of_another_account_is_409_and_nothing_changes(
     assert asked.json()["detail"] == "Se esse e-mail puder ser usado, enviamos um código para ele."
 
     resp = await _change(client, account_token, _change_code(mail_spy, OTHER_EMAIL), OTHER_EMAIL)
-    assert resp.status_code == 409 and resp.json()["detail"] == "email_in_use"
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["email"] == OTHER_EMAIL and resp.json()["switched_account"] is True
+    assert "__Host-patient_session" in resp.headers.get("set-cookie", "")
+
+    # Nothing moved: both accounts keep their address, every identity keeps its own.
     async with sessionmaker() as session:
         emails = sorted(a.email for a in (await session.scalars(select(MessagePatientAccount))))
     assert emails == sorted([PATIENT_EMAIL, OTHER_EMAIL])
     assert all(p.email == PATIENT_EMAIL for p in await _identities(sessionmaker))
     assert _pushes(calls) == []
+
+    # The cookie now renews the OTHER account (the page reloads through /refresh).
+    renewed = await _refresh(client)
+    assert renewed.status_code == 200, renewed.text
+    me = await client.get(
+        "/patient-access/account", headers=_bearer(renewed.json()["account_token"])
+    )
+    assert me.status_code == 200 and me.json()["email"] == OTHER_EMAIL
+
+    # A wrong code still switches nothing.
+    await _request_change(client, renewed.json()["account_token"], PATIENT_EMAIL)
+    wrong = await _change(client, renewed.json()["account_token"], "000000", PATIENT_EMAIL)
+    assert wrong.status_code == 400
+
+
+async def test_a_plain_change_says_it_did_not_switch(pclient, mail_spy):
+    client, sessionmaker, seed = pclient
+    account_token, _ = await _account(client, sessionmaker, seed)
+    await _request_change(client, account_token)
+    resp = await _change(client, account_token, _change_code(mail_spy))
+    assert resp.status_code == 200 and resp.json()["switched_account"] is False
 
 
 async def test_another_identity_at_a_clinic_of_the_account_is_409(pclient, mail_spy):
@@ -496,6 +523,7 @@ async def test_a_race_caught_by_the_unique_key_is_409_and_rolls_back(
         return False
 
     monkeypatch.setattr(patient_access, "_email_taken", _free)
+    monkeypatch.setattr(patient_access, "_other_account_owns", _free)
     resp = await _change(client, account_token, code)
     assert resp.status_code == 409 and resp.json()["detail"] == "email_in_use"
     assert all(p.email == PATIENT_EMAIL for p in await _identities(sessionmaker))

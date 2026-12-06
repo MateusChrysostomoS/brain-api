@@ -104,6 +104,7 @@ from brain_api.schemas.portal.patient_access import (
     PatientAccountProfileOut,
     PatientAttachmentForm,
     PatientEmailChangeIn,
+    PatientEmailChangeOut,
     PatientEmailChangeRequestIn,
     PatientEnterIn,
     PatientMessageIn,
@@ -831,6 +832,29 @@ _EMAIL_IN_USE = "email_in_use"
 _ACCOUNT_WITHOUT_CLINIC = "account_without_clinic"
 
 
+async def _switch_to_account(
+    session: AsyncSession,
+    response: Response,
+    address: str,
+) -> PatientEmailChangeOut:
+    """Open a login of the account that owns `address` in this browser (cookie only: the client
+    reloads and renews through `/refresh`, as after any login).
+
+    The current login is NOT revoked here: the page still open keeps polling with its short tokens
+    until the patient reads the notice and reloads — revoking now would throw them out to "session
+    expired" first. Its cookie is replaced, so that login can never be renewed; its tokens die on
+    their own short expiry."""
+    other = await patient_access.open_account(session, address)
+    clinics = await patient_access.account_clinics(session, other)
+    raw_session, _ = await patient_access.issue_patient_session(
+        session, other, opened_at=clinics[0][0] if clinics else None
+    )
+    set_patient_session_cookie(response, raw_session)
+    logger.info("patient_account_email_change_switched", clinic_count=len(clinics))
+    profile = await _profile(session, other)
+    return PatientEmailChangeOut(**profile.model_dump(), switched_account=True)
+
+
 async def _profile(
     session: AsyncSession, account: MessagePatientAccount
 ) -> PatientAccountProfileOut:
@@ -960,19 +984,22 @@ async def request_email_change_code(
 
 @router.patch(
     "/account/email",
-    response_model=PatientAccountProfileOut,
+    response_model=PatientEmailChangeOut,
     summary="Move the account to the new address the code was mailed to",
     description=(
         "Spends the code first; then moves the account and every clinic identity of it in one "
         "transaction. Open sessions stay valid. Pushed to secretarIA of each clinic that offers "
-        "it after the answer (a failed push does not undo the change)."
+        "it after the answer (a failed push does not undo the change). When the address is "
+        "ANOTHER account's own, nothing moves: a login of that other account is opened in this "
+        "browser (the session cookie is replaced), answered with `switched_account: true` — the "
+        "client reloads through `/refresh`. The current tokens are left to expire."
     ),
     responses={
         400: {"description": "Wrong, expired, used or never-issued code (the login's message)."},
         401: {"description": "Missing or invalid account token (a clinic token is refused)."},
         409: {
-            "description": "`email_in_use`: another account's, or another identity's at one "
-            "of this account's clinics. Nothing changed."
+            "description": "`email_in_use`: another identity's at one of this account's clinics "
+            "(not an account of its own). Nothing changed."
         },
         422: {"description": "Malformed body, or `email_unchanged`."},
         429: {"description": "Rate limited (per-IP verify budget)."},
@@ -981,10 +1008,11 @@ async def request_email_change_code(
 async def change_account_email(
     payload: PatientEmailChangeIn,
     request: Request,
+    response: Response,
     background_tasks: BackgroundTasks,
     login: tuple[MessagePatientAccount, MessagePatientSession] = Depends(get_current_account),
     session: AsyncSession = Depends(get_session),
-) -> PatientAccountProfileOut:
+) -> PatientEmailChangeOut:
     account, _ = login
     address = patient_access.normalize_email(payload.email)
     if address == account.email:
@@ -995,11 +1023,16 @@ async def change_account_email(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, _OTP_INVALID)
     try:
         refs = await patient_access.change_account_email(session, account, address)
+    except patient_access.EmailOfAnotherAccount:
+        # Owner decision (2026-12-06): the code proved this inbox, which is another account's
+        # login anyway — enter THAT account; neither account's address changes.
+        return await _switch_to_account(session, response, address)
     except patient_access.EmailInUse:
         logger.info("patient_account_email_change_refused", reason=_EMAIL_IN_USE)
         raise HTTPException(status.HTTP_409_CONFLICT, _EMAIL_IN_USE) from None
     await _schedule_patient_push(session, background_tasks, refs, email=address)
-    return await _profile(session, account)
+    profile = await _profile(session, account)
+    return PatientEmailChangeOut(**profile.model_dump())
 
 
 @router.post(

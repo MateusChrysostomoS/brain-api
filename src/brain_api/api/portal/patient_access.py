@@ -1597,7 +1597,7 @@ async def get_insurance_overview(
         "parameter names either. The payload is secretarIA's, passed through. Read-only."
     ),
     responses={
-        401: {"description": "Missing or invalid clinic token (account and visit tokens too)."},
+        401: {"description": "Missing or invalid clinic token (an account token too)."},
         403: {"description": "The clinic does not offer the Secretaria on this channel."},
         502: {"description": "The product backend failed or is misconfigured."},
         503: {"description": "That product's leg of the mesh is unconfigured or degraded."},

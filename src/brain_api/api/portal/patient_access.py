@@ -99,8 +99,12 @@ from brain_api.schemas.portal.patient_access import (
     MessageOut,
     OtpRequestIn,
     OtpVerifyIn,
+    PatientAccountNameIn,
     PatientAccountOut,
+    PatientAccountProfileOut,
     PatientAttachmentForm,
+    PatientEmailChangeIn,
+    PatientEmailChangeRequestIn,
     PatientEnterIn,
     PatientMessageIn,
     PatientOptionsIn,
@@ -812,6 +816,192 @@ async def add_clinic_by_invite(
     return _clinic_session(patient, clinic, login_session_id)
 
 
+# --- The account card (TASK-113, tasks/TASK-113/CONTRACT.md B1-B4) --------------------------
+#
+# The patient reads and edits the account's own name and e-mail. ACCOUNT token only: a clinic
+# token names one clinic's identity, and these change every clinic of the account at once.
+# The e-mail moves in two steps — a code mailed to the NEW address, bound to this account
+# (`email-change:<account_id>`, never a login scope) — and only the second step can refuse an
+# address in use, so the first one cannot be used to learn which addresses have accounts.
+
+_EMAIL_CHANGE_TEMPLATE = "patient_email_change_code"
+_EMAIL_CHANGE_REQUEST_MESSAGE = "Se esse e-mail puder ser usado, enviamos um código para ele."
+_EMAIL_UNCHANGED = "email_unchanged"
+_EMAIL_IN_USE = "email_in_use"
+_ACCOUNT_WITHOUT_CLINIC = "account_without_clinic"
+
+
+async def _profile(
+    session: AsyncSession, account: MessagePatientAccount
+) -> PatientAccountProfileOut:
+    return PatientAccountProfileOut(
+        email=account.email,
+        name=await patient_access.account_display_name(session, account.id),
+    )
+
+
+async def _schedule_patient_push(
+    session: AsyncSession,
+    background_tasks: BackgroundTasks,
+    refs: list[tuple[UUID, UUID]],
+    *,
+    name: str | None = None,
+    email: str | None = None,
+) -> None:
+    """After the commit: tell secretarIA of each clinic that offers it (CONTRACT.md A1).
+
+    Background tasks run after the answer is written, so a slow or failing secretarIA neither
+    delays nor undoes the change (`update_patient` never raises and logs without PII). A
+    clinic whose channel is off or that has no secretarIA is skipped: nothing there to update.
+    """
+    for tenant_id, patient_id in refs:
+        ent = await resolve_entitlement(session, tenant_id)
+        if message_switchboard.PRODUCT_SECRETARIA not in message_switchboard.available_products(
+            ent
+        ):
+            continue
+        background_tasks.add_task(
+            message_switchboard.update_patient,
+            tenant_id=tenant_id,
+            patient_ref=str(patient_id),
+            name=name,
+            email=email,
+        )
+
+
+@router.get(
+    "/account",
+    response_model=PatientAccountProfileOut,
+    summary="The patient's own account: e-mail and the most recent name",
+    responses={
+        401: {"description": "Missing or invalid account token (a clinic token is refused)."}
+    },
+)
+async def get_account(
+    login: tuple[MessagePatientAccount, MessagePatientSession] = Depends(get_current_account),
+    session: AsyncSession = Depends(get_session),
+) -> PatientAccountProfileOut:
+    account, _ = login
+    return await _profile(session, account)
+
+
+@router.patch(
+    "/account/name",
+    response_model=PatientAccountProfileOut,
+    summary="Rename the patient at every clinic of the account",
+    description=(
+        "Trimmed and inner whitespace collapsed; 1-120 characters. Written on every clinic "
+        "identity of the account, then pushed to secretarIA of each clinic that offers it "
+        "(after the answer; a failed push does not undo the change)."
+    ),
+    responses={
+        401: {"description": "Missing or invalid account token (a clinic token is refused)."},
+        409: {"description": "`account_without_clinic`: no clinic to keep a name on."},
+        422: {"description": "Empty, over 120 characters, control characters, extra fields."},
+    },
+)
+async def change_account_name(
+    payload: PatientAccountNameIn,
+    background_tasks: BackgroundTasks,
+    login: tuple[MessagePatientAccount, MessagePatientSession] = Depends(get_current_account),
+    session: AsyncSession = Depends(get_session),
+) -> PatientAccountProfileOut:
+    account, _ = login
+    refs = await patient_access.set_account_name(session, account, payload.name)
+    if not refs:
+        raise HTTPException(status.HTTP_409_CONFLICT, _ACCOUNT_WITHOUT_CLINIC)
+    await _schedule_patient_push(session, background_tasks, refs, name=payload.name)
+    return await _profile(session, account)
+
+
+@router.post(
+    "/account/email/request-code",
+    response_model=MessageOut,
+    summary="E-mail a confirmation code to the NEW address of the account",
+    description=(
+        "ALWAYS the same 200 body for a new address, whether or not it can be used: an "
+        "address in use is refused only by `PATCH /account/email`. The code is bound to this "
+        "account and never opens a login."
+    ),
+    responses={
+        401: {"description": "Missing or invalid account token (a clinic token is refused)."},
+        422: {"description": "Malformed address, or `email_unchanged` (the current address)."},
+        429: {"description": "Rate limited (per-IP and per-account budgets)."},
+    },
+)
+async def request_email_change_code(
+    payload: PatientEmailChangeRequestIn,
+    request: Request,
+    background: BackgroundTasks,
+    login: tuple[MessagePatientAccount, MessagePatientSession] = Depends(get_current_account),
+    session: AsyncSession = Depends(get_session),
+) -> MessageOut:
+    account, _ = login
+    address = patient_access.normalize_email(payload.email)
+    if address == account.email:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, _EMAIL_UNCHANGED)
+    if not _ip_limiter.allow(client_ip(request)) or not _link_limiter.allow(
+        f"email-change:{account.id}"
+    ):
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests")
+    try:
+        code = await patient_access.issue_email_change_otp(session, account.id, address)
+    except patient_access.OtpRateLimited:
+        return MessageOut(detail=_EMAIL_CHANGE_REQUEST_MESSAGE)
+    # After the response, like the login code: timing must not tell which branch mailed.
+    background.add_task(
+        mailer.send_email,
+        address,
+        _EMAIL_CHANGE_TEMPLATE,
+        {"code": code, "ttl_minutes": get_settings().PATIENT_OTP_EXPIRE_MINUTES},
+    )
+    return MessageOut(detail=_EMAIL_CHANGE_REQUEST_MESSAGE)
+
+
+@router.patch(
+    "/account/email",
+    response_model=PatientAccountProfileOut,
+    summary="Move the account to the new address the code was mailed to",
+    description=(
+        "Spends the code first; then moves the account and every clinic identity of it in one "
+        "transaction. Open sessions stay valid. Pushed to secretarIA of each clinic that offers "
+        "it after the answer (a failed push does not undo the change)."
+    ),
+    responses={
+        400: {"description": "Wrong, expired, used or never-issued code (the login's message)."},
+        401: {"description": "Missing or invalid account token (a clinic token is refused)."},
+        409: {
+            "description": "`email_in_use`: another account's, or another identity's at one "
+            "of this account's clinics. Nothing changed."
+        },
+        422: {"description": "Malformed body, or `email_unchanged`."},
+        429: {"description": "Rate limited (per-IP verify budget)."},
+    },
+)
+async def change_account_email(
+    payload: PatientEmailChangeIn,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    login: tuple[MessagePatientAccount, MessagePatientSession] = Depends(get_current_account),
+    session: AsyncSession = Depends(get_session),
+) -> PatientAccountProfileOut:
+    account, _ = login
+    address = patient_access.normalize_email(payload.email)
+    if address == account.email:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, _EMAIL_UNCHANGED)
+    if not _verify_limiter.allow(client_ip(request)):
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests")
+    if not await patient_access.verify_email_change_otp(session, account.id, address, payload.code):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, _OTP_INVALID)
+    try:
+        refs = await patient_access.change_account_email(session, account, address)
+    except patient_access.EmailInUse:
+        logger.info("patient_account_email_change_refused", reason=_EMAIL_IN_USE)
+        raise HTTPException(status.HTTP_409_CONFLICT, _EMAIL_IN_USE) from None
+    await _schedule_patient_push(session, background_tasks, refs, email=address)
+    return await _profile(session, account)
+
+
 @router.post(
     "/siblings/{tenant_id}/confirm",
     response_model=ClinicSessionOut,
@@ -1392,6 +1582,39 @@ async def get_insurance_overview(
     # Release the pooled connection before the upstream hop, like the poll.
     await session.close()
     payload = await message_switchboard.insurance_overview(tenant_id=patient.tenant_id)
+    return RelayOut(
+        product=message_switchboard.PRODUCT_SECRETARIA, payload=payload, at=datetime.now(UTC)
+    )
+
+
+@router.get(
+    "/consultation-history",
+    response_model=RelayOut,
+    summary="The patient's own appointments at the session's clinic",
+    description=(
+        "TASK-113. Same two sections as the team's conversation panel (`own`, `for_others`), "
+        "never restricted. CLINIC token only: the clinic and the patient are the token's, no "
+        "parameter names either. The payload is secretarIA's, passed through. Read-only."
+    ),
+    responses={
+        401: {"description": "Missing or invalid clinic token (account and visit tokens too)."},
+        403: {"description": "The clinic does not offer the Secretaria on this channel."},
+        502: {"description": "The product backend failed or is misconfigured."},
+        503: {"description": "That product's leg of the mesh is unconfigured or degraded."},
+    },
+)
+async def get_consultation_history(
+    patient: MessagePatient = Depends(get_current_patient),
+    session: AsyncSession = Depends(get_session),
+) -> RelayOut:
+    tenant_id, patient_ref = patient.tenant_id, str(patient.id)
+    ent = await resolve_entitlement(session, tenant_id)
+    message_switchboard.require_product(ent, message_switchboard.PRODUCT_SECRETARIA)
+    # Release the pooled connection before the upstream hop, like the poll.
+    await session.close()
+    payload = await message_switchboard.consultation_history(
+        tenant_id=tenant_id, patient_ref=patient_ref
+    )
     return RelayOut(
         product=message_switchboard.PRODUCT_SECRETARIA, payload=payload, at=datetime.now(UTC)
     )

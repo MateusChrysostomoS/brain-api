@@ -30,6 +30,8 @@ CALLER_VARIABLES = {
         "link": "https://brain.example.com/convite?token=abc",
     },
     "patient_access_otp": {"code": "654321", "ttl_minutes": 10},
+    # TASK-113 — api/portal/patient_access.py: the patient moves the account to a new address.
+    "patient_email_change_code": {"code": "654321", "ttl_minutes": 10},
     "signup_email_code": {"code": "87654321", "ttl_minutes": 10},
     # TASK-112 — services/portal/staff_patients.py: the clinic registers a patient.
     "staff_patient_registration": {

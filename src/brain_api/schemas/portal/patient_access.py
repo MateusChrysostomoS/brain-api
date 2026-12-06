@@ -11,11 +11,20 @@ Two kinds of field live here:
   (docs/CHECKPOINT_portal_clinicas_convite.md, frozen-contract-migration).
 """
 
+import unicodedata
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, EmailStr, Field, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    EmailStr,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from brain_api.core.invite_codes import MAX_INVITE_LENGTH
 
@@ -419,4 +428,69 @@ class PendingVerifyIn(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    code: str = Field(min_length=1, max_length=32)
+
+
+# --- The patient's own account card (TASK-113): name and e-mail ------------------------------
+
+#: Bounds of a display name once trimmed and its inner whitespace collapsed (CONTRACT.md B2).
+ACCOUNT_NAME_MAX_CHARS = 120
+
+
+def normalize_account_name(raw: str) -> str:
+    """Trim, collapse every run of whitespace to one space, refuse control characters.
+
+    Raises `ValueError` (Pydantic's 422) for an empty result, more than
+    `ACCOUNT_NAME_MAX_CHARS` characters, or a control/format character that survived the split
+    (a NUL, a zero-width joiner) — the name lands in calendar titles and e-mails.
+    """
+    name = " ".join(raw.split())
+    if not name:
+        raise ValueError("name must not be empty")
+    if len(name) > ACCOUNT_NAME_MAX_CHARS:
+        raise ValueError(f"name must have at most {ACCOUNT_NAME_MAX_CHARS} characters")
+    if any(unicodedata.category(ch).startswith("C") for ch in name):
+        raise ValueError("name must not contain control characters")
+    return name
+
+
+class PatientAccountProfileOut(BaseModel):
+    """`GET /patient-access/account` and the answer of both PATCHes (CONTRACT.md B1).
+
+    `name` is the most recent name the account gave at any of its clinics, or null.
+    """
+
+    email: str
+    name: str | None
+
+
+class PatientAccountNameIn(BaseModel):
+    """`PATCH /patient-access/account/name` (CONTRACT.md B2)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # The raw ceiling only keeps an absurd body away from the normalizer; the real rule
+    # (1-120 once collapsed) is `normalize_account_name`.
+    name: str = Field(max_length=1000)
+
+    @field_validator("name")
+    @classmethod
+    def _normalized(cls, value: str) -> str:
+        return normalize_account_name(value)
+
+
+class PatientEmailChangeRequestIn(BaseModel):
+    """`POST /patient-access/account/email/request-code` (CONTRACT.md B3)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    email: EmailStr
+
+
+class PatientEmailChangeIn(BaseModel):
+    """`PATCH /patient-access/account/email` (CONTRACT.md B4)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    email: EmailStr
     code: str = Field(min_length=1, max_length=32)

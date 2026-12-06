@@ -43,7 +43,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import and_, case, delete, exists, insert, literal, or_, select, update
 from sqlalchemy.dialects import postgresql, sqlite
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
@@ -675,6 +675,150 @@ async def set_identity_name(
     patient.name_updated_at = datetime.now(UTC)
     await session.commit()
     return True
+
+
+# --- The account card (TASK-113): the patient edits its own name and e-mail ---------------
+
+
+async def _account_identity_refs(
+    session: AsyncSession, account_id: UUID
+) -> list[tuple[UUID, UUID]]:
+    """`(tenant_id, patient_id)` of EVERY identity of the account — channel on or off.
+
+    Through `account_id` only (`cross-tenant-account-linking`): a row that merely shares the
+    address is somebody else's until a gesture adds it, and is never renamed or re-addressed.
+    """
+    rows = await session.execute(
+        select(MessagePatient.tenant_id, MessagePatient.id)
+        .where(MessagePatient.account_id == account_id)
+        .order_by(MessagePatient.tenant_id)
+    )
+    return [(tenant_id, patient_id) for tenant_id, patient_id in rows.all()]
+
+
+async def set_account_name(
+    session: AsyncSession, account: MessagePatientAccount, name: str
+) -> list[tuple[UUID, UUID]]:
+    """Write `name` on every identity of the account, in one commit. Returns their refs.
+
+    `name` is already normalized by the schema. Stamped `name_updated_at`, so it is what
+    `account_display_name` answers from now on. An account with no identity has nowhere to
+    keep a name (no column on the account): the empty list tells the caller, nothing commits.
+    """
+    refs = await _account_identity_refs(session, account.id)
+    if not refs:
+        return []
+    await session.execute(
+        update(MessagePatient)
+        .where(MessagePatient.account_id == account.id)
+        .values(name=name, name_updated_at=datetime.now(UTC))
+        .execution_options(synchronize_session=False)
+    )
+    await session.commit()
+    logger.info("patient_account_name_changed", identity_count=len(refs))
+    return refs
+
+
+def _email_change_scope(account_id: UUID) -> str:
+    """The OTP scope of an e-mail change. Never `browser:...` nor a visit's scope, and the
+    scope is inside the code's HMAC, so a login code cannot be spent here nor this one there."""
+    return f"email-change:{account_id}"
+
+
+async def issue_email_change_otp(session: AsyncSession, account_id: UUID, new_email: str) -> str:
+    """A code for the NEW address, bound to the account. Commits.
+
+    Spends the same durable per-inbox budget as every login code (`_reserve_otp_send`), so
+    this route cannot be used to flood an inbox the login could not. Raises `OtpRateLimited`.
+    """
+    code = await _issue_scoped_otp(
+        session, normalize_email(new_email), _email_change_scope(account_id), datetime.now(UTC)
+    )
+    await session.commit()
+    logger.info("patient_email_change_otp_issued")
+    return code
+
+
+async def verify_email_change_otp(
+    session: AsyncSession, account_id: UUID, new_email: str, code: str
+) -> bool:
+    """Spend the e-mail-change code of this account for this address (commits the attempt)."""
+    return await verify_account_otp(session, new_email, code, scope=_email_change_scope(account_id))
+
+
+class EmailInUse(Exception):
+    """The new address already belongs to another account, or to another identity at one of
+    this account's clinics. Nothing was changed."""
+
+
+async def _email_taken(session: AsyncSession, account_id: UUID, address: str) -> bool:
+    other_account = await session.scalar(
+        select(
+            exists().where(
+                MessagePatientAccount.email == address, MessagePatientAccount.id != account_id
+            )
+        )
+    )
+    if other_account:
+        return True
+    account_tenants = select(MessagePatient.tenant_id).where(
+        MessagePatient.account_id == account_id
+    )
+    return bool(
+        await session.scalar(
+            select(
+                exists().where(
+                    MessagePatient.email == address,
+                    MessagePatient.tenant_id.in_(account_tenants),
+                    or_(
+                        MessagePatient.account_id.is_(None),
+                        MessagePatient.account_id != account_id,
+                    ),
+                )
+            )
+        )
+    )
+
+
+async def change_account_email(
+    session: AsyncSession, account: MessagePatientAccount, new_email: str
+) -> list[tuple[UUID, UUID]]:
+    """Move the account and every one of its identities to `new_email`, in ONE transaction.
+
+    Call ONLY after `verify_email_change_otp` proved the new inbox. Raises `EmailInUse` with
+    nothing written when the address is another account's, or another identity's at one of
+    this account's clinics (the unique `(tenant_id, email)` key would refuse it anyway). A race
+    that slips past the check is refused by those same unique keys at commit: the transaction
+    is rolled back and `EmailInUse` raised — the caller holds nothing it reads afterwards.
+
+    Sessions are keyed by `account_id`, never by address, so every open login stays valid.
+    Returns the `(tenant_id, patient_id)` of the identities moved.
+    """
+    address = normalize_email(new_email)
+    account_id = account.id
+    if await _email_taken(session, account_id, address):
+        raise EmailInUse
+    refs = await _account_identity_refs(session, account_id)
+    try:
+        await session.execute(
+            update(MessagePatientAccount)
+            .where(MessagePatientAccount.id == account_id)
+            .values(email=address)
+            .execution_options(synchronize_session=False)
+        )
+        await session.execute(
+            update(MessagePatient)
+            .where(MessagePatient.account_id == account_id)
+            .values(email=address)
+            .execution_options(synchronize_session=False)
+        )
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise EmailInUse from exc
+    await session.refresh(account)
+    logger.info("patient_account_email_changed", identity_count=len(refs))
+    return refs
 
 
 async def account_clinics(

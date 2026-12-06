@@ -894,6 +894,71 @@ async def insurance_overview(*, tenant_id: UUID) -> dict[str, Any]:
     )
 
 
+async def consultation_history(*, tenant_id: UUID, patient_ref: str) -> dict[str, Any]:
+    """The patient's own appointments at the clinic (TASK-113, CONTRACT.md A2/B5).
+
+    `GET /internal/brain-message/consultation-history` on secretarIA. Both scopes come off the
+    SESSION (the clinic token's identity), never from input. secretarIA answers the staff
+    route's shape (`own`, `for_others`, `restricted`, `truncated`) and it passes through
+    untouched; an unknown patient is 200 with empty lists on its side, not an error here.
+    """
+    return await _call(
+        PRODUCT_SECRETARIA,
+        "GET",
+        "/internal/brain-message/consultation-history",
+        params={"tenant_id": str(tenant_id), "patient_ref": patient_ref},
+    )
+
+
+_PATIENT_UPDATE_PATH = "/internal/brain-message/patient"
+
+
+async def update_patient(
+    *,
+    tenant_id: UUID,
+    patient_ref: str,
+    name: str | None = None,
+    email: str | None = None,
+) -> bool:
+    """Push the account's new name and/or e-mail to secretarIA (TASK-113, CONTRACT.md A1).
+
+    NEVER RAISES: it runs after the change was committed and answered, and the contract says a
+    failed push does not undo it. `True` only for secretarIA's 204. A 404 is a clinic whose
+    secretarIA never saw this patient (nothing to update) and is logged as such. Name and
+    e-mail are PII: forwarded, never logged — the log names the clinic and the status only.
+    """
+    body: dict[str, Any] = {"tenant_id": str(tenant_id), "patient_ref": patient_ref}
+    if name is not None:
+        body["name"] = name
+    if email is not None:
+        body["email"] = email
+    fields = sorted(k for k in ("name", "email") if k in body)
+    try:
+        base, headers = _upstream(PRODUCT_SECRETARIA)
+        async with httpx.AsyncClient(
+            base_url=base, timeout=get_settings().SECRETARIA_TIMEOUT_SECONDS
+        ) as client:
+            resp = await client.request("PATCH", _PATIENT_UPDATE_PATH, headers=headers, json=body)
+    except Exception as exc:  # noqa: BLE001 - "never raises" must hold for EVERY exception
+        logger.warning(
+            "patient_update_push_failed",
+            tenant_id=str(tenant_id),
+            fields=fields,
+            error=type(exc).__name__,
+        )
+        return False
+    if resp.status_code == status.HTTP_204_NO_CONTENT:
+        logger.info("patient_update_pushed", tenant_id=str(tenant_id), fields=fields)
+        return True
+    logger.warning(
+        "patient_update_push_refused",
+        tenant_id=str(tenant_id),
+        fields=fields,
+        upstream_status=resp.status_code,
+    )
+    return False
+
+
 def _options_refusal(resp: httpx.Response) -> HTTPException | None:
     """What a 4xx from the options route means to the PATIENT (CONTRACT.md §c5, D6).
 

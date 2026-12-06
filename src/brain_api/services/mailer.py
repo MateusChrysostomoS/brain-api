@@ -106,6 +106,21 @@ TEMPLATES: dict[str, EmailTemplate] = {
             "— Equipe Brain"
         ),
     ),
+    # The patient is moving the Portal account to a NEW address (TASK-113,
+    # api/portal/patient_access.py::request_email_change_code). Sent to the new address only;
+    # this code changes the account's e-mail and never opens it.
+    "patient_email_change_code": EmailTemplate(
+        subject="Confirme seu novo e-mail — Brain",
+        body=(
+            "Olá!\n\n"
+            "Recebemos um pedido para usar este e-mail na sua conta do Portal Brain.\n\n"
+            "Seu código de confirmação é:\n\n"
+            "{code}\n\n"
+            "Ele expira em {ttl_minutes} minutos e só pode ser usado uma vez.\n\n"
+            "Se você não pediu essa troca, ignore este e-mail — nada muda sem o código.\n\n"
+            "— Equipe Brain"
+        ),
+    ),
     # The clinic is registering this patient — services/portal/staff_patients.py (TASK-112).
     # Unlike the login code, the patient is EXPECTED to tell this one to the clinic, so the
     # message says who asked and that silence is the right answer to an unknown request.

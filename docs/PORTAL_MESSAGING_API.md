@@ -1401,3 +1401,35 @@ Nunca leva id, profissional, nota interna do catálogo nem dado de paciente. Som
 `502`/`503` genéricos (corpo do upstream nunca repassado). O Portal abre isto a partir da lista de convênios do chat
 (Brain-Message-Frontend, TASK-053 Task 12c — tela ainda NÃO feita). Ordem de deploy: secretarIA (API) → brain-api → front;
 um brain-api publicado antes da secretarIA responde `502` genérico nessa rota, nada mais quebra.
+
+## Conta do paciente e histórico de consultas (TASK-113, 2026-12-05; local, sem deploy)
+
+Contrato congelado em `tasks/TASK-113/CONTRACT.md` (raiz de BRAIN), seção B. Sem migração. Código em
+`api/portal/patient_access.py` (seção "The account card" + `get_consultation_history`), serviço em
+`services/portal/patient_access.py` (`set_account_name`, `issue_email_change_otp`, `verify_email_change_otp`,
+`change_account_email`, `EmailInUse`), repasses em `services/message_switchboard.py` (`update_patient`,
+`consultation_history`). Testes: `tests/test_patient_account_card.py`.
+
+- **B1** `GET /patient-access/account` (token da CONTA) → `{email, name|null}`; `name` = `account_display_name`.
+- **B2** `PATCH /patient-access/account/name` `{name}` → `{email, name}`. Trim + espaços colapsados, 1–120, sem
+  caractere de controle (`422`). Grava `name`/`name_updated_at` em TODA `MessagePatient` da conta (canal ligado ou
+  não). Conta sem nenhuma clínica → `409 account_without_clinic` (não há onde guardar o nome sem migração).
+- **B3** `POST /patient-access/account/email/request-code` `{email}` → `200 {detail}` genérico sempre. Código no
+  NOVO endereço, escopo `email-change:<account_id>` (dentro do HMAC: nunca vale como login, e um código de login
+  nunca vale aqui); mesmo orçamento durável por caixa de entrada do login; e-mail enviado depois da resposta
+  (template `patient_email_change_code`). Mesmo endereço → `422 email_unchanged`. `429` pelos baldes por IP
+  (`_ip_limiter`) e por conta (`_link_limiter`, chave `email-change:<account_id>`).
+- **B4** `PATCH /patient-access/account/email` `{email, code}` → `{email, name}`. Ordem: `422 email_unchanged` →
+  `429` (`_verify_limiter`) → código (`400 "Código inválido ou expirado"`, gasta a tentativa) → conflito
+  (`409 email_in_use`: outra conta tem o endereço, ou alguma clínica da conta já tem outra identidade com ele;
+  nada muda) → conta + todas as identidades numa transação (corrida na chave única também vira `409`). Sessões
+  continuam válidas (são por `account_id`).
+- Depois do commit de B2/B4, `PATCH {SECRETARIA}/internal/brain-message/patient` (A1) para cada clínica da conta
+  com a Secretaria no canal, em tarefa de fundo: falha só é logada (clínica + status, sem nome/e-mail) e não
+  desfaz nada.
+- **B5** `GET /patient-access/consultation-history` — token da CLÍNICA apenas (`get_current_patient`; token de
+  conta ou de visita → `401`). Clínica e `patient_ref` são os do token. `403 product_unavailable` sem Secretaria
+  no canal; `502`/`503` genéricos. `RelayOut{product: "secretaria", payload: <A2>, at}`.
+
+Ordem de deploy: secretarIA (API, rotas A1/A2) → brain-api → Portal. Um brain-api publicado antes da secretarIA
+responde `502` em B5 e só loga a falha dos repasses de B2/B4.

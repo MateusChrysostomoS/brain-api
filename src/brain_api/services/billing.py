@@ -2457,12 +2457,14 @@ async def apply_stripe_event(
         logger.info("stripe_event_applied", event_type=event_type, kind="signup_intent")
         if provisioned_tenant is not None:
             activated_tenant_id = provisioned_tenant.id
+            # The lead goes first: nothing redelivers this branch, and provisioning is slow
+            # network I/O that may poison or outlive the session.
+            await inbound_leads.mark_subscribed(session, tenant_id=activated_tenant_id)
             # Provision only enabled products. The bridges retry independently of Stripe
             # after commit. The import stays local because onboarding_sync also uses billing.
             from brain_api.services import onboarding_sync
 
             await onboarding_sync.ensure_products_provisioned(session, activated_tenant_id)
-            await inbound_leads.mark_subscribed(session, tenant_id=activated_tenant_id)
         return True
 
     ent = await _entitlement_for_event(session, obj)

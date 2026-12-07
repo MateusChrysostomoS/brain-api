@@ -4,8 +4,8 @@ from contextlib import asynccontextmanager
 
 from sqlalchemy import select
 
-from brain_api.models import InboundLead
-from brain_api.services import inbound_leads
+from brain_api.models import InboundLead, Tenant
+from brain_api.services import billing as billing_service, inbound_leads, onboarding_sync
 from tests.test_billing import _event, _post_webhook
 from tests.test_rbac import ADMIN_EMAIL, ADMIN_PASSWORD, _bearer, _token
 from tests.test_signup import _install_setup_mode_stripe_fakes, _register, _setup_completed_obj
@@ -136,6 +136,49 @@ async def test_subscription_deleted_after_payment_stays_paid(client, monkeypatch
 
     assert await _entitlement_status(client, tenant_id) == "canceled"
     assert (await _lead(email)).stage == "paid"
+
+
+async def _poison(session) -> None:
+    """What a fail-soft helper that swallows a failed commit without rollback leaves behind."""
+    session.add(Tenant(clinic_name=None))  # NOT NULL: the flush fails
+    try:
+        await session.commit()
+    except Exception:  # noqa: BLE001 - swallowed on purpose, like the provisioning bridges
+        pass
+    assert not session.is_active
+
+
+async def test_provisioning_failure_that_poisons_the_session_still_marks_subscribed(
+    client, monkeypatch
+):
+    email = "lead.poisoned.provisioning@example.com"
+    intent_id = await _checkout(client, monkeypatch, email)
+
+    async def poisoning_provisioning(session, tenant_id):
+        await _poison(session)
+
+    monkeypatch.setattr(onboarding_sync, "ensure_products_provisioned", poisoning_provisioning)
+
+    resp = await _post_webhook(client, _activation_event(intent_id))
+    assert resp.status_code == 200, resp.text
+    lead = await _lead(email)
+    assert lead.stage == "subscribed" and lead.subscribed_at is not None
+    assert await _entitlement_status(client, str(lead.tenant_id)) == "trialing"
+
+
+async def test_payment_notice_that_poisons_the_session_still_marks_lost(client, monkeypatch):
+    email = "lead.poisoned.notice@example.com"
+    tenant_id = await _activated_lead(client, monkeypatch, email)
+
+    async def poisoning_notice(session, tenant_id, payment_state):
+        await _poison(session)
+
+    monkeypatch.setattr(billing_service, "_notify_payment_problem", poisoning_notice)
+
+    await _subscription_deleted(client, tenant_id)
+
+    assert await _entitlement_status(client, tenant_id) == "canceled"
+    assert (await _lead(email)).stage == "lost"
 
 
 async def test_lead_failure_never_breaks_the_webhook(client, monkeypatch):

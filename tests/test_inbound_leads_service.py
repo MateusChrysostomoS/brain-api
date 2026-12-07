@@ -314,6 +314,23 @@ async def test_a_failing_rollback_is_swallowed_too(db_session, monkeypatch, log_
     assert [event for event, _ in log_spy] == ["inbound_lead_write_failed"] * 2
 
 
+async def test_a_writer_on_a_poisoned_session_still_writes(db_session):
+    """A caller that swallowed a failed flush/commit without rolling back hands over an
+    inactive session; the lead write must recover it instead of being silently lost."""
+    tenant_id = await _verified(db_session)
+
+    db_session.add(Tenant(clinic_name=None))  # NOT NULL: the flush fails
+    with pytest.raises(Exception):  # noqa: B017 - any DB error poisons the session the same way
+        await db_session.commit()
+    assert not db_session.is_active
+
+    await mark_subscribed(db_session, tenant_id=tenant_id)
+
+    assert db_session.is_active
+    lead = await _lead(db_session)
+    assert lead.stage == "subscribed" and lead.subscribed_at is not None
+
+
 async def test_abandoned_after_24h_only_for_unfinished_stages(db_session):
     now = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
     cases = {

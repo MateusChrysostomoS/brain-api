@@ -85,6 +85,10 @@ async def _fail_soft(
     session: AsyncSession, step: str, write: Callable[[], Awaitable[None]]
 ) -> None:
     try:
+        if not session.is_active:
+            # A caller swallowed a failed flush/commit without rolling back; its work is
+            # already lost, and without this the lead write would be lost with it.
+            await session.rollback()
         async with session.begin_nested():
             await write()
     except Exception as exc:

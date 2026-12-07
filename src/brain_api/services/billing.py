@@ -83,7 +83,7 @@ from brain_api.models import (
     StripeSubscriptionEventOrder,
     Tenant,
 )
-from brain_api.services import catalog, precheck_billing
+from brain_api.services import catalog, inbound_leads, precheck_billing
 from brain_api.services.payment_state import payment_state_for
 
 logger = get_logger(__name__)
@@ -2456,11 +2456,13 @@ async def apply_stripe_event(
         await session.commit()
         logger.info("stripe_event_applied", event_type=event_type, kind="signup_intent")
         if provisioned_tenant is not None:
+            activated_tenant_id = provisioned_tenant.id
             # Provision only enabled products. The bridges retry independently of Stripe
             # after commit. The import stays local because onboarding_sync also uses billing.
             from brain_api.services import onboarding_sync
 
-            await onboarding_sync.ensure_products_provisioned(session, provisioned_tenant.id)
+            await onboarding_sync.ensure_products_provisioned(session, activated_tenant_id)
+            await inbound_leads.mark_subscribed(session, tenant_id=activated_tenant_id)
         return True
 
     ent = await _entitlement_for_event(session, obj)
@@ -2664,6 +2666,7 @@ async def apply_stripe_event(
             ent.status = "active"
 
     payment_after = payment_state_for(ent.status, ent.secretaria_enabled)
+    status_after = ent.status
     tenant_id = ent.tenant_id
     await session.commit()
     logger.info("stripe_event_applied", event_type=event_type, tenant_id=str(tenant_id))
@@ -2678,6 +2681,13 @@ async def apply_stripe_event(
         from brain_api.services import onboarding_sync
 
         await onboarding_sync.ensure_products_provisioned(session, ent.tenant_id)
+    await inbound_leads.on_stripe_event(
+        session,
+        tenant_id=tenant_id,
+        event_type=event_type,
+        obj=obj,
+        entitlement_status=status_after,
+    )
     return True
 
 

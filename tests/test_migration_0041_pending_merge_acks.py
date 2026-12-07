@@ -44,7 +44,7 @@ def test_the_chain_still_has_a_single_head():
     config.set_main_option(
         "script_location", str(pathlib.Path(__file__).resolve().parents[1] / "migrations")
     )
-    assert ScriptDirectory.from_config(config).get_heads() == ["0044_account_terms_pending"]
+    assert ScriptDirectory.from_config(config).get_heads() == ["0045_inbound_leads"]
 
 
 def test_the_model_declares_the_three_nullable_columns():

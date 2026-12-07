@@ -300,6 +300,20 @@ async def test_a_failing_commit_is_swallowed_and_leaves_the_session_usable(
     assert (await _lead(db_session)).stage == "paid"
 
 
+async def test_a_failing_rollback_is_swallowed_too(db_session, monkeypatch, log_spy):
+    tenant_id = await _verified(db_session)
+
+    async def boom():
+        raise RuntimeError("connection gone")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(db_session, "commit", boom)
+        patched.setattr(db_session, "rollback", boom)
+        await mark_subscribed(db_session, tenant_id=tenant_id)
+
+    assert [event for event, _ in log_spy] == ["inbound_lead_write_failed"] * 2
+
+
 async def test_abandoned_after_24h_only_for_unfinished_stages(db_session):
     now = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
     cases = {

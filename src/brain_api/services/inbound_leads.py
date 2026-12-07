@@ -94,7 +94,10 @@ async def _fail_soft(
         await session.commit()
     except Exception as exc:
         _log_failure(step, exc)
-        await session.rollback()
+        try:
+            await session.rollback()
+        except Exception as rollback_exc:
+            _log_failure(step, rollback_exc)
 
 
 async def _upsert_verified(session: AsyncSession, **values) -> None:

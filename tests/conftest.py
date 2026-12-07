@@ -21,6 +21,10 @@ os.environ.setdefault("AUTH_RATE_LIMIT_PER_MIN", "0")
 # all three routes, sharing ONE bucket, many times per run); the dedicated rate-limit
 # test monkeypatches its own limiter instance instead of relying on this setting.
 os.environ.setdefault("SIGNUP_RATE_LIMIT_PER_MIN", "0")
+# Same reasoning for the persisted per-IP ceiling on signup codes (the suite requests codes
+# from one fake IP); tests/test_signup_security_ceilings.py monkeypatches its own limits.
+os.environ.setdefault("SIGNUP_CODE_IP_MAX_PER_HOUR", "0")
+os.environ.setdefault("SIGNUP_CODE_IP_MAX_PER_DAY", "0")
 # Same reasoning for the launch-waitlist limiter (tests/test_launch_waitlist.py posts the
 # same route many times from one fake IP); its rate-limit test monkeypatches the limiter
 # instance directly instead of relying on this setting.

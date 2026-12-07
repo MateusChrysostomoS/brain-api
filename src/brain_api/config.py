@@ -110,6 +110,13 @@ class Settings(BaseSettings):
     # (signup-intents, checkout-sessions, onboarding-status share ONE bucket — same
     # in-process/fail-open SlidingWindowLimiter as demo/auth; no Redis).
     SIGNUP_RATE_LIMIT_PER_MIN: int = 10
+    # Persisted ceilings on POST /public/signup-email-code (TASK-115), on top of the bucket
+    # above: per client IP (answers 429) and per e-mail address (silent: same 202, no mail).
+    # Stored in `security_rate_events`, so a restart gives no fresh budget. <=0 disables.
+    SIGNUP_CODE_IP_MAX_PER_HOUR: int = 20
+    SIGNUP_CODE_IP_MAX_PER_DAY: int = 60
+    SIGNUP_CODE_EMAIL_MAX_PER_HOUR: int = 5
+    SIGNUP_CODE_EMAIL_MAX_PER_DAY: int = 10
     # Lifetime of the ONE-TIME onboarding token minted by GET /public/onboarding-status
     # once a signup intent finishes provisioning. Short-lived: the browser is expected to
     # redeem it via POST /auth/exchange-onboarding-token right away. Only its hash is

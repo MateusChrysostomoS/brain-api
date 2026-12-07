@@ -40,6 +40,8 @@ Checkout status is public and carries no session credential. Customers resume wi
 their registration session or sign in with their own credentials.
 """
 
+import hashlib
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
@@ -378,7 +380,14 @@ async def create_checkout_session_for_intent(
     billing._apply_setup_custom_text(data, selection)
 
     if owner_account_id is None:
-        payload = await billing._stripe_post("/v1/checkout/sessions", data)
+        # Same intent + same request -> same key: Stripe replays the original session
+        # (~24 h) instead of opening a parallel one. The digest changes with the request, so
+        # a changed setting never hits Stripe's "same key, different parameters" 400.
+        digest = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:32]
+        payload = await billing._stripe_post(
+            "/v1/checkout/sessions", data,
+            idempotency_key=f"signup-checkout-{intent.id}-{digest}",
+        )
     else:
         payload = await billing._stripe_post(
             "/v1/checkout/sessions", data,

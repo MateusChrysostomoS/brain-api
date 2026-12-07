@@ -38,7 +38,11 @@ from brain_api.api.auth import issue_session
 from brain_api.config import get_settings
 from brain_api.core.database import get_session
 from brain_api.core.logging import get_logger
-from brain_api.core.ratelimit import SlidingWindowLimiter, client_ip
+from brain_api.core.ratelimit import (
+    PersistentWindowLimiter,
+    SlidingWindowLimiter,
+    client_ip,
+)
 from brain_api.schemas.auth import TokenResponse
 from brain_api.schemas.signup import (
     AddonAvailabilityOut,
@@ -61,6 +65,7 @@ from brain_api.services import (
     signup_verification,
 )
 from brain_api.services.auth import issue_refresh_token
+from brain_api.services.inbound_leads import normalize_email
 
 logger = get_logger(__name__)
 
@@ -70,6 +75,22 @@ router = APIRouter()
 
 # ONE shared bucket for all four signup routes (per-IP; in-process, fail-open).
 _limiter = SlidingWindowLimiter("signup", lambda: get_settings().SIGNUP_RATE_LIMIT_PER_MIN)
+
+# Persisted ceilings on the e-mail-code route only (TASK-115): it is the one that sends mail.
+_code_ip_ceiling = PersistentWindowLimiter(
+    "signup_code_ip",
+    lambda: (
+        get_settings().SIGNUP_CODE_IP_MAX_PER_HOUR,
+        get_settings().SIGNUP_CODE_IP_MAX_PER_DAY,
+    ),
+)
+_code_email_ceiling = PersistentWindowLimiter(
+    "signup_code_email",
+    lambda: (
+        get_settings().SIGNUP_CODE_EMAIL_MAX_PER_HOUR,
+        get_settings().SIGNUP_CODE_EMAIL_MAX_PER_DAY,
+    ),
+)
 
 # Synthetic id returned for a honeypot hit — never a real row (demo.py pattern).
 _HONEYPOT_INTENT_ID = "00000000-0000-0000-0000-000000000000"
@@ -97,18 +118,31 @@ async def request_signup_email_code(
     payload: SignupEmailCodeRequest,
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, str]:
-    """Queue the same e-mail for every address without consulting the staff directory."""
+    """Queue the same e-mail for every address without consulting the staff directory.
+
+    The IP ceiling answers 429 (it is about the caller, and a honeypot hit spends it too).
+    The address ceiling is SILENT: the same 202, so it reveals nothing about a mailbox.
+    """
     _check_rate_limit(request)
+    if not await _code_ip_ceiling.spend(session, client_ip(request)):
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "Muitas solicitações. Tente novamente em instantes.",
+            headers={"Retry-After": "3600"},
+        )
     response.headers["Cache-Control"] = "no-store"
     if not (payload.website and payload.website.strip()):
-        code = await signup_verification.request_code(session, str(payload.email))
-        if code is not None:
-            background.add_task(
-                mailer.send_email,
-                str(payload.email),
-                "signup_email_code",
-                {"code": code, "ttl_minutes": signup_verification.CODE_TTL_MINUTES},
-            )
+        key = normalize_email(payload.email)
+        if not await _code_email_ceiling.is_blocked(session, key):
+            code = await signup_verification.request_code(session, str(payload.email))
+            if code is not None:
+                await _code_email_ceiling.record(session, key)
+                background.add_task(
+                    mailer.send_email,
+                    str(payload.email),
+                    "signup_email_code",
+                    {"code": code, "ttl_minutes": signup_verification.CODE_TTL_MINUTES},
+                )
     return {"detail": "Se o e-mail estiver correto, você receberá um código."}
 
 

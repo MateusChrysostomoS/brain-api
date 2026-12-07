@@ -37,8 +37,9 @@ from brain_api.schemas.billing import (
     PrecheckTopupIn,
     PrecheckUpgradeIn,
     PrecheckUsageOut,
+    PrivacyAcceptanceIn,
 )
-from brain_api.services import billing, precheck_billing
+from brain_api.services import billing, inbound_leads, precheck_billing
 from brain_api.services.entitlements import resolve_entitlement
 
 logger = get_logger(__name__)
@@ -147,6 +148,29 @@ async def checkout(
         session, principal.tenant_id, selection, return_to=payload.return_to
     )
     return CheckoutSessionOut(url=url)
+
+
+@router.post(
+    "/billing/privacy-acceptance",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Record the privacy acceptance given after subscribing",
+    responses={
+        401: {"description": "Missing/invalid token."},
+        403: {"description": "`billing_role_required` or `test_tenant_billing_disabled`."},
+        409: {"description": "Token has no tenant."},
+        422: {"description": "`version` is not a date, or the body names anything else."},
+    },
+)
+async def privacy_acceptance(
+    payload: PrivacyAcceptanceIn,
+    principal: Principal = Depends(require_billing_manager),
+    session: AsyncSession = Depends(get_session),
+) -> None:
+    """Stamp the clinic's inbound lead; the first acceptance is kept. A clinic with no lead,
+    or a failed write, still answers 204 — this must never block the buyer."""
+    await inbound_leads.record_privacy_acceptance(
+        session, tenant_id=principal.tenant_id, version=payload.version
+    )
 
 
 @router.post(

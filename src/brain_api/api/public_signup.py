@@ -60,6 +60,7 @@ from brain_api.services import (
     billing,
     catalog,
     courtesy as courtesy_service,
+    inbound_leads,
     mailer,
     signup as signup_service,
     signup_verification,
@@ -196,7 +197,7 @@ async def register_signup(
         intent_id=str(registration.intent.id),
         tenant_id=str(registration.user.tenant_id),
     )
-    return SignupRegisterOut(
+    out = SignupRegisterOut(
         intent_id=registration.intent.id,
         # issue_session, not build_session_response: registration IS a login here
         # (the wizard's first card signs the lead in), so it must plant the same
@@ -204,6 +205,19 @@ async def register_signup(
         # the session on the first reload, mid-checkout.
         session=issue_session(response, registration.user, refresh),
     )
+    # Last database action: the lead writer commits, and a failed commit rolls back, which
+    # expires every object loaded here.
+    intent = registration.intent
+    await inbound_leads.record_verified(
+        session,
+        email=intent.email,
+        name=intent.name,
+        clinic_name=intent.clinic_name,
+        phone=intent.whatsapp_phone,
+        catalog_ids=list(intent.catalog_ids),
+        tenant_id=intent.tenant_id,
+    )
+    return out
 
 
 @router.patch(
@@ -292,14 +306,19 @@ async def redeem_courtesy_coupon(
     # pago (billing.apply_stripe_event): PÓS-commit, best-effort, gated no entitlement
     # que acabou de ser ativado. Sem a do PreCheck o handoff `POST /sso/precheck/token`
     # responde 409; sem a da secretarIA todo usuário da clínica toma 404 no Brain-Message.
-    if intent.tenant_id is not None:
+    tenant_id = intent.tenant_id
+    if tenant_id is not None:
         from brain_api.services import onboarding_sync
 
-        await onboarding_sync.ensure_products_provisioned(session, intent.tenant_id)
+        await onboarding_sync.ensure_products_provisioned(session, tenant_id)
         # Uma ponte que falha faz rollback e expira o `intent`; recarrega antes de lê-lo.
         await session.refresh(intent)
 
-    return await signup_service.ready_status(session, intent)
+    result = await signup_service.ready_status(session, intent)
+    # Por último: o registro do lead faz commit, e um commit que falha expira o `intent`.
+    if tenant_id is not None:
+        await inbound_leads.mark_subscribed(session, tenant_id=tenant_id)
+    return result
 
 
 @router.get(

@@ -62,7 +62,7 @@ from brain_api.schemas.signup import (
     OnboardingStatusOut,
     SignupIntentCreate,
 )
-from brain_api.services import billing, catalog, onboarding
+from brain_api.services import billing, catalog, inbound_leads, onboarding
 from brain_api.services.entitlements import ACTIVE_STATUSES
 
 logger = get_logger(__name__)
@@ -398,8 +398,15 @@ async def create_checkout_session_for_intent(
             intent.status = "pending_payment"
             intent.failure_reason = None
     intent.stripe_session_id = payload["id"]
+    tenant_id, catalog_ids = intent.tenant_id, list(intent.catalog_ids)
     await session.commit()
     logger.info("signup_checkout_created", intent_id=str(intent.id), plan=plan_id)
+    # Anonymous funnel only (an existing account buying a clinic is not a lead). A null
+    # tenant must not reach the writer: it would match leads whose clinic was removed.
+    if owner_account_id is None and tenant_id is not None:
+        await inbound_leads.mark_checkout_started(
+            session, tenant_id=tenant_id, catalog_ids=catalog_ids
+        )
     return payload["url"]
 
 

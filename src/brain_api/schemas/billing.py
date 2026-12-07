@@ -29,6 +29,17 @@ class CheckoutRequest(BaseModel):
     return_to: str | None = Field(default=None, max_length=32)
 
 
+class PrivacyAcceptanceIn(BaseModel):
+    """`POST /billing/privacy-acceptance` body — which privacy text was accepted, by its date.
+
+    Nothing else: the clinic comes from the JWT.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+
 class CheckoutSessionOut(BaseModel):
     """The Stripe-hosted Checkout page to redirect the browser to."""
 

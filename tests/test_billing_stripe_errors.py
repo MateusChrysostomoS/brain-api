@@ -52,7 +52,7 @@ async def test_success_returns_the_body_and_sends_the_idempotency_key(monkeypatc
     captured = _install_client(monkeypatch, response=_Resp(200, {"id": "sub_1"}))
     body = await _stripe_post_or_raise("/v1/subscriptions/sub_1", {"a": "b"}, idempotency_key="k-1")
     assert body == {"id": "sub_1"}
-    assert captured["headers"] == {"Idempotency-Key": "k-1"}
+    assert captured["headers"] == {"Stripe-Version": "2025-07-30.basil", "Idempotency-Key": "k-1"}
     assert captured["auth"] == ("sk_test_fake", "")
     assert captured["path"] == "/v1/subscriptions/sub_1"
 

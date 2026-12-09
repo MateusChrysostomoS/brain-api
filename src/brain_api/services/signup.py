@@ -560,8 +560,10 @@ async def provision_tenant_from_intent(
     # `customer.subscription.*` handler applies. No payload ⇒ the legacy "active".
     if subscription_payload is not None:
         ent.status = billing._STATUS_MAP.get(str(subscription_payload.get("status")), "inactive")
-        ent.period_start = billing._period_dt(subscription_payload.get("current_period_start"))
-        ent.period_end = billing._period_dt(subscription_payload.get("current_period_end"))
+        # Both Stripe shapes (basil moves the period onto the items — TASK-115).
+        period_start, period_end = billing.subscription_period(subscription_payload)
+        ent.period_start = billing._period_dt(period_start)
+        ent.period_end = billing._period_dt(period_end)
     else:
         ent.status = "active"
     active = ent.status in ACTIVE_STATUSES

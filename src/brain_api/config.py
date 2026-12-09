@@ -213,6 +213,16 @@ class Settings(BaseSettings):
     # Stripe API base + client timeout (base overridable only for local stubs).
     STRIPE_API_BASE: str = "https://api.stripe.com"
     STRIPE_TIMEOUT_SECONDS: float = 15.0
+    # Stripe API version pinned on EVERY outgoing request (`Stripe-Version` header,
+    # services/billing.py::_stripe_headers) — TASK-115: `2025-07-30.basil` is the version
+    # that introduced flexible billing mode and moved `current_period_start/end` from the
+    # subscription onto each subscription item. Do NOT bump to `2025-09-30.clover` or later
+    # without a review of every parser. This pins only what WE send: the webhook endpoint's
+    # own API version (the shape of events Stripe delivers) is set in the Stripe Dashboard
+    # (TASK-115 Plan 5). The parsers accept both shapes (`billing.subscription_period` reads
+    # the top-level period when present, else the items'), so the dashboard switch and this
+    # pin can land in either order.
+    STRIPE_API_VERSION: str = "2025-07-30.basil"
     # Currency for the cold-signup SETUP-mode Checkout Session. Required by Stripe there
     # and there only: a setup session carries no line items, so it cannot infer a currency
     # the way subscription mode does (which reads it off the prices) — omitting it makes

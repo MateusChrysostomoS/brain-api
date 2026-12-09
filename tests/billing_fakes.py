@@ -38,6 +38,7 @@ def fake_settings(**overrides) -> SimpleNamespace:
     """A stand-in for `get_settings()` inside services.billing (Stripe configured, TEST key)."""
     base = dict(
         STRIPE_SECRET_KEY="sk_test_fake",
+        STRIPE_API_VERSION="2025-07-30.basil",
         STRIPE_API_BASE="https://api.stripe.test",
         STRIPE_TIMEOUT_SECONDS=15.0,
         STRIPE_PRICE_MAP=json.dumps(PRICE_MAP),
@@ -70,25 +71,43 @@ def make_sub(
     tenant_id=None,
     period_start: int = 1_700_000_000,
     period_end: int = 1_702_592_000,
+    item_period: tuple[int, int] | None = None,
+    item_periods: dict[str, tuple[int, int]] | None = None,
+    top_level_period: bool = True,
+    trial: tuple[int, int] | None = None,
     **extra,
 ) -> dict:
     """A Stripe subscription object as the webhook / `GET /v1/subscriptions/{id}` delivers it.
 
     `items` are price ids, or `(price_id, quantity)` tuples for a flat/add-on item.
+
+    Basil shape (Stripe API `2025-07-30.basil`, TASK-115 Task 4): `top_level_period=False`
+    drops the subscription-level `current_period_*`; each item then carries its own period —
+    `item_periods[price_id]` when given, else `item_period`, else `(period_start, period_end)`.
+    `trial=(start, end)` sets `trial_start`/`trial_end`.
     """
     data = []
     for item in items:
         price_id, quantity = (item, 1) if isinstance(item, str) else item
-        data.append({"id": f"si_{price_id}", "price": {"id": price_id}, "quantity": quantity})
+        entry: dict = {"id": f"si_{price_id}", "price": {"id": price_id}, "quantity": quantity}
+        per_item = (item_periods or {}).get(price_id) or item_period
+        if per_item is None and not top_level_period:
+            per_item = (period_start, period_end)
+        if per_item is not None:
+            entry["current_period_start"], entry["current_period_end"] = per_item
+        data.append(entry)
     sub: dict = {
         "id": sub_id,
         "object": "subscription",
         "customer": customer,
         "status": status,
-        "current_period_start": period_start,
-        "current_period_end": period_end,
         "items": {"data": data},
     }
+    if top_level_period:
+        sub["current_period_start"] = period_start
+        sub["current_period_end"] = period_end
+    if trial is not None:
+        sub["trial_start"], sub["trial_end"] = trial
     if tenant_id is not None:
         sub["metadata"] = {"tenant_id": str(tenant_id)}
     sub.update(extra)

@@ -869,6 +869,7 @@ async def restart_test_window(
             "trial_period_days": str(days),
             "proration_behavior": "none",
             "metadata[tenant_id]": str(tenant.id),
+            **billing.FLEXIBLE_BILLING_MODE,
         }
         billing._append_subscription_selections(data, selections)
         if payment_methods:

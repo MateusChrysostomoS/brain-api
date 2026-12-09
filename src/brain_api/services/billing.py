@@ -228,6 +228,29 @@ def _stripe_error_fields(resp: httpx.Response) -> dict[str, str | None]:
     }
 
 
+#: Fallback for `_stripe_headers` when a settings stand-in (test `SimpleNamespace`) lacks
+#: `STRIPE_API_VERSION`; the real default lives on `config.Settings.STRIPE_API_VERSION`.
+_DEFAULT_STRIPE_API_VERSION = "2025-07-30.basil"
+
+
+def _stripe_headers(idempotency_key: str | None) -> dict[str, str]:
+    """Headers of EVERY Stripe request (TASK-115): the pinned `Stripe-Version`, plus
+    `Idempotency-Key` when the caller passes one. Pinning the version means the request
+    and response shapes never drift with the account's default API version."""
+    version = getattr(get_settings(), "STRIPE_API_VERSION", None) or _DEFAULT_STRIPE_API_VERSION
+    headers = {"Stripe-Version": str(version)}
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
+    return headers
+
+
+#: Merged into every `POST /v1/subscriptions` form (signup create, onboarding restart, the
+#: yearly setup-mode flow): new subscriptions use Stripe's flexible billing mode (TASK-115,
+#: API `2025-07-30.basil`), which allows mixed-interval items and item-level periods. On a
+#: subscription-mode Checkout Session the same switch is nested under `subscription_data`.
+FLEXIBLE_BILLING_MODE: dict[str, str] = {"billing_mode[type]": "flexible"}
+
+
 async def _stripe_post(
     path: str, data: dict[str, str], *, idempotency_key: str | None = None
 ) -> dict[str, Any]:
@@ -245,7 +268,7 @@ async def _stripe_post(
     settings = get_settings()
     if not settings.STRIPE_SECRET_KEY:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "billing_not_configured")
-    headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
+    headers = _stripe_headers(idempotency_key)
     try:
         async with httpx.AsyncClient(
             base_url=settings.STRIPE_API_BASE, timeout=settings.STRIPE_TIMEOUT_SECONDS
@@ -287,7 +310,9 @@ async def _stripe_get(path: str) -> dict[str, Any]:
         async with httpx.AsyncClient(
             base_url=settings.STRIPE_API_BASE, timeout=settings.STRIPE_TIMEOUT_SECONDS
         ) as client:
-            resp = await client.get(path, auth=(settings.STRIPE_SECRET_KEY, ""))
+            resp = await client.get(
+                path, auth=(settings.STRIPE_SECRET_KEY, ""), headers=_stripe_headers(None)
+            )
     except httpx.RequestError as exc:
         logger.warning("stripe_unreachable", path=path)
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "stripe_unavailable") from exc
@@ -341,7 +366,7 @@ async def _stripe_post_or_raise(
     settings = get_settings()
     if not settings.STRIPE_SECRET_KEY:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "billing_not_configured")
-    headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
+    headers = _stripe_headers(idempotency_key)
     try:
         async with httpx.AsyncClient(
             base_url=settings.STRIPE_API_BASE, timeout=settings.STRIPE_TIMEOUT_SECONDS
@@ -605,20 +630,40 @@ def _is_timestamp(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
-def period_end_of(sub: dict[str, Any]) -> int | None:
-    """End of the subscription's current billing period as a unix timestamp, or None.
+def subscription_period(sub: dict[str, Any]) -> tuple[int | None, int | None]:
+    """`(start, end)` of the subscription's current billing period as unix timestamps.
 
-    Older API versions carry it on the subscription; newer ones only on each item — the
-    earliest item end is the next renewal."""
-    end = sub.get("current_period_end")
-    if _is_timestamp(end):
-        return int(end)
-    ends = [
-        item["current_period_end"]
+    Pre-basil API versions carry `current_period_start/end` on the subscription; since
+    `2025-07-30.basil` (TASK-115, `config.STRIPE_API_VERSION`) they live only on each item.
+    Both shapes are accepted: the top-level pair when BOTH are present, else the item with
+    the EARLIEST `current_period_end` (its start and end) — the next renewal, e.g. the
+    monthly appointments item of a yearly plan. When neither yields an end, whatever partial
+    top-level value exists is returned (never invents one)."""
+    start, end = sub.get("current_period_start"), sub.get("current_period_end")
+    if _is_timestamp(start) and _is_timestamp(end):
+        return int(start), int(end)
+    items = [
+        item
         for item in (sub.get("items") or {}).get("data") or []
-        if _is_timestamp(item.get("current_period_end"))
+        if isinstance(item, dict) and _is_timestamp(item.get("current_period_end"))
     ]
-    return min(ends) if ends else None
+    if items:
+        first = min(items, key=lambda item: int(item["current_period_end"]))
+        item_start = first.get("current_period_start")
+        return (
+            int(item_start) if _is_timestamp(item_start) else None,
+            int(first["current_period_end"]),
+        )
+    return (
+        int(start) if _is_timestamp(start) else None,
+        int(end) if _is_timestamp(end) else None,
+    )
+
+
+def period_end_of(sub: dict[str, Any]) -> int | None:
+    """End of the subscription's current billing period as a unix timestamp, or None
+    (`subscription_period`'s end: top-level, else the earliest item end)."""
+    return subscription_period(sub)[1]
 
 
 def _iso_date(timestamp: int | None) -> str | None:
@@ -1312,6 +1357,8 @@ async def create_checkout_session(
         "metadata[kind]": "existing_tenant",
         "metadata[tenant_id]": str(tenant_id),
         "subscription_data[metadata][tenant_id]": str(tenant_id),
+        # Flexible billing mode (TASK-115) — the Checkout-nested form of FLEXIBLE_BILLING_MODE.
+        "subscription_data[billing_mode][type]": "flexible",
     }
     _append_checkout_line_items(data, selection)
     if ent is not None and ent.stripe_customer_id:
@@ -1828,6 +1875,32 @@ def _manual_precheck_plan(ent: Entitlement) -> str:
     return catalog.PLAN_PRECHECK_BASIC
 
 
+def _metered_features_of(sub: dict[str, Any]) -> list[str]:
+    """Usage features the subscription bills through a Stripe Meter (TASK-115): today only
+    `booked_appointments`, present when any item is a `{plan}_metered_appointments` price.
+    The LEGACY companions (`LEGACY_METERED_SUFFIXES`) are deliberately NOT listed — their
+    meters belong to the superseded model and receive no new usage."""
+    for item in (sub.get("items") or {}).get("data") or []:
+        price_id = ((item or {}).get("price") or {}).get("id")
+        cid = catalog_id_for_price(price_id) if price_id else None
+        if cid is not None and cid.endswith(METERED_APPOINTMENTS_SUFFIX):
+            return [catalog.LIMIT_BOOKED_APPOINTMENTS]
+    return []
+
+
+def _apply_period_trial_and_meters(ent: Entitlement, sub: dict[str, Any], *, deleted: bool) -> None:
+    """Write the subscription-derived period, trial and meter columns. The period accepts
+    both Stripe shapes (`subscription_period`); a `deleted` subscription keeps the last
+    period on record and bills no meter anymore."""
+    if not deleted:
+        start, end = subscription_period(sub)
+        ent.period_start = _period_dt(start)
+        ent.period_end = _period_dt(end)
+    ent.trial_start = _period_dt(sub.get("trial_start"))
+    ent.trial_end = _period_dt(sub.get("trial_end"))
+    ent.stripe_metered_prices = [] if deleted else _metered_features_of(sub)
+
+
 def apply_subscription_state(
     ent: Entitlement, sub: dict[str, Any], *, deleted: bool = False
 ) -> AppliedSubscription:
@@ -1860,8 +1933,7 @@ def apply_subscription_state(
         ent.status = _resolve_status(
             live=live, deleted=False, sub_status=sub_status, has_manual=bool(manual_prev)
         )
-        ent.period_start = _period_dt(sub.get("current_period_start"))
-        ent.period_end = _period_dt(sub.get("current_period_end"))
+        _apply_period_trial_and_meters(ent, sub, deleted=False)
         logger.warning("stripe_subscription_no_known_plan", subscription_status=sub_status)
         return AppliedSubscription(recognized=False, live=live, secretaria_newly_paid=False)
 
@@ -1934,9 +2006,7 @@ def apply_subscription_state(
     ent.status = _resolve_status(
         live=live, deleted=deleted, sub_status=sub_status, has_manual=bool(manual)
     )
-    if not deleted:
-        ent.period_start = _period_dt(sub.get("current_period_start"))
-        ent.period_end = _period_dt(sub.get("current_period_end"))
+    _apply_period_trial_and_meters(ent, sub, deleted=deleted)
     if deleted and manual:
         ent.stripe_subscription_id = None
     logger.info(
@@ -2013,6 +2083,7 @@ async def _create_subscription_for_signup(
         # link back to the signup intent.
         "metadata[signup_intent_id]": str(intent_id),
         "default_payment_method": str(payment_method),
+        **FLEXIBLE_BILLING_MODE,
     }
     if tenant_id is not None:
         # Parity with `api/onboarding.py`'s restart branch: `_entitlement_for_event`

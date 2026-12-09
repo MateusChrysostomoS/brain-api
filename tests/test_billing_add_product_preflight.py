@@ -7,7 +7,14 @@ from fastapi import HTTPException
 from brain_api.config import Settings
 from brain_api.services import billing as billing_service
 from brain_api.services.billing import AddProductRequest, _add_product_preflight
-from tests.billing_fakes import SEC_PRICES, FakeStripe, install_fake_settings, make_clinic, make_sub
+from tests.billing_fakes import (
+    SEC_NEW_PRICES,
+    SEC_PRICES,
+    FakeStripe,
+    install_fake_settings,
+    make_clinic,
+    make_sub,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -105,7 +112,7 @@ async def test_a_manual_product_may_be_bought_and_converted_to_paid(db_session, 
     )
     pre = await _add_product_preflight(db_session, ent.tenant_id, _req("secretaria"))
     assert pre.already_present is False
-    assert [price for price, _ in pre.items] == list(SEC_PRICES)
+    assert [price for price, _ in pre.items] == list(SEC_NEW_PRICES)
     assert stripe.kinds() == ["GET"]
 
 
@@ -188,7 +195,9 @@ async def test_an_addon_already_on_the_subscription_is_refused(db_session, monke
     )
 
 
-async def test_items_are_flat_for_precheck_and_metered_for_secretaria(db_session, monkeypatch):
+async def test_items_are_flat_for_precheck_and_flat_plus_appointments_for_secretaria(
+    db_session, monkeypatch
+):
     FakeStripe(live=make_sub(*SEC_PRICES)).install(monkeypatch)
     sec_clinic = await make_clinic(db_session, "secretaria_basico", None)
     pre = await _add_product_preflight(
@@ -199,5 +208,7 @@ async def test_items_are_flat_for_precheck_and_metered_for_secretaria(db_session
     FakeStripe(live=make_sub("price_pc_basic")).install(monkeypatch)
     pc_clinic = await make_clinic(db_session, None, "precheck_basic")
     pre = await _add_product_preflight(db_session, pc_clinic.tenant_id, _req("secretaria"))
-    assert pre.items == [(price, None) for price in SEC_PRICES]
-    assert billing_service.proration_for_items(pre.items) == "none"
+    # TASK-115: flat + appointments (never the legacy companions); the flat item makes the
+    # add prorated and invoiced now.
+    assert pre.items == [("price_sec_m", "1"), ("price_sec_m_appt", None)]
+    assert billing_service.proration_for_items(pre.items) == "always_invoice"

@@ -106,18 +106,31 @@ _STATUS_MAP = {
 # --- Price map (catalog id <-> Stripe price id) -----------------------------
 
 
-#: Suffixes marking a plan's THREE metered companion prices (CONTRACT_onboarding_v1.md
-#: §9; fully-metered secretaria_basico model — NO flat/anchor price on the plan at all):
-#: additional Checkout line items for the same plan, billed by usage rather than a flat
-#: fee, one per Stripe Meter (patients, professionals, reminders sent outside the 24h
-#: window). Not catalog ids of their own — `{plan_id}_metered_patients` /
-#: `{plan_id}_metered_professionals` / `{plan_id}_metered_reminders` are synthetic
-#: STRIPE_PRICE_MAP keys recognized only by `_parse_price_map`'s validation,
-#: `price_id_for`'s callers, and `_state_from_subscription`'s reverse-lookup (plan-
-#: resolution evidence when a subscription carries no anchor-price item at all).
+#: Suffix of a secretarIA plan's ONE metered companion price (TASK-115): every secretarIA
+#: plan (`catalog.PlanDef.secretaria`: monthly, yearly, combo) is sold as ONE flat price
+#: (`{plan_id}`) + ONE per-booked-appointment metered price
+#: (`{plan_id}_metered_appointments`). Not a catalog id of its own — a synthetic
+#: STRIPE_PRICE_MAP key recognized by `_parse_price_map`, `metered_appointments_price_for`
+#: and `_families_from_subscription`'s reverse lookup (plan evidence).
+METERED_APPOINTMENTS_SUFFIX = "_metered_appointments"
+
+#: LEGACY metered companions of the superseded fully-metered secretaria_basico model
+#: (CONTRACT_onboarding_v1.md §9, one per Stripe Meter: patients, professionals, reminders
+#: sent outside the 24h window). Still PARSEABLE and reverse-mappable so an OLD subscription
+#: carrying them is still recognised as secretaria_basico, but NEVER attached to a new
+#: subscription (`_selection_price_items`) and never a substitute for the flat price.
 METERED_PATIENTS_SUFFIX = "_metered_patients"
 METERED_PROFESSIONALS_SUFFIX = "_metered_professionals"
 METERED_REMINDERS_SUFFIX = "_metered_reminders"
+LEGACY_METERED_SUFFIXES: tuple[str, ...] = (
+    METERED_PATIENTS_SUFFIX,
+    METERED_PROFESSIONALS_SUFFIX,
+    METERED_REMINDERS_SUFFIX,
+)
+
+#: Every companion suffix that is plan evidence on a subscription item: the current one
+#: first, then the legacy ones.
+_PLAN_EVIDENCE_SUFFIXES: tuple[str, ...] = (METERED_APPOINTMENTS_SUFFIX, *LEGACY_METERED_SUFFIXES)
 
 #: SUPERSEDED single-companion convention (pre-fully-metered model, one companion price
 #: per plan). Still ACCEPTED by `_parse_price_map` — recognized-but-unused — so a
@@ -133,10 +146,11 @@ def _parse_price_map(raw: str) -> dict[str, str]:
     LEGACY_PLAN_ALIASES (the deployed map may still say "secretaria_ferro" for what the
     catalog now calls secretaria_basico, or bare "precheck" for what it now calls
     precheck_basic), then unknown catalog ids are rejected loudly at parse time — a
-    typo'd map must not silently unsell a product. `{plan_id}_metered_patients`
-    / `{plan_id}_metered_professionals` / `{plan_id}_metered_reminders` keys (e.g.
-    "secretaria_basico_metered_patients") are ALSO accepted: the three metered companion
-    prices for a plan's Checkout line items, not catalog ids of their own (§9). The
+    typo'd map must not silently unsell a product. `{plan_id}_metered_appointments` keys
+    (e.g. "secretaria_anual_metered_appointments") are ALSO accepted: a secretarIA plan's
+    per-appointment metered price (TASK-115), not a catalog id of its own. The LEGACY
+    `{plan_id}_metered_patients` / `_metered_professionals` / `_metered_reminders` keys
+    (`LEGACY_METERED_SUFFIXES`) stay accepted so old subscriptions remain recognised. The
     SUPERSEDED single-companion `{plan_id}_metered` key is ALSO accepted, purely for
     graceful degradation (recognized-but-unused — see METERED_SUFFIX) so a deployed map
     not yet cleaned up doesn't break every billing call. `catalog.PRECHECK_TOPUP_PRICE_KEY`
@@ -154,12 +168,7 @@ def _parse_price_map(raw: str) -> dict[str, str]:
     metered_known = {
         f"{plan_id}{suffix}"
         for plan_id in catalog.PLAN_IDS
-        for suffix in (
-            METERED_PATIENTS_SUFFIX,
-            METERED_PROFESSIONALS_SUFFIX,
-            METERED_REMINDERS_SUFFIX,
-            METERED_SUFFIX,
-        )
+        for suffix in (*_PLAN_EVIDENCE_SUFFIXES, METERED_SUFFIX)
     }
     unknown = set(normalized) - known - metered_known
     if unknown:
@@ -168,9 +177,15 @@ def _parse_price_map(raw: str) -> dict[str, str]:
 
 
 def price_id_for(catalog_id: str) -> str | None:
-    """The Stripe price id selling a catalog plan/add-on (or a `{plan_id}_metered_patients`
-    / `{plan_id}_metered_professionals` companion price) in THIS environment."""
+    """The Stripe price id selling a catalog plan/add-on (or a metered companion key such as
+    `{plan_id}_metered_appointments`) in THIS environment."""
     return _parse_price_map(get_settings().STRIPE_PRICE_MAP).get(catalog_id)
+
+
+def metered_appointments_price_for(plan_id: str) -> str | None:
+    """The per-booked-appointment metered Stripe price of a secretarIA plan in THIS
+    environment (`{plan_id}_metered_appointments`), or None when not configured."""
+    return price_id_for(f"{plan_id}{METERED_APPOINTMENTS_SUFFIX}")
 
 
 def catalog_id_for_price(price_id: str) -> str | None:
@@ -395,16 +410,13 @@ def validate_selection(plan_id: str, addon_ids: list[str] | None) -> CheckoutSel
     has no Stripe price in this environment (sellable in the catalog but not wired).
     Add-ons the plan already implies are dropped (the combo already charges for them).
 
-    A FULLY METERED plan (CONTRACT_onboarding_v1.md §9 — e.g. secretaria_basico: no flat/
-    anchor price, only the three `_metered_patients`/`_metered_professionals`/
-    `_metered_reminders` companion prices) WAIVES the plan's own `price_id_for(plan.id)`
-    requirement, but ONLY when ALL THREE companions are configured — a partially
-    configured set (e.g. professionals + patients but not reminders) would check out a
-    subscription missing one metered price entirely, so that dimension of usage would
-    accrue in our ledger but never actually get invoiced (silent under-billing).
-    `price_not_configured:{plan.id}` is raised whenever the plan has NEITHER a direct
-    price NOR all three companions. Add-ons are unaffected by this waiver — each still
-    requires its own price regardless of how the plan itself is billed.
+    Every plan needs its own flat price (`price_not_configured:{plan.id}`). A secretarIA plan
+    (`plan.secretaria`: monthly, yearly, combo — TASK-115) ALSO needs its per-appointment
+    metered price (`price_not_configured:{plan.id}_metered_appointments`): checking out
+    without it would accrue booked appointments in our ledger that never get invoiced
+    (silent under-billing). The legacy fully-metered waiver is gone — the old
+    `_metered_patients|_professionals|_reminders` companions never stand in for the flat
+    price. Add-ons each still require their own price.
     """
     plan = catalog.get_plan(plan_id)
     if plan is None or plan.id not in catalog.ASSIGNABLE_PLAN_IDS:
@@ -422,17 +434,13 @@ def validate_selection(plan_id: str, addon_ids: list[str] | None) -> CheckoutSel
         if addon_id not in plan.included_addons and addon_id not in addons:
             addons.append(addon_id)
 
-    plan_has_direct_price = price_id_for(plan.id) is not None
-    plan_is_fully_metered = all(
-        price_id_for(f"{plan.id}{suffix}") is not None
-        for suffix in (
-            METERED_PATIENTS_SUFFIX,
-            METERED_PROFESSIONALS_SUFFIX,
-            METERED_REMINDERS_SUFFIX,
-        )
-    )
-    if not plan_has_direct_price and not plan_is_fully_metered:
+    if price_id_for(plan.id) is None:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, f"price_not_configured:{plan.id}")
+    if plan.secretaria and metered_appointments_price_for(plan.id) is None:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            f"price_not_configured:{plan.id}{METERED_APPOINTMENTS_SUFFIX}",
+        )
     for addon_id in addons:
         if price_id_for(addon_id) is None:
             raise HTTPException(
@@ -483,13 +491,11 @@ def _selection_price_items(selection: CheckoutSelection) -> list[tuple[str, str 
     (`line_items[i]` vs `items[i]`). `quantity` is `None` for a metered price — Stripe
     rejects a quantity field on those.
 
-    Fully-metered billing (CONTRACT_onboarding_v1.md §9, secretaria_basico model — NO
-    flat/anchor price on the plan): the plan itself only gets an item when it HAS a direct
-    price (`validate_selection` may have waived that requirement); either way, EACH
-    configured `{plan_id}_metered_patients` / `{plan_id}_metered_professionals` /
-    `{plan_id}_metered_reminders` companion is appended as an ADDITIONAL item with no
-    quantity. The three companions are independent: any subset (including none, for a
-    purely flat-fee plan) may be configured.
+    Order (TASK-115): the plan's flat item, then each add-on, then — for a secretarIA plan
+    only — the `{plan_id}_metered_appointments` companion (no quantity). The LEGACY
+    `_metered_patients|_professionals|_reminders` companions are NEVER attached to a new
+    subscription, even when still present in the price map. `validate_selection` already
+    guaranteed every price here is configured.
     """
     items: list[tuple[str, str | None]] = []
     plan_price_id = price_id_for(selection.plan_id)
@@ -497,10 +503,11 @@ def _selection_price_items(selection: CheckoutSelection) -> list[tuple[str, str 
         items.append((plan_price_id, "1"))
     for addon_id in selection.addon_ids:
         items.append((price_id_for(addon_id) or "", "1"))
-    for suffix in (METERED_PATIENTS_SUFFIX, METERED_PROFESSIONALS_SUFFIX, METERED_REMINDERS_SUFFIX):
-        companion_price_id = price_id_for(f"{selection.plan_id}{suffix}")
-        if companion_price_id:
-            items.append((companion_price_id, None))
+    plan = catalog.get_plan(selection.plan_id)
+    if plan is not None and plan.secretaria:
+        appointments_price_id = metered_appointments_price_for(plan.id)
+        if appointments_price_id:
+            items.append((appointments_price_id, None))
     return items
 
 
@@ -588,8 +595,9 @@ def proration_for_items(items: list[tuple[str, str | None]]) -> str:
     A FLAT item (a PreCheck tier, a flat add-on: `quantity` set) is prorated and invoiced NOW
     (`always_invoice`; with `payment_behavior=error_if_incomplete` a declined card fails the
     whole update, nothing is added). A METERED item has no fixed value to prorate, so an
-    update made only of metered items uses `none` (the secretarIA add-on: usage is billed at
-    the next renewal)."""
+    update made only of metered items uses `none` (usage is billed at the next renewal).
+    Since TASK-115 a secretarIA add-on carries its flat price + the appointments companion,
+    so it is prorated and invoiced now (`always_invoice`) like any flat item."""
     return "always_invoice" if any(quantity is not None for _, quantity in items) else "none"
 
 
@@ -1593,18 +1601,16 @@ def _period_dt(ts: Any) -> datetime | None:
 
 
 def _plan_id_from_metered_companion(cid: str) -> str | None:
-    """If `cid` is a `{plan_id}_metered_patients` / `{plan_id}_metered_professionals` /
-    `{plan_id}_metered_reminders` STRIPE_PRICE_MAP key whose stripped plan id is a real
-    catalog plan, return that plan id; otherwise None. This is the "evidence of plan" a
-    FULLY METERED subscription needs (CONTRACT_onboarding_v1.md §9): with no anchor/flat
-    price item at all, a companion price is the ONLY signal `_state_from_subscription`
-    has to resolve the plan. All three companions independently resolve to the SAME plan
-    id, so assigning it from any one (or more) is idempotent. The SUPERSEDED single
-    `{plan_id}_metered` key is deliberately NOT matched here — it keeps today's
-    "ignored, no plan evidence" behavior (harmless: it isn't a catalog id, so it lands in
-    neither branch below).
+    """If `cid` is a `{plan_id}_metered_appointments` key (TASK-115) or a LEGACY
+    `{plan_id}_metered_patients` / `_metered_professionals` / `_metered_reminders` key whose
+    stripped plan id is a real catalog plan, return that plan id; otherwise None. A companion
+    is plan evidence on its own: a legacy fully-metered subscription has no flat item at all,
+    and a new subscription whose flat item was removed must still resolve to the right plan
+    (e.g. `secretaria_anual`, never a monthly fallback). The SUPERSEDED single
+    `{plan_id}_metered` key is deliberately NOT matched here — "ignored, no plan evidence"
+    (harmless: it isn't a catalog id, so it lands in neither branch of the caller).
     """
-    for suffix in (METERED_PATIENTS_SUFFIX, METERED_PROFESSIONALS_SUFFIX, METERED_REMINDERS_SUFFIX):
+    for suffix in _PLAN_EVIDENCE_SUFFIXES:
         if cid.endswith(suffix):
             candidate = cid[: -len(suffix)]
             if candidate in catalog.PLAN_IDS:
@@ -1616,9 +1622,10 @@ def _plan_id_from_metered_companion(cid: str) -> str | None:
 class SubscriptionFamilies:
     """The product families ONE Stripe subscription carries, derived from its items.
 
-    `secretaria_plan`: the secretarIA plan evidenced by the items (`secretaria_basico` via ANY of
-    its metered companions or a direct price, or the combo). `precheck_plan`: a PreCheck TIER
-    carried as its OWN item — None when PreCheck arrives through the combo or is absent.
+    `secretaria_plan`: the secretarIA plan evidenced by the items (its flat price, its
+    `_metered_appointments` companion, a legacy secretaria_basico companion, or the combo).
+    `precheck_plan`: a PreCheck TIER carried as its OWN item — None when PreCheck arrives
+    through the combo or is absent.
     `addon_qty`: add-on id -> item quantity (a companion price is never an add-on).
     """
 
@@ -1640,6 +1647,21 @@ class SubscriptionFamilies:
         return frozenset(families)
 
 
+#: Which non-combo secretarIA plan wins when one subscription evidences several (a monthly ->
+#: yearly switch in flight): the yearly one, explicitly — not an accident of `sorted()`.
+_SECRETARIA_PLAN_PREFERENCE: tuple[str, ...] = (
+    catalog.PLAN_SECRETARIA_ANUAL,
+    catalog.PLAN_SECRETARIA_BASICO,
+)
+
+
+def _preferred_secretaria_plan(plans: set[str]) -> str | None:
+    for plan_id in _SECRETARIA_PLAN_PREFERENCE:
+        if plan_id in plans:
+            return plan_id
+    return sorted(plans)[-1] if plans else None  # a future plan not in the preference list
+
+
 def _families_from_subscription(sub: dict[str, Any]) -> SubscriptionFamilies | None:
     """Map a subscription's items to the families they carry; None when NO plan is recognized
     (only add-ons / unknown prices) — the caller then updates status/period only and never
@@ -1649,7 +1671,10 @@ def _families_from_subscription(sub: dict[str, Any]) -> SubscriptionFamilies | N
     overwrote a single `plan_id` per item and the last one won). Conflicts are logged
     (`stripe_subscription_conflicting_plans`), never raised: a combo item beats a PreCheck tier
     item (`precheck_plan=None`, PreCheck comes with the combo); two PreCheck tiers (a swap in
-    flight) resolve to the higher quota; an unknown price is ignored with a log, as before.
+    flight) resolve to the higher quota; two non-combo secretarIA plans resolve by
+    `_SECRETARIA_PLAN_PREFERENCE` (yearly first, `kind=several_secretaria_plans`); an unknown
+    price is ignored with a log, as before. A `_metered_appointments` companion (or a legacy
+    secretaria_basico companion) is plan evidence by itself, never an add-on.
     """
     combo = False
     secretaria_plans: set[str] = set()
@@ -1695,7 +1720,14 @@ def _families_from_subscription(sub: dict[str, Any]) -> SubscriptionFamilies | N
         secretaria_plan: str | None = catalog.PLAN_COMPLETE_CLINIC_COMBO
         precheck_plan: str | None = None
     else:
-        secretaria_plan = sorted(secretaria_plans)[-1] if secretaria_plans else None
+        secretaria_plan = _preferred_secretaria_plan(secretaria_plans)
+        if len(secretaria_plans) > 1:
+            logger.warning(
+                "stripe_subscription_conflicting_plans",
+                kind="several_secretaria_plans",
+                secretaria_plans=sorted(secretaria_plans),
+                resolved=secretaria_plan,
+            )
         precheck_plan = None
         if precheck_tiers:
             distinct = set(precheck_tiers)

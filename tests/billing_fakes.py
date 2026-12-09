@@ -1,9 +1,11 @@
 """Shared fakes for the TASK C billing tests (price map, settings, subscription objects).
 
 Not a test module (no `test_` prefix): imported by the TASK C test files. The price map is a
-FULL one — direct PreCheck tiers, the three secretarIA metered companions and no anchor price
-for secretarIA, the shape production actually has — unlike tests/conftest.py's map, which
-gives secretaria_basico a direct price.
+FULL one, in the TASK-115 shape: every secretarIA plan (monthly, yearly, combo) has ONE flat
+price + ONE `{plan}_metered_appointments` price, direct PreCheck tiers, and — still mapped so
+OLD subscriptions carrying them stay recognised — the three LEGACY secretaria_basico metered
+companions (`_metered_patients|_professionals|_reminders`, `SEC_PRICES`), which are never
+attached to a new subscription.
 """
 
 import json
@@ -11,6 +13,11 @@ from types import SimpleNamespace
 
 PRICE_MAP: dict[str, str] = {
     "complete_clinic_combo": "price_combo",
+    "complete_clinic_combo_metered_appointments": "price_combo_appt",
+    "secretaria_basico": "price_sec_m",
+    "secretaria_basico_metered_appointments": "price_sec_m_appt",
+    "secretaria_anual": "price_sec_y",
+    "secretaria_anual_metered_appointments": "price_sec_y_appt",
     "secretaria_basico_metered_patients": "price_sec_pat",
     "secretaria_basico_metered_professionals": "price_sec_pro",
     "secretaria_basico_metered_reminders": "price_sec_rem",
@@ -21,7 +28,10 @@ PRICE_MAP: dict[str, str] = {
     "pix_deposit": "price_pix",
     "precheck_topup": "price_topup",
 }
+#: LEGACY secretaria_basico companions (an old subscription's items).
 SEC_PRICES = ("price_sec_pat", "price_sec_pro", "price_sec_rem")
+#: What a NEW secretaria_basico subscription carries: flat + appointments.
+SEC_NEW_PRICES = ("price_sec_m", "price_sec_m_appt")
 
 
 def fake_settings(**overrides) -> SimpleNamespace:

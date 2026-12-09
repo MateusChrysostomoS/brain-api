@@ -1,6 +1,7 @@
-"""Billing Phase 1 / fully-metered vertical tests (CONTRACT_onboarding_v1.md §9): the
-three metered companion prices (no anchor price, ALL THREE required to waive the plan's
-own price) + trial period — as Checkout line items on the AUTHENTICATED builder, and as
+"""Billing Phase 1 / metered vertical tests (CONTRACT_onboarding_v1.md §9, updated by
+TASK-115: a secretarIA plan is sold as its flat price + ONE `_metered_appointments` price;
+the three LEGACY companions stay parseable/recognised but are never attached and no longer
+waive the flat price) + trial period — as Checkout line items on the AUTHENTICATED builder, and as
 `POST /v1/subscriptions` items on the cold-signup path (whose Checkout Session is now
 `mode=setup`, so both moved to the webhook that creates the subscription) —, `services.billing.
 harden_charge`, the `customer.subscription.trial_will_end` -> scheduled cancellation
@@ -9,7 +10,7 @@ plans only), the resubscription marker-reset guard, and the `services.usage` Str
 meter-event forward for `billable_patients`, `active_professionals`, and `reminders`.
 
 Ground truth: services/billing.py (`_append_checkout_line_items`, `_apply_trial`,
-`validate_selection`'s fully-metered waiver (all three companions required),
+`validate_selection` (flat + appointments price both required),
 `_parse_price_map`'s three-companion (+ legacy `{plan}_metered`) acceptance,
 `_state_from_subscription`'s companion-as-plan-evidence resolution, `apply_stripe_event`'s
 `trial_will_end` branch and `_reset_markers_if_subscription_changed`, `harden_charge`),
@@ -59,13 +60,14 @@ from tests.test_usage_events import _set_pair_key, _tenant_ids
 
 _METERED_PRICE_MAP = (
     '{"secretaria_basico": "price_ferro", '
+    '"secretaria_basico_metered_appointments": "price_ferro_appt", '
     '"secretaria_basico_metered_patients": "price_ferro_meter_patients", '
     '"secretaria_basico_metered_professionals": "price_ferro_meter_professionals", '
     '"secretaria_basico_metered_reminders": "price_ferro_meter_reminders"}'
 )
 
-#: A plan with ONLY the three metered companions configured -- NO direct/anchor price at
-#: all (the actual deployed secretaria_basico shape per this round's business decision).
+#: A plan with ONLY the three LEGACY metered companions configured -- NO flat price and no
+#: appointments price (the pre-TASK-115 deployed shape): no longer sellable.
 _FULLY_METERED_PRICE_MAP = (
     '{"secretaria_basico_metered_patients": "price_ferro_meter_patients", '
     '"secretaria_basico_metered_professionals": "price_ferro_meter_professionals", '
@@ -88,7 +90,7 @@ def _extended_fake_settings(**overrides) -> SimpleNamespace:
     return SimpleNamespace(**base)
 
 
-async def test_existing_tenant_checkout_appends_all_three_metered_companions_without_trial(
+async def test_existing_tenant_checkout_is_flat_plus_appointments_without_trial(
     client, monkeypatch
 ):
     captured: dict = {}
@@ -110,23 +112,21 @@ async def test_existing_tenant_checkout_appends_all_three_metered_companions_wit
     data = captured["data"]
     assert data["line_items[0][price]"] == "price_ferro"
     assert data["line_items[0][quantity]"] == "1"
-    assert data["line_items[1][price]"] == "price_ferro_meter_patients"
+    assert data["line_items[1][price]"] == "price_ferro_appt"
     # Stripe rejects a quantity on a metered price -- must NOT be present.
     assert "line_items[1][quantity]" not in data
-    assert data["line_items[2][price]"] == "price_ferro_meter_professionals"
-    assert "line_items[2][quantity]" not in data
-    assert data["line_items[3][price]"] == "price_ferro_meter_reminders"
-    assert "line_items[3][quantity]" not in data
+    # The legacy companions are still in the map but never attached (TASK-115).
+    assert "line_items[2][price]" not in data
     assert "subscription_data[trial_period_days]" not in data
 
 
-async def test_existing_tenant_checkout_no_metered_price_no_extra_line_item(client, monkeypatch):
-    """Without a `{plan}_metered` STRIPE_PRICE_MAP key and with STRIPE_TRIAL_PERIOD_DAYS
-    at its default (0/off), neither the extra line item nor the trial param appears —
-    proves both features are opt-in and backward compatible with the existing checkout
-    flow (tests/test_billing.py's `test_checkout_happy_path` already asserts the base
-    shape is otherwise unchanged). `_install_fake_stripe_httpx`'s own fake settings carry
-    STRIPE_TRIAL_PERIOD_DAYS=0 and the baseline PRICE_MAP_JSON (no metered key) as-is."""
+async def test_existing_tenant_checkout_baseline_map_has_only_flat_and_appointments(
+    client, monkeypatch
+):
+    """With the baseline PRICE_MAP_JSON (flat + `_metered_appointments`, no legacy
+    companions) and STRIPE_TRIAL_PERIOD_DAYS at its default (0/off): exactly two line
+    items and no trial param. `_install_fake_stripe_httpx`'s own fake settings carry both
+    as-is."""
     captured: dict = {}
     _install_fake_stripe_httpx(monkeypatch, captured, {"url": "https://checkout.stripe.test/plain"})
 
@@ -136,7 +136,9 @@ async def test_existing_tenant_checkout_no_metered_price_no_extra_line_item(clie
     )
     assert resp.status_code == 200, resp.text
     data = captured["data"]
-    assert "line_items[1][price]" not in data
+    assert data["line_items[0][price]"] == "price_ferro"
+    assert data["line_items[1][price]"] == "price_ferro_appt"
+    assert "line_items[2][price]" not in data
     assert "subscription_data[trial_period_days]" not in data
 
 
@@ -144,7 +146,7 @@ async def test_signup_checkout_is_setup_mode_without_line_items_or_trial(client,
     """The cold-signup checkout builder no longer carries ANY of the fully-metered shape:
     it is a SETUP session (card capture only), so line items and the trial moved to the
     subscription our webhook creates afterwards — asserted by
-    `test_signup_webhook_subscription_carries_all_three_metered_companions_and_trial`
+    `test_signup_webhook_subscription_carries_flat_plus_appointments_and_trial`
     below, which is where that shape now actually gets built."""
     intent_id = await _create_intent(
         client, email="metered.signup@example.com", catalog_ids=["secretaria_basico"]
@@ -168,12 +170,13 @@ async def test_signup_checkout_is_setup_mode_without_line_items_or_trial(client,
     assert data["custom_text[submit][message]"]
 
 
-async def test_signup_webhook_subscription_carries_all_three_metered_companions_and_trial(
+async def test_signup_webhook_subscription_carries_flat_plus_appointments_and_trial(
     client, monkeypatch
 ):
-    """The fully-metered shape (all three companion prices, no quantity on any of them) and
-    the trial now ride the `POST /v1/subscriptions` call the `checkout.session.completed`
-    webhook makes — `items[i]`, not `line_items[i]`, and `trial_period_days` top-level."""
+    """The TASK-115 shape (flat price + the appointments price, no quantity on the metered
+    one; never the legacy companions) and the trial ride the `POST /v1/subscriptions` call
+    the `checkout.session.completed` webhook makes — `items[i]`, not `line_items[i]`, and
+    `trial_period_days` top-level."""
     intent_id = await _create_intent(
         client, email="metered.webhook@example.com", catalog_ids=["secretaria_basico"]
     )
@@ -204,13 +207,10 @@ async def test_signup_webhook_subscription_carries_all_three_metered_companions_
     data = sub_calls[0]["data"]
     assert data["items[0][price]"] == "price_ferro"
     assert data["items[0][quantity]"] == "1"
-    assert data["items[1][price]"] == "price_ferro_meter_patients"
+    assert data["items[1][price]"] == "price_ferro_appt"
     # Stripe rejects a quantity on a metered price -- must NOT be present.
     assert "items[1][quantity]" not in data
-    assert data["items[2][price]"] == "price_ferro_meter_professionals"
-    assert "items[2][quantity]" not in data
-    assert data["items[3][price]"] == "price_ferro_meter_reminders"
-    assert "items[3][quantity]" not in data
+    assert "items[2][price]" not in data  # legacy companions never attached
     assert data["trial_period_days"] == "30"
     assert sub_calls[0]["idempotency_key"] == f"signup-sub-{intent_id}"
 
@@ -253,46 +253,40 @@ def test_price_map_still_rejects_genuinely_unknown_keys():
         billing_service._parse_price_map('{"totally_bogus_key": "price_x"}')
 
 
-def test_append_checkout_line_items_fully_metered_plan_omits_blank_plan_line_item(
-    monkeypatch,
-):
-    """A plan with NO direct price (fully metered) must not get a blank-price line item
-    for itself -- only the configured companions appear, in patients-then-professionals-
-    then-reminders order, none carrying a `quantity` key."""
-    monkeypatch.setattr(
-        billing_service,
-        "get_settings",
-        lambda: _extended_fake_settings(STRIPE_PRICE_MAP=_FULLY_METERED_PRICE_MAP),
-    )
+def test_append_checkout_line_items_never_attaches_legacy_companions(monkeypatch):
+    """The legacy companions are still in `_METERED_PRICE_MAP`, yet the line items are only
+    the flat price (quantity 1) and the appointments price (no quantity) -- TASK-115."""
+    monkeypatch.setattr(billing_service, "get_settings", lambda: _extended_fake_settings())
     data: dict[str, str] = {}
     selection = billing_service.CheckoutSelection(plan_id="secretaria_basico", addon_ids=())
     billing_service._append_checkout_line_items(data, selection)
     assert data == {
-        "line_items[0][price]": "price_ferro_meter_patients",
-        "line_items[1][price]": "price_ferro_meter_professionals",
-        "line_items[2][price]": "price_ferro_meter_reminders",
+        "line_items[0][price]": "price_ferro",
+        "line_items[0][quantity]": "1",
+        "line_items[1][price]": "price_ferro_appt",
     }
 
 
-def test_validate_selection_fully_metered_plan_passes_without_direct_price(monkeypatch):
-    """secretaria_basico with ONLY the three metered companions configured (no flat/
-    anchor price) must validate -- a fully configured companion trio is proof enough the
-    plan is sellable (CONTRACT_onboarding_v1.md §9)."""
+def test_validate_selection_legacy_companions_no_longer_waive_the_flat_price(monkeypatch):
+    """secretaria_basico with ONLY the three legacy companions configured (no flat price,
+    no appointments price) is no longer sellable (TASK-115 removed the fully-metered
+    waiver): 503 naming the flat price."""
     monkeypatch.setattr(
         billing_service,
         "get_settings",
         lambda: _extended_fake_settings(STRIPE_PRICE_MAP=_FULLY_METERED_PRICE_MAP),
     )
-    selection = billing_service.validate_selection("secretaria_basico", None)
-    assert selection.plan_id == "secretaria_basico"
-    assert selection.addon_ids == ()
+    with pytest.raises(HTTPException) as exc_info:
+        billing_service.validate_selection("secretaria_basico", None)
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == "price_not_configured:secretaria_basico"
 
 
 def test_validate_selection_drops_a_retired_addon_even_when_priced(monkeypatch):
     """pix_deposit left sale on 2026-10-28 (sinal is core in secretarIA). Even with a
     Stripe price still in the map, it is DROPPED — not refused — so a signup intent stored
     before the retirement still checks out, just without the R$79 line item."""
-    price_map = _FULLY_METERED_PRICE_MAP[:-1] + ', "pix_deposit": "price_pix"}'
+    price_map = _METERED_PRICE_MAP[:-1] + ', "pix_deposit": "price_pix"}'
     monkeypatch.setattr(
         billing_service,
         "get_settings",

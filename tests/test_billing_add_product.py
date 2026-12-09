@@ -14,6 +14,7 @@ from brain_api.services.billing import (
     add_product_to_subscription,
 )
 from tests.billing_fakes import (
+    SEC_NEW_PRICES,
     SEC_PRICES,
     FakeStripe,
     install_fake_settings,
@@ -24,8 +25,6 @@ from tests.billing_fakes import (
 
 KEY = str(uuid4())
 OLD = datetime.now(UTC) - timedelta(days=20)
-
-PREVIEW = make_invoice(proration=False)
 
 
 @pytest.fixture(autouse=True)
@@ -84,7 +83,10 @@ def _state(ent) -> dict:
 
 
 async def test_preview_reads_stripe_and_writes_nothing(db_session, monkeypatch, bridges):
-    stripe = FakeStripe(live=make_sub("price_pc_basic"), preview=PREVIEW).install(monkeypatch)
+    # TASK-115: secretarIA now carries a flat item, so the add is prorated and invoiced now.
+    stripe = FakeStripe(live=make_sub("price_pc_basic"), preview=make_invoice(9900)).install(
+        monkeypatch
+    )
     ent = await make_clinic(db_session, None, "precheck_basic")
     await _window(db_session, ent)
     before = _state(ent)
@@ -94,15 +96,18 @@ async def test_preview_reads_stripe_and_writes_nothing(db_session, monkeypatch, 
     )
 
     assert result.status == "preview"
-    assert result.charge.amount_due_now_cents == 0
+    assert result.charge.amount_due_now_cents == 9900
     assert result.charge.next_invoice_cents is None
     assert result.charge.next_invoice_date is None
     assert stripe.kinds() == ["GET", "PREVIEW"]  # never an update
     _, path, form, _ = stripe.call("PREVIEW")
     assert path == "/v1/invoices/create_preview"
     assert form["customer"] == "cus_1" and form["subscription"] == "sub_1"
-    assert form["subscription_details[proration_behavior]"] == "none"  # metered-only
-    assert [form[f"subscription_details[items][{i}][price]"] for i in range(3)] == list(SEC_PRICES)
+    assert form["subscription_details[proration_behavior]"] == "always_invoice"  # flat item
+    assert [form[f"subscription_details[items][{i}][price]"] for i in range(2)] == list(
+        SEC_NEW_PRICES
+    )
+    assert "subscription_details[items][2][price]" not in form  # no legacy companions
     await db_session.refresh(ent)
     assert _state(ent) == before
     assert _aware((await _tenant(db_session, ent)).test_window_started_at) == OLD
@@ -134,7 +139,7 @@ async def test_adding_secretaria_to_an_active_precheck_subscription(
     db_session, monkeypatch, bridges
 ):
     updated = make_sub(
-        "price_pc_basic", *SEC_PRICES, latest_invoice={"amount_paid": 0, "currency": "brl"}
+        "price_pc_basic", *SEC_NEW_PRICES, latest_invoice={"amount_paid": 0, "currency": "brl"}
     )
     stripe = FakeStripe(live=make_sub("price_pc_basic"), updated=updated).install(monkeypatch)
     ent = await make_clinic(db_session, None, "precheck_basic")
@@ -148,9 +153,11 @@ async def test_adding_secretaria_to_an_active_precheck_subscription(
     _, path, data, idem = stripe.call("UPDATE")
     assert path == "/v1/subscriptions/sub_1"
     assert idem == f"add-product:{ent.tenant_id}:{KEY}"
-    assert [data[f"items[{i}][price]"] for i in range(3)] == list(SEC_PRICES)
-    assert not any(k.endswith("[quantity]") for k in data)  # Stripe rejects quantity on metered
-    assert data["proration_behavior"] == "none"
+    assert [data[f"items[{i}][price]"] for i in range(2)] == list(SEC_NEW_PRICES)
+    assert "items[2][price]" not in data  # no legacy companions on a new add
+    assert data["items[0][quantity]"] == "1"  # the flat price
+    assert "items[1][quantity]" not in data  # Stripe rejects quantity on metered
+    assert data["proration_behavior"] == "always_invoice"  # TASK-115: flat item, invoiced now
     assert data["payment_behavior"] == "error_if_incomplete"
     assert data["expand[]"] == "latest_invoice"
     forbidden = [
@@ -300,7 +307,7 @@ async def test_endpoint_and_webhook_converge_in_either_order(db_session, monkeyp
     SAME function: whichever lands first, the row is identical and the window restarts ONCE."""
     live = make_sub("price_pc_basic")
     after = make_sub(
-        "price_pc_basic", *SEC_PRICES, latest_invoice={"amount_paid": 0, "currency": "brl"}
+        "price_pc_basic", *SEC_NEW_PRICES, latest_invoice={"amount_paid": 0, "currency": "brl"}
     )
 
     # Order 1: endpoint first, then the webhook event for the same subscription.

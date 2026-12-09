@@ -6,6 +6,7 @@ import pytest
 
 from brain_api.services import onboarding_sync
 from tests.billing_fakes import (
+    SEC_NEW_PRICES,
     SEC_PRICES,
     FakeStripe,
     install_fake_settings,
@@ -18,7 +19,8 @@ from tests.test_billing import _tenant_ids
 from tests.test_billing_role_gate import PASSWORD, _add_user
 from tests.test_rbac import CLINIC_B, OWNER_B_EMAIL, OWNER_B_PASSWORD, _bearer, _token
 
-PREVIEW = make_invoice(proration=False)
+#: Adding secretarIA (TASK-115): its flat item is prorated and invoiced now (`always_invoice`).
+PREVIEW = make_invoice(9900)
 
 
 @pytest.fixture(autouse=True)
@@ -66,7 +68,7 @@ async def test_preview_returns_the_charge_and_no_entitlement(client, monkeypatch
         "product": "secretaria",
         "charge": {
             "currency": "brl",
-            "amount_due_now_cents": 0,
+            "amount_due_now_cents": 9900,
             "next_invoice_cents": None,
             "next_invoice_date": None,
         },
@@ -79,7 +81,7 @@ async def test_preview_returns_the_charge_and_no_entitlement(client, monkeypatch
 async def test_confirm_adds_the_product_and_returns_the_updated_entitlement(client, monkeypatch):
     tenant_b = await _precheck_clinic(client)
     updated = make_sub(
-        "price_pc_basic", *SEC_PRICES, latest_invoice={"amount_paid": 0, "currency": "brl"}
+        "price_pc_basic", *SEC_NEW_PRICES, latest_invoice={"amount_paid": 0, "currency": "brl"}
     )
     stripe = FakeStripe(live=make_sub("price_pc_basic"), updated=updated).install(monkeypatch)
     key = str(uuid4())
@@ -187,7 +189,7 @@ async def test_confirm_with_return_to_console_returns_the_query_built_on_the_ser
 ):
     await _precheck_clinic(client)
     updated = make_sub(
-        "price_pc_basic", *SEC_PRICES, latest_invoice={"amount_paid": 0, "currency": "brl"}
+        "price_pc_basic", *SEC_NEW_PRICES, latest_invoice={"amount_paid": 0, "currency": "brl"}
     )
     FakeStripe(live=make_sub("price_pc_basic"), updated=updated).install(monkeypatch)
 

@@ -94,8 +94,13 @@ os.environ.setdefault(
         # 2026-08-01) — kept spelled this way here deliberately so tests exercise the
         # alias-normalization path (_parse_price_map); "precheck_start",
         # "precheck_advanced" and "precheck_topup" (the avulso consultation's one-off
-        # PER-UNIT price) are spelled canonically.
+        # PER-UNIT price) are spelled canonically. TASK-115: every secretarIA plan is sold
+        # as its flat price + a `{plan}_metered_appointments` price (both required).
         '{"complete_clinic_combo": "price_combo", "secretaria_basico": "price_ferro", '
+        '"complete_clinic_combo_metered_appointments": "price_combo_appt", '
+        '"secretaria_basico_metered_appointments": "price_ferro_appt", '
+        '"secretaria_anual": "price_anual", '
+        '"secretaria_anual_metered_appointments": "price_anual_appt", '
         '"precheck": "price_precheck", "precheck_start": "price_precheck_start", '
         '"precheck_advanced": "price_precheck_advanced", '
         '"precheck_topup": "price_precheck_topup", '

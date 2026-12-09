@@ -120,10 +120,13 @@ async def test_restart_recreates_both_products_of_a_dual_clinic(client, monkeypa
     assert path == "/v1/subscriptions"
     assert (
         data["items[0][price]"] == "price_ferro" and data["items[0][quantity]"] == "1"
-    )  # secretarIA (conftest map)
+    )  # secretarIA flat price (conftest map)
+    assert data["items[1][price]"] == "price_ferro_appt"  # + its appointments price (TASK-115)
+    assert "items[1][quantity]" not in data  # metered: no quantity
     assert (
-        data["items[1][price]"] == "price_precheck" and data["items[1][quantity]"] == "1"
+        data["items[2][price]"] == "price_precheck" and data["items[2][quantity]"] == "1"
     )  # + the PreCheck tier
+    assert "items[3][price]" not in data
     assert data["trial_period_days"] == "30"
 
 

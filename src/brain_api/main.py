@@ -58,6 +58,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         from brain_api.services.portal.visit_retention import retention_loop
 
         maintenance.append(asyncio.create_task(retention_loop(async_session_factory)))
+    # TASK-115: booked appointments go to the Stripe meter only when the owner turns it on.
+    if settings.USAGE_METER_DELIVERY_ENABLED:
+        from brain_api.services.meter_delivery import meter_delivery_loop
+
+        maintenance.append(asyncio.create_task(meter_delivery_loop(async_session_factory)))
     try:
         yield
     finally:

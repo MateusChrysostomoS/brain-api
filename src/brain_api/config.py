@@ -266,6 +266,16 @@ class Settings(BaseSettings):
     # both set; unset disables the forward entirely (metering-only, no billing impact
     # either way).
     STRIPE_METER_EVENT_REMINDERS: str | None = None
+    # --- Per-appointment billing (TASK-115, services/meter_delivery.py) ------------------
+    # Stripe Meter event_name of the booked-appointment price (production value
+    # `secretaria_booked_appointment`). Unset while delivery is on = rows WAIT (stay pending,
+    # nothing lost) until it is configured.
+    STRIPE_METER_EVENT_BOOKED_APPOINTMENTS: str | None = None
+    # Master switch of the delivery to Stripe (inline attempt + sweep). Off: rows are still
+    # recorded `pending` and are delivered once the owner turns it on.
+    USAGE_METER_DELIVERY_ENABLED: bool = False
+    # Seconds between two sweeps of the pending rows (only when the switch above is on).
+    USAGE_METER_SWEEP_SECONDS: int = 300
 
     # --- PreCheck billing (precheck-billing round) ---
     # PreCheck bills FLAT-PRICE-plus-quota, never metered (unlike secretaria_basico above):

@@ -23,7 +23,7 @@ from brain_api.config import get_settings
 from brain_api.core.logging import get_logger
 from brain_api.models import Entitlement, Tenant, UsageEvent
 from brain_api.schemas.internal import UsageEventIn
-from brain_api.services import billing, catalog
+from brain_api.services import billing, catalog, meter_delivery
 
 logger = get_logger(__name__)
 
@@ -59,8 +59,9 @@ async def record_usage(session: AsyncSession, payload: UsageEventIn) -> bool:
     upserts the entitlement row if the tenant doesn't have one yet (mirrors
     `services/admin.py::update_entitlement`).
 
-    `booked_appointments` rows are written `pending` (due now) for the Stripe delivery
-    sweep; this function never sends them (TASK-115 Plan 2).
+    `booked_appointments` rows are written `pending` (due now); after the commit ONE inline
+    delivery attempt runs in its own session (`meter_delivery.deliver_now`, never raises,
+    no-op while `USAGE_METER_DELIVERY_ENABLED` is off); the sweep retries the rest.
     """
     existing = await session.get(UsageEvent, payload.event_id)
     if existing is not None:
@@ -111,6 +112,11 @@ async def record_usage(session: AsyncSession, payload: UsageEventIn) -> bool:
         feature=payload.feature,
         amount=payload.amount,
     )
+
+    if payload.feature == catalog.LIMIT_BOOKED_APPOINTMENTS:
+        # Only a NEW, committed row gets the inline attempt (replays/conflicts returned
+        # above). Own session; never raises; a no-op while delivery is switched off.
+        await meter_delivery.deliver_now(meter_delivery.inline_session_factory(), payload.event_id)
 
     meter_setting_name = _METER_EVENT_SETTINGS.get(payload.feature)
     if meter_setting_name is not None:

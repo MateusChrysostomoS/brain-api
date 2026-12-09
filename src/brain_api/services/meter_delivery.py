@@ -1,0 +1,308 @@
+"""Delivery of `booked_appointments` usage events to the Stripe meter (TASK-115 Plan 2).
+
+`usage_events` is the source of truth; Stripe is a write-only sink fed from it. A
+`booked_appointments` row is written `pending` (services/usage.py) and leaves that state
+exactly once, to `sent` (Stripe accepted it) or `skipped` (it must never be billed: test
+clinic, no customer, no metered price on the subscription, dead subscription, or the
+appointment fell inside the free test period = the subscription trial).
+
+Two ways out of `pending`, sharing `deliver_one`:
+- `deliver_now` — one inline attempt right after the row is committed (own session, never
+  raises, never changes the endpoint's answer);
+- `sweep_once` / `meter_delivery_loop` — retries every due `pending` row with backoff.
+
+Exactly once: the Stripe `identifier` is the row id (`appt:<uuid>`) and the request carries
+`Idempotency-Key: meter-<id>`, so a re-send after a crash between Stripe's acceptance and our
+commit is deduplicated by Stripe. Before the network call the row is LEASED (attempts + 1,
+`stripe_next_attempt_at` pushed by the backoff, committed), so a second worker skips it.
+
+Everything is off unless `USAGE_METER_DELIVERY_ENABLED` (SPEC §9). Logs carry only tenant id,
+event id, attempts, reason and Stripe's error code — never the customer id nor the payload.
+"""
+
+import asyncio
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from brain_api.config import get_settings
+from brain_api.core import database
+from brain_api.core.logging import get_logger
+from brain_api.models import Entitlement, Tenant, UsageEvent
+from brain_api.services import billing, catalog
+
+logger = get_logger(__name__)
+
+METER_EVENTS_PATH = "/v1/billing/meter_events"
+
+#: Stripe accepts meter events up to 35 days in the past; one day of margin.
+_MAX_PAST = timedelta(days=34)
+
+#: Backoff after attempt N (1-based): 1, 5, 15, 60 minutes, then a 6 h cap.
+_BACKOFF = (
+    timedelta(minutes=1),
+    timedelta(minutes=5),
+    timedelta(minutes=15),
+    timedelta(minutes=60),
+)
+_BACKOFF_CAP = timedelta(hours=6)
+
+#: From this attempt on, a failed send logs at ERROR (someone should look).
+_ERROR_AFTER_ATTEMPTS = 10
+
+#: Entitlement statuses of a subscription that is over (controller ruling, 2026-12-09).
+#: `canceled` is Stripe's canceled; Stripe's `incomplete_expired` is stored as `inactive`
+#: (billing._STATUS_MAP), together with `incomplete`/`paused` — none of them bills.
+#: `past_due`/`unpaid`/`trialing`/`active` still meter (the trial is rule 4 of `decide`).
+_DEAD_SUBSCRIPTION_STATUSES = frozenset({"canceled", "inactive"})
+
+#: Stripe error codes meaning "this identifier was already recorded" (the exact code is to be
+#: confirmed in the Plan 5 sandbox run; the message check below is the fallback).
+_DUPLICATE_IDENTIFIER_CODES = frozenset({"resource_already_exists", "duplicate_meter_event"})
+
+#: Session factory of the inline attempt; None = the app's `async_session_factory`. Tests
+#: point it at their own engine.
+INLINE_SESSION_FACTORY: async_sessionmaker[AsyncSession] | None = None
+
+
+@dataclass(frozen=True)
+class Send:
+    timestamp: int
+
+
+@dataclass(frozen=True)
+class Skip:
+    reason: str
+
+
+@dataclass(frozen=True)
+class Wait:
+    reason: str
+
+
+def inline_session_factory() -> async_sessionmaker[AsyncSession]:
+    return INLINE_SESSION_FACTORY or database.async_session_factory
+
+
+def backoff(attempts: int) -> timedelta:
+    """Delay before the next try after `attempts` tries (1-based)."""
+    if attempts < 1:
+        return _BACKOFF[0]
+    return _BACKOFF[attempts - 1] if attempts <= len(_BACKOFF) else _BACKOFF_CAP
+
+
+def _aware(value: datetime | None) -> datetime | None:
+    """SQLite hands back naive datetimes; every stored instant is UTC."""
+    if value is None:
+        return None
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value
+
+
+def decide(
+    ev: UsageEvent, ent: Entitlement | None, tenant: Tenant | None, now: datetime
+) -> Send | Skip | Wait:
+    """What to do with one pending row (pure; first matching rule wins)."""
+    if tenant is None or tenant.is_test:
+        return Skip("test_tenant")
+    if ent is None or not ent.stripe_customer_id:
+        return Skip("no_customer")
+    if catalog.LIMIT_BOOKED_APPOINTMENTS not in (ent.stripe_metered_prices or []):
+        return Skip("no_metered_price")
+    if ent.status in _DEAD_SUBSCRIPTION_STATUSES:
+        return Skip("subscription_dead")
+    now = _aware(now)
+    occurred = _aware(ev.occurred_at) or _aware(ev.created_at) or now
+    trial_start, trial_end = _aware(ent.trial_start), _aware(ent.trial_end)
+    if trial_start and trial_end and trial_start <= occurred < trial_end:
+        return Skip("in_trial")
+    if not get_settings().STRIPE_METER_EVENT_BOOKED_APPOINTMENTS:
+        return Wait("meter_not_configured")
+    return Send(timestamp=int(min(max(occurred, now - _MAX_PAST), now).timestamp()))
+
+
+def _is_duplicate_identifier(err: billing.StripeApiError) -> bool:
+    if err.status_code not in (400, 409):
+        return False
+    if err.code in _DUPLICATE_IDENTIFIER_CODES:
+        return True
+    message = (err.message or "").lower()
+    return "identifier" in message and ("already" in message or "duplicate" in message)
+
+
+def _is_postgres(session: AsyncSession) -> bool:
+    bind = session.bind
+    return bind is not None and bind.dialect.name == "postgresql"
+
+
+async def _mark_sent(session: AsyncSession, event_id: str, now: datetime) -> None:
+    ev = await session.get(UsageEvent, event_id)
+    if ev is None:  # deleted meanwhile (tenant cascade): nothing to record
+        return
+    ev.stripe_status = "sent"
+    ev.stripe_sent_at = now
+    ev.stripe_next_attempt_at = None
+    await session.commit()
+
+
+def _log_send_failed(tenant_id: str, event_id: str, attempts: int, error_code: str) -> None:
+    log = logger.error if attempts >= _ERROR_AFTER_ATTEMPTS else logger.warning
+    log(
+        "meter_event_send_failed",
+        tenant_id=tenant_id,
+        event_id=event_id,
+        attempts=attempts,
+        error_code=error_code,
+    )
+
+
+async def deliver_one(session: AsyncSession, event_id: str, now: datetime | None = None) -> str:
+    """Try to move one row out of `pending`; returns the row's resulting status.
+
+    A row that is not `pending`, or not due yet (leased by another attempt), is left alone.
+    Never sends a `sent` or `skipped` row.
+    """
+    now = _aware(now) or datetime.now(UTC)
+    stmt = select(UsageEvent).where(UsageEvent.id == event_id)
+    stmt = (
+        stmt.with_for_update(skip_locked=True) if _is_postgres(session) else stmt.with_for_update()
+    )
+    ev = (await session.execute(stmt)).scalar_one_or_none()
+    if ev is None:  # unknown id, or locked by another worker right now
+        await session.rollback()
+        return "missing"
+    current = ev.stripe_status
+    if current != "pending":
+        await session.rollback()  # (a rollback expires `ev`: read before it)
+        return current or "untracked"
+    due = _aware(ev.stripe_next_attempt_at)
+    if due is not None and due > now:
+        await session.rollback()
+        return "pending"
+
+    ent = await session.get(Entitlement, ev.tenant_id)
+    tenant = await session.get(Tenant, ev.tenant_id)
+    decision = decide(ev, ent, tenant, now)
+    tenant_id = str(ev.tenant_id)
+
+    if isinstance(decision, Skip):
+        ev.stripe_status = "skipped"
+        ev.stripe_skip_reason = decision.reason
+        ev.stripe_next_attempt_at = None
+        await session.commit()
+        logger.info(
+            "meter_event_skipped", tenant_id=tenant_id, event_id=event_id, reason=decision.reason
+        )
+        return "skipped"
+
+    # Lease: count the attempt and push the next one BEFORE any network call.
+    attempts = (ev.stripe_attempts or 0) + 1
+    ev.stripe_attempts = attempts
+    ev.stripe_next_attempt_at = now + backoff(attempts)
+
+    if isinstance(decision, Wait):
+        await session.commit()
+        logger.warning(
+            "meter_event_waiting",
+            tenant_id=tenant_id,
+            event_id=event_id,
+            attempts=attempts,
+            reason=decision.reason,
+        )
+        return "pending"
+
+    form = {
+        "event_name": str(get_settings().STRIPE_METER_EVENT_BOOKED_APPOINTMENTS),
+        "identifier": event_id,
+        "timestamp": str(decision.timestamp),
+        "payload[stripe_customer_id]": str(ent.stripe_customer_id),
+        "payload[value]": "1",
+    }
+    await session.commit()
+
+    try:
+        await billing._stripe_post_or_raise(
+            METER_EVENTS_PATH, form, idempotency_key=f"meter-{event_id}"
+        )
+    except billing.StripeApiError as err:
+        if not _is_duplicate_identifier(err):
+            _log_send_failed(tenant_id, event_id, attempts, err.code or f"http_{err.status_code}")
+            return "pending"
+        logger.info(
+            "meter_event_duplicate_identifier",
+            tenant_id=tenant_id,
+            event_id=event_id,
+            attempts=attempts,
+            error_code=err.code,
+        )
+        await _mark_sent(session, event_id, now)
+        return "sent"
+    except HTTPException as exc:  # 503 billing_not_configured / 502 stripe_unavailable
+        _log_send_failed(tenant_id, event_id, attempts, str(exc.detail))
+        return "pending"
+
+    await _mark_sent(session, event_id, now)
+    logger.info("meter_event_sent", tenant_id=tenant_id, event_id=event_id, attempts=attempts)
+    return "sent"
+
+
+async def deliver_now(factory: async_sessionmaker[AsyncSession], event_id: str) -> None:
+    """Inline attempt right after the row was committed. No-op when delivery is off; never
+    raises (the sweep retries whatever this leaves `pending`)."""
+    if not get_settings().USAGE_METER_DELIVERY_ENABLED:
+        return
+    try:
+        async with factory() as session:
+            await deliver_one(session, event_id)
+    except Exception as exc:  # noqa: BLE001 - never break the caller's 200
+        logger.warning(
+            "meter_event_inline_failed", event_id=event_id, error_code=type(exc).__name__
+        )
+
+
+async def sweep_once(
+    factory: async_sessionmaker[AsyncSession], now: datetime | None = None, batch: int = 50
+) -> int:
+    """Process up to `batch` due `pending` rows, oldest first, ONE AT A TIME (Stripe allows a
+    single concurrent meter call per customer). Returns how many rows were attempted."""
+    if not get_settings().USAGE_METER_DELIVERY_ENABLED:
+        return 0
+    now = _aware(now) or datetime.now(UTC)
+    async with factory() as session:
+        ids = list(
+            (
+                await session.execute(
+                    select(UsageEvent.id)
+                    .where(
+                        UsageEvent.stripe_status == "pending",
+                        UsageEvent.stripe_next_attempt_at <= now,
+                    )
+                    .order_by(UsageEvent.created_at, UsageEvent.id)
+                    .limit(batch)
+                )
+            ).scalars()
+        )
+    for event_id in ids:
+        try:
+            async with factory() as session:
+                await deliver_one(session, event_id, now=now)
+        except Exception as exc:  # noqa: BLE001 - one bad row must not stop the batch
+            logger.warning(
+                "meter_event_deliver_error", event_id=event_id, error_code=type(exc).__name__
+            )
+    return len(ids)
+
+
+async def meter_delivery_loop(factory: async_sessionmaker[AsyncSession]) -> None:
+    """`sweep_once` every `USAGE_METER_SWEEP_SECONDS` until cancelled."""
+    logger.info("meter_delivery_loop_started")
+    while True:
+        try:
+            await sweep_once(factory)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - one bad round must not end the loop
+            logger.error("meter_sweep_failed", error_code=type(exc).__name__)
+        await asyncio.sleep(get_settings().USAGE_METER_SWEEP_SECONDS)

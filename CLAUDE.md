@@ -1,5 +1,7 @@
 # brain-api
 
+TASK-115 Plano 2 (2026-12-09): secretarIA passa a preço fixo + preço por consulta marcada, plano anual `secretaria_anual`, combo com PreCheck Basic, entrega de `booked_appointments` ao medidor da Stripe (migração `0046`). LOCAL na branch `task/TASK-115-billing`, sem push/deploy; **o `STRIPE_PRICE_MAP` com as chaves novas e este código entram no mesmo deploy** (o código antigo recusa as chaves; o novo exige): [checkpoint](docs/CHECKPOINT_task115_billing.md). Contrato em `CONTRACTS.md` §12.2, §13.3 e §13.7.
+
 TASK-115 (2026-12-07): leads de entrada do cadastro público — tabela `inbound_leads` (migração `0045`), rotas `GET/PATCH/DELETE /admin/inbound-leads`, `POST /billing/privacy-acceptance`, tetos persistidos no envio do código de e-mail e chave de idempotência no checkout anônimo. LOCAL na branch `task/TASK-115-leads`, sem push/deploy; migração antes do código, e **confirmar `TRUSTED_PROXY_CIDRS` em produção antes de publicar**: [checkpoint](docs/CHECKPOINT_inbound_leads.md). Contrato em `CONTRACTS.md` §6.6a, §11.5 e §15.3.
 
 TASK-113 (2026-12-05): conta do paciente no Portal — `GET /patient-access/account`, `PATCH .../account/name`, troca de e-mail em dois passos (`POST .../account/email/request-code` + `PATCH .../account/email`, código no novo endereço com escopo da conta) e `GET /patient-access/consultation-history` (token da clínica). LOCAL, sem migração, sem deploy; secretarIA (A1/A2) vai ANTES: `docs/PORTAL_MESSAGING_API.md`, seção "Conta do paciente e histórico de consultas".

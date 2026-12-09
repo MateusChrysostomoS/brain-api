@@ -411,8 +411,9 @@ concept, `available=false`, was retired 2026-07-22 along with the tier ladder be
 | `precheck_start` | precheck | — | — | entry tier: **50** consultations/month (`LIMIT_PRECHECK_CONSULTATIONS`, from `PRECHECK_START_CONSULTATIONS_PER_MONTH`) |
 | `precheck_basic` | precheck | — | — | **100**/month (`PRECHECK_BASIC_CONSULTATIONS_PER_MONTH`) |
 | `precheck_advanced` | precheck | — | — | **300**/month (`PRECHECK_ADVANCED_CONSULTATIONS_PER_MONTH`) |
-| `secretaria_basico` | secretaria | `basico` | — | fully metered, **no flat/anchor price**: three companion Stripe Meters bill active professionals, billable patients, and reminders sent outside the WhatsApp 24h window (§13.3) — AI converses + books in Google Calendar + sends 24h/1h reminders, all billed by usage. Replaces the retired `secretaria_ferro`/`secretaria_bronze_1`/`secretaria_bronze_2` tier ladder (2026-07-22): one plan, one tier, for every secretarIA tenant |
-| `complete_clinic_combo` | precheck + secretaria | `basico` | `reactivation_pack`, `verified_identity` | ~15% off the sum (`discount_pct=15` metadata; real price lives in Stripe, billing round) |
+| `secretaria_basico` | secretaria | `basico` | — | "secretarIA Mensal": ONE flat monthly price + ONE metered price per appointment booked by the secretary (§13.3). Replaces the retired `secretaria_ferro`/`secretaria_bronze_1`/`secretaria_bronze_2` tier ladder (2026-07-22) and the fully-metered model that followed it (TASK-115) |
+| `secretaria_anual` | secretaria | `basico` | — | "secretarIA Anual" (TASK-115): same capabilities and limits as the monthly plan, flat price billed YEARLY + the same per-appointment metered price billed monthly (`PlanDef.interval = "year"`) |
+| `complete_clinic_combo` | precheck + secretaria | `basico` | `reactivation_pack`, `verified_identity` | "PreCheck + secretarIA": flat monthly price + the per-appointment metered price. Carries PreCheck's **Basic** quota (**100**/month; TASK-115, was Advanced). `discount_pct=15` is metadata; the real price lives in Stripe |
 
 The three PreCheck rows are the **tier ladder** (`catalog.PRECHECK_TIER_PLAN_IDS`,
 cheapest first) — the set `POST /billing/precheck/upgrade` accepts as a swap target
@@ -423,16 +424,15 @@ drop its secretarIA side).
 Legacy aliases: `"precheck"` → `precheck_basic` (the 2026-08-01 split of one PreCheck
 plan into tiers; a third, `precheck_start`, joined 2026-09-03),
 `"brain-completo"` → `complete_clinic_combo`, `"secretaria_ferro"` →
-`secretaria_basico` (old seeded rows keep their semantics — ferro's fully-metered
-pricing model carries forward unchanged under the new id; a PATCH write normalizes to
-the canonical id). `"secretaria_bronze_1"` is **not** aliased — its flat-fee shape was
+`secretaria_basico` (old seeded rows still resolve to that plan; its PRICING is the
+current one, §13.3; a PATCH write normalizes to the canonical id). `"secretaria_bronze_1"` is **not** aliased — its flat-fee shape was
 retired outright (confirmed no live subscribers to preserve). Unknown/stale plan
 strings resolve to *no* catalog plan → tier/implied-add-on gates **fail closed**.
 
 **Add-on ids** (the formalized `entitlements.addons` keys — always all present, bool):
 `reactivation_pack` (proactive reactivation of inactive patients via HSM templates
 outside the 24h window — 24h/1h appointment reminders are now a CORE capability on
-every plan, billed per-send via the `reminders` Stripe meter, §13.5, not part of this
+every plan, counted under the `reminders` limit key, §13.5, not part of this
 add-on), `verified_identity` (Meta Verified for Business), `multi_professional`
 (+1 professional per unit), `multi_unit` (+1 unit per unit), `ehr` (iClinic/Doctoralia/
 Memed/Conexa), `pix_deposit` (**retired from sale 2026-10-28** — the sinal via Pix is a
@@ -452,7 +452,9 @@ add-ons (per unit; Stripe item quantities scale them in the billing round), comp
 **metering-only** now (2026-07-22), same pattern as `billable_patients`/
 `active_professionals` (§13.5): no plan or add-on grants it a base quota (stays `0`) —
 it exists purely so `POST /internal/usage-events` accepts `feature: "reminders"` and the
-Stripe meter-event forward has a validated key.
+Stripe meter-event forward has a validated key. `booked_appointments` (TASK-115) is
+metering-only too (base `0` on every plan) and is the one usage the current secretarIA
+prices bill (§13.7).
 
 **The single gate — `services.entitlements.is_entitled(ent, key)`**: the one helper
 every gate reuses (brain-api now; secretarIA's plugin registry consumes the same
@@ -634,8 +636,11 @@ task requires.
 | `addons` | JSON | not null, server_default `'{}'`; materialized to the full add-on keyset (§3.2) by admin PATCH / future webhook recompute |
 | `limits` | JSON | not null, server_default `'{}'`; materialized to the full limit keyset (§3.2) |
 | `usage` | JSON | not null, server_default `'{}'` (metering round) |
-| `period_start` | DateTime(tz) | nullable |
-| `period_end` | DateTime(tz) | nullable |
+| `period_start` | DateTime(tz) | nullable; start of the current billing period (`billing.subscription_period`: the subscription's own pair, else the item that renews first) |
+| `period_end` | DateTime(tz) | nullable; end of that period |
+| `trial_start` | DateTime(tz) | nullable; TASK-115 (`0046`), the subscription's trial window; `NULL` = none/unknown |
+| `trial_end` | DateTime(tz) | nullable; TASK-115 (`0046`). An appointment inside `[trial_start, trial_end)` is never billed (§13.7) |
+| `stripe_metered_prices` | JSON | nullable; TASK-115 (`0046`), feature keys whose metered price is on the live subscription (today `["booked_appointments"]` or `[]`); `NULL` = unknown/none, both mean "not billed". The three columns are written only from a subscription object (`billing._apply_period_trial_and_meters`) |
 | `stripe_customer_id` | String(64) | nullable, indexed (scaffold; unused this task) |
 | `stripe_subscription_id` | String(64) | nullable (scaffold) |
 | `charge_hardened_at` | DateTime(tz) | nullable; set by `services.billing.harden_charge` once a still-trialing subscription's trial is ended early on reaching `ativo` (idempotent — skipped once set), §13.4/§16.1 |
@@ -670,11 +675,22 @@ task requires.
 | `feature` | String(32) | not null; a catalog `LIMIT_KEYS` id |
 | `amount` | Integer | not null |
 | `created_at` | DateTime(tz) | server_default now() |
+| `occurred_at` | DateTime(tz) | nullable; when the usage happened (`booked_appointments`: the appointment start, UTC). Other features store whatever was sent and never read it |
+| `stripe_status` | String(16) | nullable; `pending` \| `sent` \| `skipped`; `NULL` = not delivered by the pipeline of §13.7 |
+| `stripe_attempts` | Integer | not null, server_default 0; counts every try, waits included |
+| `stripe_next_attempt_at` | DateTime(tz) | nullable; when a `pending` row is due (also the lease) |
+| `stripe_sent_at` | DateTime(tz) | nullable |
+| `stripe_skip_reason` | String(32) | nullable; why a row is `skipped` (§13.7) |
+| `stripe_send_started_at` | DateTime(tz) | nullable; start of the FIRST send whose outcome may be unknown (timeout, 5xx, lost commit). Cleared when that same attempt was definitely not recorded (4xx refusal, never sent). Older than 23 h = never resent (§13.7) |
+
+Partial index `ix_usage_events_stripe_pending (stripe_status, stripe_next_attempt_at)
+WHERE stripe_status = 'pending'`; the `stripe_*` columns and `occurred_at` come from migration
+`0046_usage_meter_delivery`.
 
 > Inserted in the SAME transaction as the `entitlements.usage[feature]` increment (one
-> commit), so the marker and the counter can never drift apart. No Stripe call happens
-> on this path — meter-event forwarding is a later billing round (TODO in
-> `services/usage.py`).
+> commit), so the marker and the counter can never drift apart. Stripe is called only
+> AFTER that commit: the inline attempt of §13.7 (`booked_appointments`) or the best-effort
+> forward of §13.5 (the legacy metered features).
 
 ### 6.4 `demo_requests` (isolated lead capture)
 | column | type | notes |
@@ -785,6 +801,10 @@ Migration **`0045_inbound_leads`** (revises `0044_account_terms_pending`) is add
 only, a code rollback is safe, and it must run BEFORE the brain-api that writes leads. Single
 writer module: `services/inbound_leads.py` (§15.3 lists its four call sites).
 
+Migration **`0046_usage_meter_delivery`** (TASK-115, revises `0045_inbound_leads`) is additive:
+the `usage_events` columns and partial index of §6.3d plus `entitlements.trial_start` /
+`trial_end` / `stripe_metered_prices` (§6.3). It must run BEFORE the brain-api that writes them.
+
 Migration **`0001`** creates `tenants`/`users`/`entitlements`/`demo_requests`; migration
 **`0002`** adds `precheck_account_links`; migration **`0003`** adds `refresh_tokens` +
 `processed_stripe_events`; migration **`0004`** adds `privacy_requests`; migration
@@ -827,19 +847,23 @@ Migration **`0001`** creates `tenants`/`users`/`entitlements`/`demo_requests`; m
 | `SECRETARIA_TIMEOUT_SECONDS` | `10` | timeout for the secretaria admin httpx client |
 | `STRIPE_SECRET_KEY` | `""` | Stripe secret API key (§13). Empty ⇒ billing endpoints `503`; entitlement reads never touch Stripe regardless |
 | `STRIPE_WEBHOOK_SECRET` | `""` | webhook signing secret (§13.3). Empty **fails CLOSED**: every delivery rejected `400` |
-| `STRIPE_PRICE_MAP` | `{}` | JSON: catalog id (§3.2) → Stripe price id, per environment. Unknown ids rejected at parse time (accepts the `"secretaria_ferro"` legacy alias, normalized to `secretaria_basico`). ALSO accepts, per plan, the three fully-metered companion keys `{plan_id}_metered_patients` / `{plan_id}_metered_professionals` / `{plan_id}_metered_reminders` (§13.3) — not catalog ids of their own. The SUPERSEDED single `{plan_id}_metered` key is still tolerated (recognized-but-unused, graceful degradation) but no code path reads it anymore |
+| `STRIPE_PRICE_MAP` | `{}` | JSON: catalog id (§3.2) → Stripe price id, per environment. Unknown ids rejected at parse time (accepts the `"secretaria_ferro"` legacy alias, normalized to `secretaria_basico`; `precheck_topup` is accepted too). Every secretarIA plan needs TWO keys: `{plan_id}` (flat) and `{plan_id}_metered_appointments` (§13.3). The legacy `{plan_id}_metered_patients` / `_metered_professionals` / `_metered_reminders` keys stay accepted so old subscriptions are recognised, but are never attached to a new one; the single `{plan_id}_metered` key is tolerated and ignored. **A brain-api older than TASK-115 rejects the new keys** (every billing call then fails), so the map and the code change together (`docs/CHECKPOINT_task115_billing.md`) |
 | `STRIPE_CHECKOUT_SUCCESS_URL` / `STRIPE_CHECKOUT_CANCEL_URL` / `STRIPE_PORTAL_RETURN_URL` | localhost portal | browser return URLs for Checkout / Billing Portal |
 | `STRIPE_API_BASE` / `STRIPE_TIMEOUT_SECONDS` | `https://api.stripe.com` / `15` | Stripe HTTP client (async httpx; the SDK is used only for webhook signature verification) |
+| `STRIPE_API_VERSION` | `2025-07-30.basil` | `Stripe-Version` header on EVERY outgoing request (`billing._stripe_headers`). Pins requests only; the webhook endpoint's own version is set in the Stripe Dashboard (§13.3) |
 | `SIGNUP_RATE_LIMIT_PER_MIN` | `10` | per-IP budget shared by all three `/public/*` cold-signup routes (§15.1; `core/ratelimit.py`, in-process, fail-open) |
 | `SIGNUP_CODE_IP_MAX_PER_HOUR` / `SIGNUP_CODE_IP_MAX_PER_DAY` | `20` / `60` | persisted per-client-IP ceiling on `POST /public/signup-email-code` (§15.1): over it the route answers `429`. Stored in `security_rate_events` (scope `signup_code_ip`, key hashed), so a restart gives no fresh budget. `<= 0` disables that window. **Only meaningful if `TRUSTED_PROXY_CIDRS` is set to the real ingress networks** (`docs/CHECKPOINT_TASK098_tetos_seguranca.md`); with the code default (empty) the client IP is the proxy's address and every signup shares this one bucket |
 | `SIGNUP_CODE_EMAIL_MAX_PER_HOUR` / `SIGNUP_CODE_EMAIL_MAX_PER_DAY` | `5` / `10` | persisted per-e-mail ceiling on the same route (scope `signup_code_email`, key = SHA-256 of the lower-cased address). **Silent**: over it the route still answers the same `202` and sends no mail. `<= 0` disables that window |
 | `ONBOARDING_TOKEN_EXPIRE_MINUTES` | `15` | lifetime of the one-time token `GET /public/onboarding-status` mints (§15.2) |
 | `STRIPE_SIGNUP_CHECKOUT_SUCCESS_URL` / `STRIPE_SIGNUP_CHECKOUT_CANCEL_URL` | `""` (falls back to `STRIPE_CHECKOUT_SUCCESS_URL`/`_CANCEL_URL`) | cold-signup Checkout Sessions land on a **public** onboarding page (the buyer has no session yet); the success URL should carry Stripe's `{CHECKOUT_SESSION_ID}` template so the page can poll `GET /public/onboarding-status` (§15.1) |
-| `STRIPE_SETUP_CURRENCY` | `brl` | currency for the cold-signup **`mode=setup`** Checkout Session (§15.1). Required by Stripe there and there only — a setup session carries no line items, so it cannot infer a currency off a price the way subscription mode does, and the request is rejected outright without it. Also drives which payment methods the hosted page offers |
-| `STRIPE_TRIAL_PERIOD_DAYS` | `0` | trial length (days), applied when `> 0` in TWO different shapes (§13.3): the authenticated checkout builder puts it on the Checkout Session (`subscription_data[trial_period_days]`); the cold-signup path has no subscription on its session at all (`mode=setup`, §15.1) and instead applies it as a TOP-LEVEL `trial_period_days` on the `POST /v1/subscriptions` the webhook makes. Deploy sets it high enough (recommend ~75) to outlast the 60-day onboarding retry window before Stripe would otherwise charge a still-unconnected tenant; `harden_charge` (§13.4) ends the trial early on activation regardless of this value |
-| `STRIPE_METER_EVENT_BILLABLE_PATIENTS` | `None` | Stripe Meter `event_name` for the `billable_patients` metered price; unset disables the forward entirely — metering-only, no billing impact either way (§13.3) |
-| `STRIPE_METER_EVENT_ACTIVE_PROFESSIONALS` | `None` | Stripe Meter `event_name` for the `active_professionals` metered PLAN price (the fully-metered secretaria_basico model, §13.3/§13.5); same forward/fail-soft contract as `STRIPE_METER_EVENT_BILLABLE_PATIENTS` — unset disables the forward entirely |
-| `STRIPE_METER_EVENT_REMINDERS` | `None` | Stripe Meter `event_name` for the `reminders` metered PLAN price (24h/1h appointment reminders sent outside the WhatsApp 24h window — the third leg of the fully-metered secretaria_basico model, §13.3/§13.5); same forward/fail-soft contract as `STRIPE_METER_EVENT_BILLABLE_PATIENTS` — unset disables the forward entirely |
+| `STRIPE_SETUP_CURRENCY` | `brl` | currency for the **`mode=setup`** Checkout Sessions (cold signup, §15.1; existing account buying the yearly plan, §13.3). Required by Stripe there and there only — a setup session carries no line items, so it cannot infer a currency off a price the way subscription mode does, and the request is rejected outright without it. Also drives which payment methods the hosted page offers |
+| `STRIPE_TRIAL_PERIOD_DAYS` | `0` | trial length (days), applied when `> 0` and only to secretarIA plans on the cold signup: authenticated checkouts (monthly and yearly) carry no trial; the cold-signup path has no subscription on its session at all (`mode=setup`, §15.1) and applies it as a TOP-LEVEL `trial_period_days` on the `POST /v1/subscriptions` the webhook makes. Deploy sets it high enough (recommend ~75) to outlast the 60-day onboarding retry window before Stripe would otherwise charge a still-unconnected tenant; `harden_charge` (§13.4) ends the trial early on activation regardless of this value |
+| `STRIPE_METER_EVENT_BILLABLE_PATIENTS` | `None` | Stripe Meter `event_name` for the `billable_patients` metered price; unset disables the forward entirely — metering-only, no billing impact either way. LEGACY price, not attached to new subscriptions (§13.3) |
+| `STRIPE_METER_EVENT_ACTIVE_PROFESSIONALS` | `None` | Stripe Meter `event_name` for the LEGACY `active_professionals` metered price (superseded fully-metered model, §13.3/§13.5); same forward/fail-soft contract as `STRIPE_METER_EVENT_BILLABLE_PATIENTS` — unset disables the forward entirely |
+| `STRIPE_METER_EVENT_REMINDERS` | `None` | Stripe Meter `event_name` for the `reminders` metered price (LEGACY price: reminders sent outside the WhatsApp 24h window, superseded fully-metered model, §13.3/§13.5); same forward/fail-soft contract as `STRIPE_METER_EVENT_BILLABLE_PATIENTS` — unset disables the forward entirely |
+| `STRIPE_METER_EVENT_BOOKED_APPOINTMENTS` | `None` | Stripe Meter `event_name` of the per-appointment price (production value `secretaria_booked_appointment`). Unset while delivery is on = rows WAIT as `pending` (§13.7) |
+| `USAGE_METER_DELIVERY_ENABLED` | `false` | master switch of the delivery of `booked_appointments` to Stripe (inline attempt + sweep, §13.7). Off = rows are recorded `pending` and delivered once it is on |
+| `USAGE_METER_SWEEP_SECONDS` | `300` | seconds between two sweeps of the `pending` rows |
 | `META_APP_ID` / `META_APP_SECRET` | `""` | Meta Graph API app credentials for the WhatsApp Embedded Signup code→token exchange (`POST /doctor/onboarding/attempts` → `services/meta_graph.py`, §16.2). Empty ⇒ the exchange is skipped/fails soft — never a 500 |
 | `META_GRAPH_BASE_URL` | `https://graph.facebook.com/v23.0` | Meta Graph API base for the token exchange |
 | `META_ES_CONFIG_ID` | `""` | Meta Embedded Signup config id; echoed read-only via `GET /doctor/onboarding`'s `embedded_signup` block (§16.2) so the portal knows whether the flow is wired without a second source of truth. Not a secret — unlike `META_APP_SECRET` |
@@ -1353,7 +1377,7 @@ accepts `SECRETARIA_API_KEY_PREVIOUS` during rotation):
 |---|---|---|
 | `POST` | `/internal/secretaria/hub-token/verify` | introspection above. Always `200` for an authenticated service caller — refusal is `active:false`, not an HTTP error. Answer also carries `professional_id`, `agenda_scope`, `role`, `is_owner`, `is_manager` and (TASK-093) `payment_state` (see §12.2 step 3). |
 | `GET` | `/internal/tenants/{tenant_id}/entitlements` | entitlement summary `{tenant_id, status, active, secretaria_enabled, plan, secretaria_tier, addons, limits}` — the gate data secretarIA's plugin registry consumes (same `is_entitled` semantics, §3.2) |
-| `POST` | `/internal/usage-events` | metering leg only (`stripe-billing-entitlements`; NO Stripe call — meter forwarding is a later billing round). Body `{tenant_id, feature, amount, event_id}` — `feature` must be a catalog `LIMIT_KEYS` id (422 otherwise), `amount` `1..10000`, `event_id` is the CALLER's own idempotency key (e.g. `"reminder:24h:<appointment_id>"`). Inserts a `usage_events` row (§6.3d) AND increments `entitlements.usage[feature]` in ONE transaction (upserts the entitlement row if missing). Always `200 {recorded: bool}` — `false` means `event_id` was already applied (replay), no double-count, never an HTTP error |
+| `POST` | `/internal/usage-events` | usage ledger (§6.3d) and, for `booked_appointments`, the billing leg (§13.7). Body `{tenant_id, feature, amount, event_id, occurred_at?}` — `feature` must be a catalog `LIMIT_KEYS` id, `amount` `1..10000`, `event_id` (1..128 chars) is the CALLER's own idempotency key (e.g. `"reminder:24h:<appointment_id>"`). **`booked_appointments` is strict** (else `422`): `amount` exactly `1`, `event_id` = `appt:<lowercase uuid>`, `occurred_at` required, timezone-aware (send UTC; another offset is normalised to UTC) and at most 5 min in the future (it is the appointment start). Inserts a `usage_events` row AND increments `entitlements.usage[feature]` in ONE transaction (upserts the entitlement row if missing). `200 {"recorded": true}`; a replay with the same `(tenant_id, feature, amount)` is `200 {"recorded": false}` (no double count). `404 tenant_not_found` (unknown tenant, nothing written). `409 usage_event_conflict` (this `event_id` already exists for a different tenant/feature/amount; nothing touched, the other tenant is never named). **For the caller (secretarIA): `404` and `409` are TERMINAL — never retry them forever; `409` counts as delivered** (TASK-115 SPEC §9). Both apply to every `feature`, not only `booked_appointments`. With delivery on, a new `booked_appointments` row also gets one inline Stripe attempt before the answer (it never changes the answer) |
 | `POST` | `/internal/precheck-handoff` | secretarIA → brain-api → PreCheck patient handoff (§12.3). Body `{tenant_id}` + **exactly one** handle: `phone_number` (digits only, `8..15`) **or** `external_id` (UUID, the Portal patient's `MessagePatient.id` — TASK-003 §5.1); both or neither → `422`. Plus the OPTIONAL booking context `patient_name?` / `booked_service?` (both `str|null`, ≤255 chars — FEAT 38). Entitlement-gated: `403 precheck_not_entitled` unless status active/trialing AND `precheck_enabled`. `phone_number` forwards to PreCheck (full status matrix in §12.3); `external_id` opens the Portal patient's session through PreCheck's `/internal/brain-message/open` — **see §12.3.2**; **off by default since 2026-10-19** (`PORTAL_PRECHECK_HANDOFF_ENABLED=false` → `403 precheck_portal_handoff_disabled`, nothing sent upstream). No DB write |
 
 ### 12.3 secretarIA → PreCheck patient handoff (`POST /internal/precheck-handoff`)
@@ -1579,7 +1603,8 @@ caller retried it, and there is no in-flight state to migrate.
 
 Three concerns, never conflated: **entitlement** = the local `entitlements` row (§3;
 reads never call Stripe); **billing** = Stripe (checkout, portal, subscriptions);
-**metering** = future round (`usage` scaffold). On the billing path, the **webhook is
+**metering** = the `usage_events` ledger (§6.3d), of which `booked_appointments` is billed through
+a Stripe Meter (§13.7). On the billing path, the **webhook is
 the ONLY writer** of `plan/status/addons/limits/period_*` — the client never says what
 it paid. (The admin PATCH §11 remains the manual/pre-Stripe override path.)
 
@@ -1589,7 +1614,7 @@ form-encoded; the `stripe` SDK is used solely for webhook signature verification
 
 | method | path | notes |
 |---|---|---|
-| `POST` | `/billing/checkout` | tenant JWT (`require_tenant`). Body `{plan, addons?: [...]}` — catalog ids only. Creates a subscription-mode Checkout Session (`tenant_id` stamped into `metadata` AND `subscription_data.metadata`; existing `stripe_customer_id` reused). `200 {url}`. `422` unknown/unassignable plan or unknown addon (plan-implied addons are silently dropped — the combo already charges for them); `503 billing_not_configured` / `price_not_configured:<id>`; `502` Stripe failure |
+| `POST` | `/billing/checkout` | tenant JWT (`require_tenant`). Body `{plan, addons?: [...]}` — catalog ids only (`tenant_id` stamped into `metadata`; existing `stripe_customer_id` reused). A **monthly** plan: `mode=subscription` Checkout Session with `subscription_data.metadata.tenant_id` and flexible billing mode. The **yearly** plan (`billing.needs_server_side_subscription`): `mode=setup` (card capture only) with `metadata.kind=existing_tenant_setup` + `metadata.catalog_ids`; the webhook creates the subscription (§13.1). `200 {url}`. `422` unknown/unassignable plan or unknown addon (plan-implied addons are silently dropped — the combo already charges for them); `503 billing_not_configured` / `price_not_configured:<id>` (also `<plan>_metered_appointments`); `502` Stripe failure |
 | `POST` | `/billing/portal` | tenant JWT. Opens the Billing Portal for the tenant's `stripe_customer_id`. `200 {url}`; `409 no_billing_account` before first checkout; `503`/`502` as above |
 | `POST` | `/webhooks/stripe` | **public + signature-verified** (`Stripe-Signature` HMAC over the RAW body; unset `STRIPE_WEBHOOK_SECRET` fails CLOSED `400`). Idempotent per `event.id` (§6.3b) — replay ⇒ `200 {"received": true, "duplicate": true}`, no re-apply. The marker + mutation commit in ONE transaction; an apply error 500s so Stripe redelivers |
 
@@ -1597,8 +1622,8 @@ form-encoded; the `stripe` SDK is used solely for webhook signature verification
 
 | event | effect on the tenant's `entitlements` row |
 |---|---|
-| `checkout.session.completed` | link `stripe_customer_id` + `stripe_subscription_id` (tenant from `metadata.tenant_id`/`client_reference_id`). Plan/status recompute rides the sibling `customer.subscription.*` events |
-| `customer.subscription.created` / `.updated` | **full recompute**: items' price ids → catalog ids (one plan + N add-ons; add-on `quantity` scales its additive limit grants); `compute_entitlement_state` writes plan, products, full-keyset `addons`/`limits`; Stripe status maps `active/trialing/past_due/canceled/unpaid` → same (`unpaid` since TASK-093; not live), anything else → `inactive` (fail closed); `period_start/end` from `current_period_*`. Unknown price ids are logged + ignored; a subscription with NO recognized plan updates status/period only (never guesses a plan) |
+| `checkout.session.completed` | link `stripe_customer_id` + `stripe_subscription_id` (tenant from `metadata.tenant_id`/`client_reference_id`). Plan/status recompute rides the sibling `customer.subscription.*` events. With `metadata.kind=existing_tenant_setup` (yearly plan, TASK-115) it instead CREATES the subscription from the saved card under the row lock (`billing._apply_tenant_setup_checkout`): selection re-derived from `metadata.catalog_ids`; an earlier subscription carrying this `checkout_session_id` is reused; `Idempotency-Key: tenant-sub-{session_id}`; no trial. `422` selection = acked, nothing created; `503 price_not_configured` / `502` = not acked, Stripe redelivers; another live subscription = nothing charged, ERROR `tenant_setup_checkout_blocked` |
+| `customer.subscription.created` / `.updated` | **full recompute**: items' price ids → catalog ids (one plan + N add-ons; add-on `quantity` scales its additive limit grants); `compute_entitlement_state` writes plan, products, full-keyset `addons`/`limits`; Stripe status maps `active/trialing/past_due/canceled/unpaid` → same (`unpaid` since TASK-093; not live), anything else → `inactive` (fail closed); `period_start/end` from `current_period_*` (top level, else the items — both Stripe shapes), plus `trial_start/end` and `stripe_metered_prices` (§6.3). Unknown price ids are logged + ignored; a subscription with NO recognized plan updates status/period only (never guesses a plan) |
 | `customer.subscription.deleted` | `status=canceled`, **both product flags off** (billing-managed access ends with the subscription; admin PATCH can manually re-enable) |
 | `customer.subscription.trial_will_end` | after a row-locked re-read + a LIVE `GET /v1/subscriptions/{id}` verify, schedules a Stripe `cancel_at` (using the LIVE `trial_end`) for a secretarIA-bearing subscription still genuinely trialing that never activated, stamping `cancel_scheduled_at`; no-op once hardened/already scheduled/plan doesn't enable secretarIA/not still trialing locally OR live (§13.6) |
 | `invoice.payment_failed` | `status=past_due` (tenant resolved by `customer` id) |
@@ -1616,50 +1641,48 @@ The webhook writing `precheck_enabled`/`secretaria_enabled` is immediately visib
 `secretaria_not_entitled` / `active:false`), and `is_entitled` tier/add-on gates (§3.2).
 No cache sits between the row and any gate.
 
-### 13.3 Fully-metered plan pricing + subscription trial (billing meter pricing round)
+### 13.3 secretarIA per-appointment pricing + subscription trial (TASK-115)
 
-Two additive purchase-time behaviors, both implemented ONCE in `services/billing.py`. The
-two purchase paths — `create_checkout_session` (§13, the authenticated tenant upsell,
-`mode=subscription`) and the cold signup (§15.1, whose Checkout Session is `mode=setup`
-and whose SUBSCRIPTION is created server-side by `_create_subscription_for_signup` at
-webhook time) — no longer share a single builder, because Stripe rejects `line_items` and
-`subscription_data` in setup mode. What they DO share is the price list itself:
-`_selection_price_items` is the one builder of the ordered `(price_id, quantity)` pairs a
-validated selection implies, projected two ways — `_append_checkout_line_items`
-(`line_items[i]`, Checkout) and `_append_subscription_items` (`items[i]`,
-`POST /v1/subscriptions`). So the two paths can still never disagree about WHAT is billed;
-they differ only in the Stripe form-key prefix and in where the trial is attached:
+Two purchase-time behaviors, both implemented ONCE in `services/billing.py`. The purchase
+paths — `create_checkout_session` (§13, the authenticated tenant upsell: `mode=subscription`,
+or `mode=setup` for the yearly plan) and the cold signup (§15.1, whose Checkout Session is
+`mode=setup` and whose SUBSCRIPTION is created server-side by
+`_create_subscription_for_signup` at webhook time) — do not share a request builder, because
+Stripe rejects `line_items` and `subscription_data` in setup mode. What they DO share is the
+price list itself: `_selection_price_items` is the one builder of the ordered
+`(price_id, quantity)` pairs a validated selection implies, projected two ways —
+`_append_checkout_line_items` (`line_items[i]`, Checkout) and `_append_subscription_items`
+(`items[i]`, `POST /v1/subscriptions`). So the paths can never disagree about WHAT is billed.
 
-- **Metered companion prices — THREE per plan, NO anchor.** `catalog.py` still sells
-  only flat-fee plans/add-ons; a plan's metered pricing is expressed purely as a
-  `STRIPE_PRICE_MAP` naming convention: `{plan_id}_metered_patients`,
-  `{plan_id}_metered_professionals`, and `{plan_id}_metered_reminders` (e.g.
-  `"secretaria_basico_metered_patients": "price_..."`,
-  `"secretaria_basico_metered_professionals": "price_..."`,
-  `"secretaria_basico_metered_reminders": "price_..."`) — one companion per Stripe Meter
-  (billable patients, active professionals, reminders sent outside the WhatsApp 24h
-  window). `secretaria_basico` is fully metered under this round's business model:
-  R$80/month per active professional + R$2/month per billable patient + a per-send
-  reminder price, with **NO flat/anchor price on the plan at all**. `_parse_price_map`
-  accepts all three keys without requiring them to be a known catalog id (and ALSO still
-  accepts the SUPERSEDED single `{plan_id}_metered` key — recognized-but-unused,
-  graceful degradation for a not-yet-migrated deployed map — but no code path reads it
-  anymore). `_selection_price_items` appends each companion the environment has
-  configured as an EXTRA item with **no `quantity` field** (Stripe rejects a `quantity`
-  on a metered price) — as a `line_items[i]` on the authenticated Checkout Session, and
-  as an `items[i]` on the cold-signup subscription create; the plan's own item is only
-  added when it HAS a direct/flat price (a fully-metered plan gets none). Any subset
-  (including none) of the three companions may be configured independently.
-- **`validate_selection`'s fully-metered waiver — ALL THREE companions required.** A
-  plan's own `price_id_for(plan.id)` requirement is WAIVED only when **all three** of
-  `{plan.id}_metered_patients`, `{plan.id}_metered_professionals`, AND
-  `{plan.id}_metered_reminders` are configured — a partially configured set (e.g.
-  professionals + patients but not reminders) does NOT waive it, because checking out
-  with a companion missing would attach a subscription silently missing that meter: that
-  usage dimension would accrue in the local ledger but never actually get invoiced
-  (silent under-billing). `price_not_configured:{plan.id}` (503) is raised whenever the
-  plan has NEITHER a direct price NOR all three companions. Add-ons are unaffected —
-  each still requires its own price regardless of how the plan itself is billed.
+- **Flat price + one metered price.** Every secretarIA plan (`secretaria_basico`,
+  `secretaria_anual`, `complete_clinic_combo`) is sold as its flat price
+  (`STRIPE_PRICE_MAP[{plan_id}]`) plus the per-booked-appointment price
+  (`{plan_id}_metered_appointments`, no `quantity` field). Order: plan, add-ons, metered.
+  `validate_selection` requires BOTH (`503 price_not_configured:{plan_id}` or
+  `:{plan_id}_metered_appointments`): without the second, appointments would pile up in the
+  ledger and never be invoiced. All metered prices feed the same Stripe Meter.
+- **Legacy companions.** `{plan_id}_metered_patients` / `_metered_professionals` /
+  `_metered_reminders` stay parseable and reverse-mappable, so a subscription from the
+  superseded fully-metered model still resolves to its plan, but they are never attached to a
+  new subscription and never replace the flat price. Such subscriptions carry no
+  appointment price, so their appointments are not billed (§13.7). The single
+  `{plan_id}_metered` key is ignored.
+- **Plan evidence on the webhook.** A flat item, a `_metered_appointments` item or a legacy
+  companion each prove the plan (`_plan_id_from_metered_companion`), never an add-on. If one
+  subscription evidences both monthly and yearly, yearly wins (`_preferred_secretaria_plan`,
+  logged).
+- **Flexible billing mode and API version.** Every subscription brain-api creates asks for
+  `billing_mode[type]=flexible` (`FLEXIBLE_BILLING_MODE`; under `subscription_data` on a
+  subscription-mode session): the signup webhook, the test-window restart and the yearly
+  setup flow. Every request pins `Stripe-Version` = `STRIPE_API_VERSION`
+  (`2025-07-30.basil`). In that version the billing period lives on each item:
+  `subscription_period` takes the top-level pair when present, else the item that renews
+  first. The webhook endpoint's own API version is a Stripe Dashboard setting.
+- **Yearly plan.** A yearly flat price and a monthly metered price cannot share a
+  subscription-mode Checkout Session, hence `mode=setup` + server-side creation (§13.1).
+- **Adding secretarIA to a live subscription** (add-product) always sells the monthly plan and,
+  because it has a flat item, is prorated and charged at once (`proration_for_items` →
+  `always_invoice`).
 - **Connection trial.** Eligibility is checked when the signup webhook retrieves the
   saved card. Each card fingerprint, normalized e-mail and normalized phone can claim
   one connection trial. A past claim or unavailable card fingerprint leaves signup
@@ -1675,18 +1698,6 @@ they differ only in the Stripe form-key prefix and in where the trial is attache
 - **Webhook ordering.** Subscription creation and updates use the signed Stripe
   event timestamp. A recorded deletion prevents delayed events from reactivating
   that subscription. Same-second updates are reconciled against the live subscription.
-
-These are pure request-building additions, but the webhook recompute (§13.1) DOES need to
-know about them: with no anchor price, a fully-metered subscription's `items` are ONLY the
-three companion prices, so `_state_from_subscription` resolves the plan from a companion
-price id whose stripped plan id is a real catalog plan (`_plan_id_from_metered_companion`)
-— evidence of the plan, exactly like a normal plan-price item, but NEVER added to
-`addon_qty` (a companion item is not an add-on). Any one of the three (or more,
-idempotently) resolves the same plan. Without this, a fully-metered subscription's items
-would carry NO recognized plan price at all, `_state_from_subscription` would return
-`None`, and the entitlement would never get its `plan`/products/`limits` set — logging
-`stripe_subscription_no_known_plan` forever. A trialing subscription still reports
-`status: "trialing"` through the normal `customer.subscription.*` handling either way.
 
 ### 13.4 Charge hardening — ending a trial early on activation
 
@@ -1713,13 +1724,17 @@ to `ativo`.
 
 ### 13.5 Catalog limit keys (metering only, no quota)
 
-`services/catalog.py::LIMIT_KEYS` carries THREE metering-only keys, same pattern each:
+`services/catalog.py::LIMIT_KEYS` carries FOUR metering-only keys of secretarIA:
+
+- `LIMIT_BOOKED_APPOINTMENTS = "booked_appointments"` (TASK-115) — one event per appointment
+  booked by the secretary; the only one the current prices bill (§13.7). It is NOT in
+  `services/usage.py::_METER_EVENT_SETTINGS`: it has its own delivery pipeline.
 
 - `LIMIT_BILLABLE_PATIENTS = "billable_patients"` — distinct (professional, patient)
   pairs billed this month; secretaria's `run_patient_usage_metering` cron (out of this
   repo) is the caller.
 - `LIMIT_ACTIVE_PROFESSIONALS = "active_professionals"` — monthly metered headcount
-  Stripe bills under the fully-metered secretaria_basico model (§13.3); a sibling change
+  of the superseded fully-metered model (§13.3, legacy price only); a sibling change
   in secretarIA's own repo emits `feature="active_professionals"` from its cron. NOT the
   same concern as the pre-existing `LIMIT_PROFESSIONALS = "professionals"` key: that one
   is the QUOTA (how many may be configured on the calendar, a plan/add-on grant); this
@@ -1727,18 +1742,18 @@ to `ativo`.
   for).
 - `LIMIT_REMINDERS = "reminders"` — monthly metered count of 24h/1h appointment reminder
   sends that fall OUTSIDE the WhatsApp 24h customer-service window (billable HSM
-  template sends), billed under the fully-metered secretaria_basico model (§13.3)
+  template sends), billed only by the superseded fully-metered model (§13.3, legacy price)
   alongside `billable_patients`/`active_professionals`; secretarIA's reminders plugin (a
   CORE capability on every plan, gated on subscription activity rather than this limit)
   emits `feature="reminders"` from its send path. Retires the old `secretaria_bronze_1`
   flat-fee 200/month reminders quota (2026-07-22), which was already unenforced anywhere
   in code.
 
-Like every `LIMIT_KEYS` entry, plan base limits stay `0` (unlimited-by-quota) for all
-three — they exist purely so `POST /internal/usage-events` (§12.2) accepts `feature:
+Plan base limits stay `0` (unlimited-by-quota) for all four. The three older keys exist
+purely so `POST /internal/usage-events` (§12.2) accepts `feature:
 "billable_patients"` / `feature: "active_professionals"` / `feature: "reminders"` (422
-otherwise) and so `services/usage.py`'s best-effort Stripe meter-event forward (§13.3's
-metered companion prices are what actually bill it; see also
+otherwise) and so `services/usage.py`'s best-effort Stripe meter-event forward (only a LEGACY
+subscription has a price that bills it; see also
 `STRIPE_METER_EVENT_BILLABLE_PATIENTS` / `STRIPE_METER_EVENT_ACTIVE_PROFESSIONALS` /
 `STRIPE_METER_EVENT_REMINDERS`, §7) has a validated feature id to key off per feature
 (`services/usage.py::_METER_EVENT_SETTINGS` maps feature → the Settings attribute
@@ -1822,6 +1837,41 @@ permanently disabling both `harden_charge` and this handler for that tenant — 
 trial would run out completely unprotected and the tenant would simply get charged
 whether or not it ever activated (empirically confirmed during this round's adversarial
 review).
+
+### 13.7 Per-appointment usage delivery (`services/meter_delivery.py`, TASK-115)
+
+`usage_events` is the source of truth; Stripe is a write-only sink fed from it. A
+`booked_appointments` row is written `pending` and leaves that state once, to `sent` or
+`skipped`. Two ways out, both through `deliver_one`: one inline attempt right after the
+commit (`deliver_now`, never raises) and the sweep (`meter_delivery_loop`, started by
+`main.py::lifespan` every `USAGE_METER_SWEEP_SECONDS`). Both are no-ops unless
+`USAGE_METER_DELIVERY_ENABLED`.
+
+**Decision (`decide`, first match wins).**
+
+| outcome | reason | when |
+|---|---|---|
+| skip | `test_tenant` | test clinic, or the tenant is gone |
+| skip | `no_customer` | no entitlement row or no `stripe_customer_id` |
+| skip | `no_metered_price` | `booked_appointments` not in `stripe_metered_prices` |
+| skip | `subscription_dead` | entitlement status `canceled` |
+| skip | `too_old` | the timestamp to send is more than 35 days old |
+| wait | `subscription_inactive` | status `inactive` (Stripe incomplete/paused) |
+| skip | `in_trial` | `occurred_at` inside `[trial_start, trial_end)` |
+| wait | `meter_not_configured` | `STRIPE_METER_EVENT_BOOKED_APPOINTMENTS` unset |
+| send | | otherwise (`active`, `trialing` outside the window, `past_due`, `unpaid`) |
+
+A row that is not skipped by a rule above but whose `stripe_send_started_at` is older than
+23 h is skipped `needs_reconciliation`: Stripe only dedups an identifier for about 24 h, so a
+resend could bill twice. A `wait` keeps the row `pending` (reason logged, not stored).
+
+**What is sent** (`POST /v1/billing/meter_events`): `event_name`, `identifier` = the event id,
+`timestamp` = `occurred_at` clamped to `[created_at - 34 days, created_at]` (stored values
+only, so every retry is byte-identical), `payload[stripe_customer_id]`, `payload[value]=1`,
+with `Idempotency-Key: meter-<id>`. Before the call the row is leased (attempts + 1, next try
+pushed, committed); on Postgres a second worker skips a locked row. Backoff: 1, 5, 15, 60
+minutes, then every 6 h; ERROR log from the 10th attempt. A "duplicate identifier" answer
+counts as `sent`.
 
 ---
 
@@ -1948,7 +1998,7 @@ writes an *inert* row, never a paid one).
 | `POST` | `/public/signup-email-code` | public | Body `{email, website?}`. Uniform `202` with no account lookup. A short-lived, single-use code proves mailbox access before signup. Two persisted ceilings (§15.3, §7 `SIGNUP_CODE_*`): per client IP → `429` with `Retry-After: 3600`; per e-mail address → SILENT (same `202`, no mail). |
 | `POST` | `/public/signup-intents` | public | REGISTERS the lead at the first card. Body: `name`, `clinic_name`, `email`, verified `email_code`, `whatsapp_phone`, **`password`** (8-72 chars, ≥1 letter + ≥1 digit — same policy as `set-password`, else `422`), `catalog_ids` (exactly one assignable non-free plan id + any number of add-on ids, else `422`), optional `intake` (§15.1a), honeypot `website`. Creates the Tenant + owner User (this password) + INERT Entitlement + linked intent in one transaction (`register_signup`). `201 {intent_id, session}` where `session` is the SAME `TokenResponse` (§2.1) login returns — the caller saves it immediately and is logged in from here on. `409 email_already_registered` (up-front check AND the `users.email` unique constraint). A filled honeypot silently accepts-and-drops (`201` with a synthetic all-zero id + empty session, never persisted — mirrors `POST /demo-requests`, §5). **Lead side effect (§15.3):** a successful registration upserts the `inbound_leads` row for this e-mail at `verified`; the honeypot, `400` and `409` write nothing |
 | `PATCH` | `/public/signup-intents/{intent_id}` | public | **(corrections round, 2026-07-22)** Body `{catalog_ids}` — replaces the selection on a still-`pending_payment` intent (the pre-checkout add-on picker, called right before `POST /public/checkout-sessions`). Re-validates with the SAME rule as registration above (`schemas.signup._validate_catalog_ids`, factored out and shared by both schemas): known ids only, exactly one assignable non-free plan, else `422`. `404 signup_intent_not_found` unknown id; `409 intent_not_pending` once `status != "pending_payment"`; `409 plan_change_not_allowed` if the derived plan differs from the one already stored (add-ons are the only mutable part); `409 addon_not_available` if a requested add-on has no price in `billing.price_id_for` for this environment (defense-in-depth on top of the `addons` field below). `200 {intent_id, catalog_ids, status}`, persisted order normalized (plan id first, add-ons deduped). Shares the SAME `_limiter` bucket as the other three `/public/*` routes in this table |
-| `POST` | `/public/checkout-sessions` | public | Body `{intent_id}`. Creates a **`mode=setup`** Checkout Session (card capture ONLY — no line items, no subscription, no trial) for a `pending_payment` intent; `404` unknown intent, `409` already left `pending_payment`. Setup mode is deliberate: Stripe's hosted page renders an unsuppressable "X-day free trial" banner for any subscription-mode session carrying a trial, and that framing is the one this product does not want. The real subscription (same `STRIPE_TRIAL_PERIOD_DAYS`) is created server-side at webhook time (§15.2 step 0). Setup-mode specifics, all verified against the live Stripe API: `currency` (`STRIPE_SETUP_CURRENCY`, §7) is REQUIRED — there are no prices to infer it from; `customer_creation=always` is REQUIRED — Stripe otherwise defaults to `if_required`, `customer_email` alone does not make one required, and a completed session comes back `customer: null`, leaving nothing to subscribe; `phone_number_collection` is REJECTED (payment/subscription mode only — the number already rides `SignupIntent.whatsapp_phone` anyway). `client_reference_id`/`metadata[signup_intent_id]` carry the INTENT id (never a tenant id — the routing invariant), tagged `metadata[kind]=signup_intent` so the webhook (§13.1/15.2) routes it here instead of the tenant-linking path. `billing.validate_selection` (§13.3) still runs, purely to FAIL FAST (422/503) before a checkout URL is handed to the buyer; the selection is re-derived at webhook time, where it actually builds the subscription items. `billing._apply_setup_custom_text` supplies the only billing wording on the page. `200 {checkout_url}`; `503`/`502` as §13's checkout errors. The intent keeps only the LATEST `stripe_session_id`. **Anonymous path only (§15.3):** the Stripe call carries a deterministic `Idempotency-Key` (`signup-checkout-{intent_id}-{request digest}`), so the same request replays the original session for ~24 h instead of opening a second one, and a Stripe error is replayed with it; success also moves the intent's `inbound_leads` row to `checkout_started` |
+| `POST` | `/public/checkout-sessions` | public | Body `{intent_id}`. Creates a **`mode=setup`** Checkout Session (card capture ONLY — no line items, no subscription, no trial) for a `pending_payment` intent; `404` unknown intent, `409` already left `pending_payment` or `checkout_payment_processing` (the intent's earlier session is neither open nor expired). An earlier session that is still `open` is returned again, with no new one. Setup mode is deliberate: Stripe's hosted page renders an unsuppressable "X-day free trial" banner for any subscription-mode session carrying a trial, and that framing is the one this product does not want. The real subscription (same `STRIPE_TRIAL_PERIOD_DAYS`) is created server-side at webhook time (§15.2 step 0). Setup-mode specifics, all verified against the live Stripe API: `currency` (`STRIPE_SETUP_CURRENCY`, §7) is REQUIRED — there are no prices to infer it from; `customer_creation=always` is REQUIRED — Stripe otherwise defaults to `if_required`, `customer_email` alone does not make one required, and a completed session comes back `customer: null`, leaving nothing to subscribe; `phone_number_collection` is REJECTED (payment/subscription mode only — the number already rides `SignupIntent.whatsapp_phone` anyway). `client_reference_id`/`metadata[signup_intent_id]` carry the INTENT id (never a tenant id — the routing invariant), tagged `metadata[kind]=signup_intent` so the webhook (§13.1/15.2) routes it here instead of the tenant-linking path. `billing.validate_selection` (§13.3) still runs, purely to FAIL FAST (422/503) before a checkout URL is handed to the buyer; the selection is re-derived at webhook time, where it actually builds the subscription items. `billing._apply_setup_custom_text` supplies the only billing wording on the page. `200 {checkout_url}`; `503`/`502` as §13's checkout errors. The intent keeps only the LATEST `stripe_session_id`. **Anonymous path only (§15.3):** the Stripe call carries a deterministic `Idempotency-Key` (`signup-checkout-{intent_id}-{attempt}-{request digest}`), so the same request replays the original session for ~24 h instead of opening a second one, and a Stripe error is replayed with it; success also moves the intent's `inbound_leads` row to `checkout_started` |
 | `GET` | `/public/onboarding-status?session_id=` | public | Resolves a Checkout Session id to `{status, products, onboarding_token: null}`. Unknown IDs return 404. |
 | `POST` | `/auth/exchange-onboarding-token` | public | Compatibility endpoint. Always rejects legacy checkout tokens with `401 invalid_onboarding_token`. Owners sign in through the regular session or login. |
 | `POST` | `/auth/set-password` | Bearer | Body `{new_password, current_password?}`. An established credential requires its current password. Valid invitation setup proof (§16.3) sets the first password without that field. `204` success, `401` invalid or expired proof, `403 current_password_required` missing or incorrect current password. A successful change invalidates prior access and refresh generations. The invitation flow plants the initial refresh cookie on the `204` response. |
@@ -1984,7 +2034,7 @@ always sets). Steps:
    card, then a `POST /v1/subscriptions` creates the real subscription against the
    session's Customer, with the items `_append_subscription_items` derives from
    `intent.catalog_ids` (§13.3), `default_payment_method`, top-level `trial_period_days`,
-   and `metadata[signup_intent_id]` + `metadata[tenant_id]`. Both Stripe calls happen
+   flexible billing mode (§13.3), and `metadata[signup_intent_id]` + `metadata[tenant_id]`. Both Stripe calls happen
    BEFORE any local write. Idempotency, in the order it fires: the
    `processed_stripe_events` row → an `intent.status == "completed"` check made BEFORE any
    Stripe call (an already-activated intent REUSES `intent.stripe_subscription_id` and
@@ -2013,8 +2063,9 @@ always sets). Steps:
 3. ACTIVATE the existing inert `Entitlement`: plan/products/addons/limits materialized
    directly from `intent.catalog_ids` via `catalog.compute_entitlement_state` (not from the
    `customer.subscription.created` event, which can race the webhook) + the Stripe
-   customer/subscription ids. `status`/`period_start`/`period_end` come from the
-   subscription payload step 0 returned, mapped through the same `_STATUS_MAP` the
+   customer/subscription ids. `status`, period, trial window and `stripe_metered_prices`
+   come from the subscription payload step 0 returned (`billing._apply_period_trial_and_meters`),
+   the status mapped through the same `_STATUS_MAP` the
    `customer.subscription.*` handler uses — so a freshly created signup lands `trialing`,
    NOT `active`. That matters for money: `harden_charge` (§13.4) and the `trial_will_end`
    auto-cancel (§13.6) both no-op unless the row says `trialing`, so a hardcoded "active"
@@ -2052,7 +2103,7 @@ account buying another clinic, an admin-created clinic) or when `tenant_id` is n
 | step | writer | effect on the lead |
 |---|---|---|
 | `POST /public/signup-intents` succeeds (§15.1) | `record_verified` | **upsert by e-mail**: new row at `verified`, or the existing row refreshed (name, clinic, phone, `catalog_ids`, `tenant_id`, `last_activity_at`). Consent, `contact_status` and the payment timestamps survive. A lead at `lost` goes back to `verified`; any other stage is kept. A honeypot hit, a `400` (bad code) and a `409` (e-mail already registered) write nothing |
-| `POST /public/checkout-sessions` succeeds, **anonymous path only** | `mark_checkout_started` | → `checkout_started`, `catalog_ids` refreshed from the intent. `last_activity_at` is touched even when the lead is already further along, and on a repeated click |
+| `POST /public/checkout-sessions` creates a session, **anonymous path only** | `mark_checkout_started` | → `checkout_started`, `catalog_ids` refreshed from the intent. `last_activity_at` is touched even when the lead is already further along. A repeated click that gets the still-open session back returns early and writes nothing |
 | Stripe `checkout.session.completed` of a signup intent activates the tenant (§15.2) | `mark_subscribed` | → `subscribed`, `subscribed_at` set. Runs right after the webhook commit and BEFORE the product-provisioning bridges |
 | `POST /public/courtesy-redemptions` succeeds | `mark_subscribed` | → `subscribed` (a courtesy activation is an activation). Runs after provisioning. It can never become `paid` or `lost` through Stripe: there is nothing in Stripe for it |
 | Stripe `invoice.paid` with `amount_paid > 0` (§13.1) | `mark_paid` | → `paid`, `first_paid_at` set. A zero-amount trial invoice does nothing |
@@ -2096,14 +2147,17 @@ ceilings in `security_rate_events` (they survive a restart):
    counted only when a code was actually issued, and the key is a SHA-256 of the lower-cased
    address.
 
-**Anonymous checkout idempotency key.** For the anonymous path (no `owner_account_id`),
-`POST /public/checkout-sessions` sends Stripe `Idempotency-Key: signup-checkout-{intent_id}-{digest}`,
-where `digest` is the first 32 hex characters of the SHA-256 of the sorted-key JSON of the
-request parameters. The same intent with the same request replays the ORIGINAL session (Stripe
-keeps keys ~24 h) instead of opening a parallel one; a changed setting changes the digest, so it
-never hits Stripe's "same key, different parameters" `400`. The side effect is that a Stripe
-**error** answered to that exact request is also replayed for ~24 h. The existing-account path
-keeps its own key and is unchanged.
+**Anonymous checkout: stored session first, then the idempotency key.** Both the anonymous and
+the existing-account path look the intent's stored `stripe_session_id` up before creating one:
+`open` → its URL is returned; `expired` → `checkout_attempt` + 1 and a new session; anything
+else → `409 checkout_payment_processing`. For the anonymous path (no `owner_account_id`) the
+creation sends `Idempotency-Key: signup-checkout-{intent_id}-{attempt}-{digest}`, where
+`digest` is the first 32 hex characters of the SHA-256 of the sorted-key JSON of the request
+parameters. It covers a crash between Stripe's answer and our commit: the same request replays
+the ORIGINAL session (Stripe keeps keys ~24 h) instead of opening a parallel one; a changed
+setting changes the digest, so it never hits Stripe's "same key, different parameters" `400`.
+The side effect is that a Stripe **error** answered to that exact request is also replayed for
+~24 h. The existing-account key is `signup-checkout-{intent_id}-{attempt}`.
 
 ---
 

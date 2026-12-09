@@ -75,6 +75,7 @@ def test_assignable_plan_ids_has_no_reserved_slots():
             catalog.PLAN_PRECHECK_BASIC,
             catalog.PLAN_PRECHECK_ADVANCED,
             catalog.PLAN_SECRETARIA_BASICO,
+            catalog.PLAN_SECRETARIA_ANUAL,
             catalog.PLAN_COMPLETE_CLINIC_COMBO,
         }
     )
@@ -146,19 +147,19 @@ def test_precheck_tier_ladder_is_ordered_and_excludes_the_combo():
     assert all(catalog.get_plan(pid).precheck for pid in catalog.PRECHECK_TIER_PLAN_IDS)
 
 
-def test_combo_carries_the_advanced_precheck_quota():
-    """The premium combo (precheck=True) must not leave PreCheck unenforced (limit 0) —
-    it carries the SAME quota as the standalone Advanced tier."""
+def test_combo_carries_the_basic_precheck_quota():
+    """The combo (precheck=True) must not leave PreCheck unenforced (limit 0) — since
+    TASK-115 (D6) it carries the SAME quota as the standalone Basic tier (was Advanced)."""
     from brain_api.config import get_settings
 
     settings = get_settings()
     combo = catalog.get_plan(catalog.PLAN_COMPLETE_CLINIC_COMBO)
     assert combo.base_limits[catalog.LIMIT_PRECHECK_CONSULTATIONS] == (
-        settings.PRECHECK_ADVANCED_CONSULTATIONS_PER_MONTH
+        settings.PRECHECK_BASIC_CONSULTATIONS_PER_MONTH
     )
     limits = catalog.compute_limits(catalog.PLAN_COMPLETE_CLINIC_COMBO)
     assert limits[catalog.LIMIT_PRECHECK_CONSULTATIONS] == (
-        settings.PRECHECK_ADVANCED_CONSULTATIONS_PER_MONTH
+        settings.PRECHECK_BASIC_CONSULTATIONS_PER_MONTH
     )
 
 

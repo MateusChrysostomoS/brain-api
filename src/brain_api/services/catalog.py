@@ -13,6 +13,7 @@ module's prices.
 """
 
 from dataclasses import dataclass, field
+from typing import Literal
 
 from brain_api.config import get_settings
 
@@ -91,6 +92,11 @@ LIMIT_ACTIVE_PROFESSIONALS = "active_professionals"
 #: `_METER_EVENT_SETTINGS` because there is no Stripe Meter for it — PreCheck never bills
 #: by usage, only a flat plan price plus one-off top-up packs.
 LIMIT_PRECHECK_CONSULTATIONS = "precheck_consultations"
+#: Monthly METERED count of appointments booked by the secretarIA (TASK-115: per-appointment
+#: billing). Metering-only, base 0 on every plan, same pattern as LIMIT_REMINDERS above: it
+#: exists purely so POST /internal/usage-events validates feature="booked_appointments" and
+#: services/usage.py's Stripe meter-event forward has a validated key.
+LIMIT_BOOKED_APPOINTMENTS = "booked_appointments"
 
 LIMIT_KEYS: frozenset[str] = frozenset(
     (
@@ -102,6 +108,7 @@ LIMIT_KEYS: frozenset[str] = frozenset(
         LIMIT_BILLABLE_PATIENTS,
         LIMIT_ACTIVE_PROFESSIONALS,
         LIMIT_PRECHECK_CONSULTATIONS,
+        LIMIT_BOOKED_APPOINTMENTS,
     )
 )
 
@@ -121,7 +128,18 @@ PLAN_PRECHECK_START = "precheck_start"
 PLAN_PRECHECK_BASIC = "precheck_basic"
 PLAN_PRECHECK_ADVANCED = "precheck_advanced"
 PLAN_SECRETARIA_BASICO = "secretaria_basico"
+#: Yearly secretarIA offer (TASK-115): same capabilities/limits as PLAN_SECRETARIA_BASICO,
+#: billed once a year (`PlanDef.interval == "year"`).
+PLAN_SECRETARIA_ANUAL = "secretaria_anual"
 PLAN_COMPLETE_CLINIC_COMBO = "complete_clinic_combo"
+
+#: The plans that enable secretarIA (the secretarIA slot of `compose_entitlement_state`),
+#: in display order: monthly, yearly, bundle with PreCheck.
+SECRETARIA_PLAN_IDS: tuple[str, ...] = (
+    PLAN_SECRETARIA_BASICO,
+    PLAN_SECRETARIA_ANUAL,
+    PLAN_COMPLETE_CLINIC_COMBO,
+)
 
 #: The PreCheck tier ladder, cheapest first. The ONE place that answers "which plans are
 #: PreCheck tiers a tenant may swap between" — `services/billing.py::
@@ -129,7 +147,7 @@ PLAN_COMPLETE_CLINIC_COMBO = "complete_clinic_combo"
 #: what makes it swappable, and the frontend's own ladder mirrors it
 #: (brain-frontend `_lib/pricing.ts`).
 #: Deliberately EXCLUDES PLAN_COMPLETE_CLINIC_COMBO: the combo is PreCheck-ENABLED
-#: (precheck=True, carrying the Advanced quota) but is not a PreCheck TIER — letting a
+#: (precheck=True, carrying the Basic quota) but is not a PreCheck TIER — letting a
 #: combo tenant "swap" into a PreCheck-only plan would silently drop their secretarIA.
 PRECHECK_TIER_PLAN_IDS: tuple[str, ...] = (
     PLAN_PRECHECK_START,
@@ -203,6 +221,8 @@ class PlanDef:
     available: bool = True
     discount_pct: int = 0
     stripe_price_id: str | None = None  # TODO(billing round): real Stripe price id
+    #: Billing cadence of the plan's subscription (TASK-115: monthly vs yearly offers).
+    interval: Literal["month", "year"] = "month"
 
 
 ADDONS: dict[str, AddonDef] = {
@@ -339,36 +359,47 @@ PLANS: dict[str, PlanDef] = {
         ),
         PlanDef(
             id=PLAN_SECRETARIA_BASICO,
-            name="secretarIA Básico",
+            name="secretarIA Mensal",
             precheck=False,
             secretaria=True,
             secretaria_tier=TIER_BASICO,
-            # Fully metered, NO flat/anchor price: three companion Stripe Meters bill
-            # active professionals, billable patients, and reminders sent outside the
-            # 24h window (billing.py's METERED_*_SUFFIX / STRIPE_PRICE_MAP companions).
-            # Replaces the old ferro/bronze_1/bronze_2 tier ladder (2026-07-22) — every
-            # secretarIA tenant is on this ONE plan; analytics_bi_advanced is an
-            # optional flat add-on layered on top, not a separate tier (the sinal/Pix
+            # Monthly offer. Historically fully metered with NO flat/anchor price (three
+            # companion Stripe Meters: active professionals, billable patients, reminders
+            # outside the 24h window); TASK-115 moves the commercial model to
+            # per-appointment metering (LIMIT_BOOKED_APPOINTMENTS) — see the Plan 2 spec.
+            # Replaces the old ferro/bronze_1/bronze_2 tier ladder (2026-07-22);
+            # analytics_bi_advanced is an optional
+            # flat add-on layered on top, not a separate tier (the sinal/Pix
             # deposit is core since 2026-10-28, no longer sold).
             base_limits={LIMIT_PROFESSIONALS: 1, LIMIT_UNITS: 1, LIMIT_MESSAGES: 400},
         ),
         PlanDef(
+            id=PLAN_SECRETARIA_ANUAL,
+            name="secretarIA Anual",
+            precheck=False,
+            secretaria=True,
+            secretaria_tier=TIER_BASICO,
+            # Same capabilities and limits as the monthly plan; only the billing cadence
+            # (yearly) and the Stripe prices differ (TASK-115).
+            base_limits={LIMIT_PROFESSIONALS: 1, LIMIT_UNITS: 1, LIMIT_MESSAGES: 400},
+            interval="year",
+        ),
+        PlanDef(
             id=PLAN_COMPLETE_CLINIC_COMBO,
-            name="Complete Clinic Combo",
+            name="PreCheck + secretarIA",
             precheck=True,
             secretaria=True,
             secretaria_tier=TIER_BASICO,
             included_addons=(ADDON_REACTIVATION_PACK, ADDON_VERIFIED_IDENTITY),
-            # The premium combo carries PreCheck's ADVANCED quota (not Basic) — it is the
-            # top-of-line bundle, and leaving this at the implicit 0 would mean an
-            # unenforced (unlimited) PreCheck side for the most expensive plan, which is
-            # backwards. LIMIT_PRECHECK_CONSULTATIONS is 0 (unenforced) on every OTHER
-            # plan below this that doesn't grant it explicitly.
+            # The bundle carries PreCheck's BASIC quota (TASK-115 decision D6; it used to
+            # be Advanced). Leaving this at the implicit 0 would mean an unenforced
+            # (unlimited) PreCheck side. LIMIT_PRECHECK_CONSULTATIONS is 0 (unenforced) on
+            # every OTHER plan that doesn't grant it explicitly.
             base_limits={
                 LIMIT_PROFESSIONALS: 1,
                 LIMIT_UNITS: 1,
                 LIMIT_MESSAGES: 400,
-                LIMIT_PRECHECK_CONSULTATIONS: _PRECHECK_ADVANCED_QUOTA,
+                LIMIT_PRECHECK_CONSULTATIONS: _PRECHECK_BASIC_QUOTA,
             },
             # ~15% off the sum of the parts; the actual discounted amount lives on the
             # Stripe price (billing round), this is display/derivation metadata only.
@@ -485,9 +516,10 @@ def compose_entitlement_state(
 ) -> dict:
     """The full entitlement state for a clinic described PER PRODUCT FAMILY.
 
-    `secretaria_plan` is a plan with `secretaria=True` (`secretaria_basico` or the combo) or
-    None; `precheck_plan` is a PreCheck TIER (`PRECHECK_TIER_PLAN_IDS`) or None. A plan in the
-    wrong slot raises `ValueError` (the combo is never a tier — see PRECHECK_TIER_PLAN_IDS).
+    `secretaria_plan` is a plan with `secretaria=True` (`secretaria_basico`, `secretaria_anual` or
+    the combo) or None; `precheck_plan` is a PreCheck TIER (`PRECHECK_TIER_PLAN_IDS`) or None.
+    A plan in the wrong slot raises `ValueError` (the combo is never a tier — see
+    PRECHECK_TIER_PLAN_IDS).
 
     Returned keys are the entitlement columns to write:
     - `plan`: the ANCHOR — the secretarIA plan when there is one, else the PreCheck tier, else

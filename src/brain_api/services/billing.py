@@ -1791,8 +1791,8 @@ def _manual_precheck_plan(ent: Entitlement) -> str:
     plan = catalog.precheck_plan_of(ent)
     if plan is not None and plan.id in catalog.PRECHECK_TIER_PLAN_IDS:
         return plan.id
-    if plan is not None:  # the combo carried PreCheck at the Advanced quota
-        return catalog.PLAN_PRECHECK_ADVANCED
+    if plan is not None:  # the combo carries PreCheck at the Basic quota (TASK-115 D6)
+        return catalog.PLAN_PRECHECK_BASIC
     return catalog.PLAN_PRECHECK_BASIC
 
 

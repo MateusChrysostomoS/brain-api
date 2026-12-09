@@ -53,11 +53,15 @@ _BACKOFF_CAP = timedelta(hours=6)
 #: From this attempt on, a failed send logs at ERROR (someone should look).
 _ERROR_AFTER_ATTEMPTS = 10
 
-#: Entitlement statuses of a subscription that is over (controller ruling, 2026-12-09).
-#: `canceled` is Stripe's canceled; Stripe's `incomplete_expired` is stored as `inactive`
-#: (billing._STATUS_MAP), together with `incomplete`/`paused` — none of them bills.
-#: `past_due`/`unpaid`/`trialing`/`active` still meter (the trial is rule 4 of `decide`).
-_DEAD_SUBSCRIPTION_STATUSES = frozenset({"canceled", "inactive"})
+#: Controller rulings (2026-12-09) on the entitlement status of a metered subscription:
+#: - `canceled` is over: terminal `Skip("subscription_dead")`.
+#: - `inactive` is Stripe's `incomplete`/`incomplete_expired`/`paused` (billing._STATUS_MAP)
+#:   and NOT terminal: `Wait("subscription_inactive")` keeps the row pending with backoff, so
+#:   a subscription that becomes active right after is still charged; if it dies instead, the
+#:   deletion clears `stripe_metered_prices` and the row then skips (`no_metered_price`).
+#: `past_due`/`unpaid`/`trialing`/`active` meter (the trial is a later rule of `decide`).
+_DEAD_SUBSCRIPTION_STATUS = "canceled"
+_WAITING_SUBSCRIPTION_STATUS = "inactive"
 
 #: Stripe error codes meaning "this identifier was already recorded" (the exact code is to be
 #: confirmed in the Plan 5 sandbox run; the message check below is the fallback).
@@ -111,8 +115,10 @@ def decide(
         return Skip("no_customer")
     if catalog.LIMIT_BOOKED_APPOINTMENTS not in (ent.stripe_metered_prices or []):
         return Skip("no_metered_price")
-    if ent.status in _DEAD_SUBSCRIPTION_STATUSES:
+    if ent.status == _DEAD_SUBSCRIPTION_STATUS:
         return Skip("subscription_dead")
+    if ent.status == _WAITING_SUBSCRIPTION_STATUS:
+        return Wait("subscription_inactive")
     now = _aware(now)
     occurred = _aware(ev.occurred_at) or _aware(ev.created_at) or now
     trial_start, trial_end = _aware(ent.trial_start), _aware(ent.trial_end)

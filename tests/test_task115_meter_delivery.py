@@ -193,20 +193,72 @@ async def test_skip_reasons(factory, meter_on, monkeypatch, setup, reason):
     assert stripe.requests == []
 
 
-@pytest.mark.parametrize("status", ["canceled", "inactive"])
-async def test_dead_subscription_not_metered_even_with_price_listed(
-    factory, meter_on, monkeypatch, status
+async def test_canceled_subscription_not_metered_even_with_price_listed(
+    factory, meter_on, monkeypatch
 ):
-    """Controller ruling: a dead subscription (`canceled`, or `incomplete_expired`, stored as
-    `inactive`) is never metered, even when `stripe_metered_prices` still lists the feature."""
+    """Controller ruling: a canceled subscription is never metered, even when
+    `stripe_metered_prices` still lists the feature."""
     stripe = FakeStripe(monkeypatch)
-    event_id = await _seed(factory, status=status)
+    event_id = await _seed(factory, status="canceled")
 
     assert await _deliver(factory, event_id) == "skipped"
 
     row = await _get(factory, event_id)
     assert row.stripe_skip_reason == "subscription_dead"
     assert stripe.requests == []
+
+
+async def test_inactive_subscription_waits_then_sends_when_active(factory, meter_on, monkeypatch):
+    """Controller ruling: `inactive` (Stripe incomplete / incomplete_expired / paused) is NOT
+    terminal — the row stays pending with backoff and is sent once the subscription is live."""
+    stripe = FakeStripe(monkeypatch)
+    event_id = await _seed(factory, status="inactive")
+
+    assert await _deliver(factory, event_id) == "pending"
+    row = await _get(factory, event_id)
+    assert row.stripe_status == "pending"
+    assert row.stripe_skip_reason is None
+    assert row.stripe_attempts == 1
+    assert _aware(row.stripe_next_attempt_at) == NOW + timedelta(minutes=1)
+    assert stripe.requests == []
+
+    async with factory() as s:
+        ent = await s.get(Entitlement, row.tenant_id)
+        ent.status = "active"
+        await s.commit()
+
+    assert await _deliver(factory, event_id, now=NOW + timedelta(minutes=2)) == "sent"
+    assert len(stripe.requests) == 1
+
+
+async def test_inactive_subscription_that_dies_is_skipped(factory, meter_on, monkeypatch):
+    """If the subscription expires instead, the deletion clears the metered prices and the
+    waiting row is then skipped."""
+    stripe = FakeStripe(monkeypatch)
+    event_id = await _seed(factory, status="inactive")
+    assert await _deliver(factory, event_id) == "pending"
+
+    async with factory() as s:
+        ent = await s.get(Entitlement, (await s.get(UsageEvent, event_id)).tenant_id)
+        ent.stripe_metered_prices = []
+        await s.commit()
+
+    assert await _deliver(factory, event_id, now=NOW + timedelta(minutes=2)) == "skipped"
+    assert (await _get(factory, event_id)).stripe_skip_reason == "no_metered_price"
+    assert stripe.requests == []
+
+
+def test_decide_inactive_is_wait_after_earlier_rules(meter_on):
+    ev, ent, tenant = _decide_objects(NOW - timedelta(hours=1))
+    ent.status = "inactive"
+    assert decide(ev, ent, tenant, NOW) == Wait("subscription_inactive")
+    ent.stripe_metered_prices = []
+    assert decide(ev, ent, tenant, NOW) == Skip("no_metered_price")
+    ent.stripe_metered_prices = [LIMIT_BOOKED_APPOINTMENTS]
+    ent.stripe_customer_id = None
+    assert decide(ev, ent, tenant, NOW) == Skip("no_customer")
+    tenant.is_test = True
+    assert decide(ev, ent, tenant, NOW) == Skip("test_tenant")
 
 
 @pytest.mark.parametrize("status", ["active", "trialing", "past_due"])

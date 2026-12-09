@@ -60,6 +60,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Any, NoReturn
+from urllib.parse import quote
 from uuid import UUID
 
 import httpx
@@ -487,6 +488,11 @@ LIVE_SUBSCRIPTION_STATUSES: frozenset[str] = frozenset({"active", "trialing", "p
 #: The 409 `detail` the guard emits. brain-frontend's PlanCheckoutCta matches on it.
 HAS_ACTIVE_SUBSCRIPTION = "has_active_subscription"
 
+#: `metadata[kind]` of the setup-mode Checkout Session an EXISTING tenant opens for a
+#: yearly plan (TASK-115); `apply_stripe_event` routes its completion to
+#: `_apply_tenant_setup_checkout`.
+EXISTING_TENANT_SETUP = "existing_tenant_setup"
+
 
 def checkout_block_reason(ent: Entitlement | None) -> str | None:
     """Why a NEW subscription checkout must not be opened for this tenant, or None.
@@ -506,6 +512,21 @@ def checkout_block_reason(ent: Entitlement | None) -> str | None:
     if ent.stripe_subscription_id and ent.status in LIVE_SUBSCRIPTION_STATUSES:
         return HAS_ACTIVE_SUBSCRIPTION
     return None
+
+
+def needs_server_side_subscription(selection: CheckoutSelection) -> bool:
+    """True when the plan is not billed monthly (`PlanDef.interval != "month"`, i.e. the
+    yearly plan — TASK-115). Its flat price and its monthly metered price have different
+    intervals, which a subscription-mode Checkout Session cannot combine, so
+    `create_checkout_session` opens a SETUP-mode session and the webhook creates the
+    subscription in flexible billing mode (`_apply_tenant_setup_checkout`)."""
+    plan = catalog.get_plan(selection.plan_id)
+    return plan is not None and plan.interval != "month"
+
+
+def _selection_catalog_ids(selection: CheckoutSelection) -> str:
+    """`metadata[catalog_ids]` of a setup-mode checkout: the plan, then its add-ons."""
+    return ",".join((selection.plan_id, *selection.addon_ids))
 
 
 def _selection_price_items(selection: CheckoutSelection) -> list[tuple[str, str | None]]:
@@ -1298,7 +1319,12 @@ async def create_checkout_session(
     selection: CheckoutSelection,
     return_to: str | None = None,
 ) -> str:
-    """Create a subscription-mode Checkout Session for the tenant; return its URL.
+    """Create a Checkout Session for the tenant; return its URL.
+
+    Monthly plans: `mode=subscription`. A yearly plan (`needs_server_side_subscription`):
+    `mode=setup` with `metadata[kind]=existing_tenant_setup` + `metadata[catalog_ids]`; the
+    webhook creates the subscription (`_apply_tenant_setup_checkout`). Same guard, rate
+    limit and idempotency key on both.
 
     `tenant_id` rides in `metadata` AND `subscription_data.metadata` so every later
     subscription webhook can resolve the tenant without trusting anything client-side.
@@ -1349,20 +1375,45 @@ async def create_checkout_session(
         carries_precheck=bool(plan is not None and plan.precheck),
     )
 
-    data: dict[str, str] = {
-        "mode": "subscription",
-        "success_url": success_url,
-        "cancel_url": settings.STRIPE_CHECKOUT_CANCEL_URL,
-        "client_reference_id": str(tenant_id),
-        "metadata[kind]": "existing_tenant",
-        "metadata[tenant_id]": str(tenant_id),
-        "subscription_data[metadata][tenant_id]": str(tenant_id),
-        # Flexible billing mode (TASK-115) — the Checkout-nested form of FLEXIBLE_BILLING_MODE.
-        "subscription_data[billing_mode][type]": "flexible",
-    }
-    _append_checkout_line_items(data, selection)
-    if ent is not None and ent.stripe_customer_id:
-        data["customer"] = ent.stripe_customer_id
+    server_side = needs_server_side_subscription(selection)
+    if server_side:
+        # Yearly plan (TASK-115): card capture only. No line items / subscription_data
+        # (Stripe rejects both in setup mode); the webhook re-derives the purchase from
+        # `metadata[catalog_ids]` through `validate_selection` and creates the subscription
+        # (`_apply_tenant_setup_checkout`).
+        data: dict[str, str] = {
+            "mode": "setup",
+            # Setup mode has no price to infer a currency from; Stripe requires one.
+            "currency": settings.STRIPE_SETUP_CURRENCY,
+            "success_url": success_url,
+            "cancel_url": settings.STRIPE_CHECKOUT_CANCEL_URL,
+            "client_reference_id": str(tenant_id),
+            "metadata[kind]": EXISTING_TENANT_SETUP,
+            "metadata[tenant_id]": str(tenant_id),
+            "metadata[catalog_ids]": _selection_catalog_ids(selection),
+        }
+        if ent is not None and ent.stripe_customer_id:
+            data["customer"] = ent.stripe_customer_id
+        else:
+            # A setup-mode session does not create a Customer on its own (see
+            # services.signup.create_checkout_session_for_intent).
+            data["customer_creation"] = "always"
+    else:
+        data = {
+            "mode": "subscription",
+            "success_url": success_url,
+            "cancel_url": settings.STRIPE_CHECKOUT_CANCEL_URL,
+            "client_reference_id": str(tenant_id),
+            "metadata[kind]": "existing_tenant",
+            "metadata[tenant_id]": str(tenant_id),
+            "subscription_data[metadata][tenant_id]": str(tenant_id),
+            # Flexible billing mode (TASK-115) — the Checkout-nested form of
+            # FLEXIBLE_BILLING_MODE.
+            "subscription_data[billing_mode][type]": "flexible",
+        }
+        _append_checkout_line_items(data, selection)
+        if ent is not None and ent.stripe_customer_id:
+            data["customer"] = ent.stripe_customer_id
     if ent is None:
         # Older clinics without an entitlement still have access to paid checkout.
         insert = (
@@ -1411,6 +1462,7 @@ async def create_checkout_session(
         tenant_id=str(tenant_id),
         plan=selection.plan_id,
         addons=list(selection.addon_ids),
+        mode=data["mode"],
     )
     return payload["url"]
 
@@ -2504,6 +2556,168 @@ def _is_stale_subscription_event(ent: Entitlement, sub_id: str | None, *, delete
     return ent.status in LIVE_SUBSCRIPTION_STATUSES
 
 
+async def _apply_tenant_setup_checkout(
+    session: AsyncSession, ent: Entitlement, obj: dict[str, Any]
+) -> bool:
+    """`checkout.session.completed` for an EXISTING tenant's setup-mode checkout (yearly plan,
+    `metadata.kind == "existing_tenant_setup"`, TASK-115): create — or, on a redelivery,
+    reuse — the subscription the saved card pays for, and apply it to `ent`.
+
+    Runs under the entitlement row lock `apply_stripe_event` already holds. Returns True when
+    a subscription was created or reused and applied (the caller then fires the provisioning
+    bridges post-commit); False when the event is acked with nothing applied.
+
+    - WHAT was bought is re-derived from `metadata.catalog_ids` through `validate_selection`
+      (allow-list; no amount or price id is ever read from the event). 422/503 → ERROR
+      `tenant_setup_checkout_failed` and ack: nothing is created or charged.
+    - Reuse first: a subscription of this customer whose `metadata.checkout_session_id` is
+      this session was already created by an earlier delivery (crash before commit, or a
+      redelivery after the 24 h idempotency window) — never POST a second one.
+    - Otherwise the one-subscription guard (`checkout_block_reason`) still applies: a live
+      subscription linked meanwhile → ERROR `tenant_setup_checkout_blocked` and ack (the card
+      stays saved, nothing is charged).
+    - The SetupIntent's `payment_method` is required: missing → 502 propagates so Stripe
+      redelivers (same as the cold signup). No trial (parity with the monthly
+      subscription-mode checkout, which has none).
+    Every Stripe call happens before any local write; an exception rolls everything back.
+    """
+    tenant_id = str(ent.tenant_id)
+    session_id = str(obj.get("id") or "")
+    raw_ids = str((obj.get("metadata") or {}).get("catalog_ids") or "")
+    catalog_ids = [cid.strip() for cid in raw_ids.split(",")]
+    try:
+        if not catalog_ids[0] or any(not cid for cid in catalog_ids):
+            raise HTTPException(422, "catalog_ids_missing")
+        selection = validate_selection(catalog_ids[0], catalog_ids[1:])
+    except HTTPException as exc:
+        logger.error(
+            "tenant_setup_checkout_failed",
+            tenant_id=tenant_id,
+            session_id=session_id,
+            reason=str(exc.detail),
+        )
+        return False
+
+    customer = str(obj["customer"]) if obj.get("customer") else None
+    if not session_id or customer is None:
+        logger.error(
+            "tenant_setup_checkout_failed",
+            tenant_id=tenant_id,
+            session_id=session_id,
+            reason="session_or_customer_missing",
+        )
+        return False
+
+    listed = await _stripe_get(
+        f"/v1/subscriptions?customer={quote(customer, safe='')}&status=all&limit=20"
+    )
+    payload = next(
+        (
+            sub
+            for sub in (listed.get("data") or [])
+            if isinstance(sub, dict)
+            and (sub.get("metadata") or {}).get("checkout_session_id") == session_id
+        ),
+        None,
+    )
+    if payload is not None:
+        logger.info(
+            "tenant_setup_checkout_reused",
+            tenant_id=tenant_id,
+            session_id=session_id,
+            subscription_id=str(payload.get("id")),
+        )
+    else:
+        block = checkout_block_reason(ent)
+        if block is not None:
+            if not ent.stripe_customer_id:
+                ent.stripe_customer_id = customer
+            logger.error(
+                "tenant_setup_checkout_blocked",
+                tenant_id=tenant_id,
+                session_id=session_id,
+                reason=block,
+            )
+            return False
+        setup_intent_id = obj.get("setup_intent")
+        if not setup_intent_id:
+            logger.error(
+                "tenant_setup_checkout_failed",
+                tenant_id=tenant_id,
+                session_id=session_id,
+                reason="setup_intent_missing",
+            )
+            return False
+        setup_intent = await _stripe_get(
+            f"/v1/setup_intents/{quote(str(setup_intent_id), safe='')}"
+        )
+        method = setup_intent.get("payment_method")
+        payment_method = method.get("id") if isinstance(method, dict) else method
+        if not payment_method:
+            # Same as the cold signup: most likely a SetupIntent still settling. Propagate
+            # (no ack) so Stripe redelivers; never create a subscription with no card.
+            logger.error(
+                "tenant_setup_checkout_without_payment_method",
+                tenant_id=tenant_id,
+                session_id=session_id,
+            )
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "setup_intent_without_payment_method")
+        data: dict[str, str] = {
+            "customer": customer,
+            "default_payment_method": str(payment_method),
+            "proration_behavior": "none",
+            # `_entitlement_for_event` resolves every later subscription event by this.
+            "metadata[tenant_id]": tenant_id,
+            # The reuse key above: finds this subscription again on any redelivery.
+            "metadata[checkout_session_id]": session_id,
+            **FLEXIBLE_BILLING_MODE,
+        }
+        _append_subscription_items(data, selection)
+        payload = await _stripe_post(
+            "/v1/subscriptions", data, idempotency_key=f"tenant-sub-{session_id}"
+        )
+        logger.info(
+            "tenant_setup_subscription_created",
+            tenant_id=tenant_id,
+            session_id=session_id,
+            subscription_id=str(payload.get("id")),
+            subscription_status=payload.get("status"),
+        )
+
+    sub_id = str(payload.get("id") or "")
+    if not sub_id:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "subscription_without_id")
+    last_event = await session.get(StripeSubscriptionEventOrder, sub_id)
+    if (last_event is not None and last_event.deleted) or _is_stale_subscription_event(
+        ent, sub_id, deleted=False
+    ):
+        # Already deleted (its own webhook owns the row) or another live subscription is
+        # the tenant's current one: never let this one rewrite it.
+        logger.warning(
+            "stripe_event_stale_subscription",
+            event_type="checkout.session.completed",
+            tenant_id=tenant_id,
+            subscription_id=sub_id,
+        )
+        return False
+
+    restart_window = _reset_markers_if_subscription_changed(ent, sub_id)
+    # Reads the OLD `stripe_subscription_id`, so it runs before the id is overwritten.
+    applied = apply_subscription_state(ent, payload)
+    ent.stripe_customer_id = customer
+    ent.stripe_subscription_id = sub_id
+    if restart_window or applied.secretaria_newly_paid:
+        await _restart_test_window(session, ent.tenant_id)
+    logger.info(
+        "tenant_setup_checkout_applied",
+        tenant_id=tenant_id,
+        session_id=session_id,
+        subscription_id=sub_id,
+        plan=selection.plan_id,
+    )
+    return True
+
+
 async def apply_stripe_event(
     session: AsyncSession,
     event_id: str,
@@ -2519,7 +2733,9 @@ async def apply_stripe_event(
     - checkout.session.completed        -> link stripe_customer_id / subscription_id
       (or, for a cold-signup checkout — `metadata.kind == "signup_intent"` — CREATE the
       subscription the `mode=setup` session's saved card implies and then ACTIVATE the
-      already-registered tenant's inert entitlement, via `_apply_signup_intent_checkout`)
+      already-registered tenant's inert entitlement, via `_apply_signup_intent_checkout`;
+      for an existing tenant's yearly checkout — `metadata.kind == "existing_tenant_setup"` —
+      create or reuse the subscription under the row lock, via `_apply_tenant_setup_checkout`)
     - customer.subscription.created/updated -> per-family recompute through
       apply_subscription_state,
       merged with manual products; events for another live subscription are ignored
@@ -2534,7 +2750,7 @@ async def apply_stripe_event(
     """
     if (
         event_type == "checkout.session.completed"
-        and (obj.get("metadata") or {}).get("kind") == "signup_intent"
+        and (obj.get("metadata") or {}).get("kind") in ("signup_intent", EXISTING_TENANT_SETUP)
         and session.bind.dialect.name == "postgresql"
     ):
         # Serialize the same delivery BEFORE autoflush inserts its dedup marker.
@@ -2602,6 +2818,10 @@ async def apply_stripe_event(
     # TASK-093: the payment state BEFORE this event — the gestores are mailed once per
     # CHANGE into overdue/canceled, never per (re)delivery (see the end of this function).
     payment_before = payment_state_for(ent.status, ent.secretaria_enabled)
+    provision_after_commit = event_type in (
+        "customer.subscription.created",
+        "customer.subscription.updated",
+    )
 
     if event_type == "checkout.session.completed":
         metadata = obj.get("metadata") or {}
@@ -2611,6 +2831,11 @@ async def apply_stripe_event(
             # `stripe_customer_id`, so the generic link-ids fallback below does not apply
             # to it at all — handled BEFORE that fallback, not after.
             await _apply_precheck_topup_checkout(session, ent, obj, metadata)
+        elif metadata.get("kind") == EXISTING_TENANT_SETUP:
+            # Yearly plan from an existing account (TASK-115): a setup-mode session with no
+            # `subscription`; the subscription is created here, under this row lock, BEFORE
+            # (never through) the generic link-ids fallback below.
+            provision_after_commit = await _apply_tenant_setup_checkout(session, ent, obj)
         else:
             if obj.get("customer"):
                 ent.stripe_customer_id = str(obj["customer"])
@@ -2779,10 +3004,11 @@ async def apply_stripe_event(
     if payment_after != payment_before and payment_after in ("overdue", "canceled"):
         await _notify_payment_problem(session, tenant_id, payment_after)
 
-    if event_type in ("customer.subscription.created", "customer.subscription.updated"):
+    if provision_after_commit:
         # Uma troca de plano pode LIGAR um produto que o signup não tinha (só-PreCheck ->
         # plano com secretarIA). Mesmas pontes do checkout acima; no-op quando já
         # carimbado ou desligado, nunca levanta — um webhook não pode cair por isso.
+        # Também após a assinatura anual criada aqui (`existing_tenant_setup`, TASK-115).
         from brain_api.services import onboarding_sync
 
         await onboarding_sync.ensure_products_provisioned(session, ent.tenant_id)

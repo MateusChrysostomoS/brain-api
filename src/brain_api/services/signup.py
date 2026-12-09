@@ -560,10 +560,15 @@ async def provision_tenant_from_intent(
     # `customer.subscription.*` handler applies. No payload ⇒ the legacy "active".
     if subscription_payload is not None:
         ent.status = billing._STATUS_MAP.get(str(subscription_payload.get("status")), "inactive")
-        # Both Stripe shapes (basil moves the period onto the items — TASK-115).
-        period_start, period_end = billing.subscription_period(subscription_payload)
-        ent.period_start = billing._period_dt(period_start)
-        ent.period_end = billing._period_dt(period_end)
+        # Period (both Stripe shapes), trial and metered prices through the SAME writer
+        # `apply_subscription_state` uses (TASK-115): until the subscription webhook lands,
+        # this creation response is the only state the row has, and the usage delivery
+        # treats a missing metered price as "not billed".
+        billing._apply_period_trial_and_meters(
+            ent,
+            subscription_payload,
+            deleted=bool(last_event is not None and last_event.deleted),
+        )
     else:
         ent.status = "active"
     active = ent.status in ACTIVE_STATUSES

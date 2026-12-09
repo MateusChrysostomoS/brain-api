@@ -335,21 +335,23 @@ async def create_checkout_session_for_intent(
         ent = await session.get(Entitlement, intent.tenant_id)
         if reason := billing.checkout_block_reason(ent):
             raise HTTPException(409, reason)
-        if intent.stripe_session_id:
-            previous = await billing._stripe_get(
-                f"/v1/checkout/sessions/{intent.stripe_session_id}"
-            )
-            if previous.get("status") == "open" and not retry_failed:
-                return previous.get("url") or intent.checkout_url
-            if previous.get("status") != "expired" and not (
-                retry_failed and previous.get("status") == "complete"
-            ):
-                raise HTTPException(409, "checkout_payment_processing")
-            intent.checkout_attempt += 1
         base = settings.FRONTEND_BASE_URL.strip().rstrip("/")
         resume = f"{base}/criar-clinica?operacao={intent.operation_id}"
         success_url = f"{resume}&pagamento=recebido"
         cancel_url = f"{resume}&pagamento=cancelado"
+    if intent.stripe_session_id:
+        # Both branches: an earlier session is looked up before a new one is created, so a
+        # double click or a page reload never opens a parallel Checkout Session.
+        previous = await billing._stripe_get(
+            f"/v1/checkout/sessions/{intent.stripe_session_id}"
+        )
+        if previous.get("status") == "open" and not retry_failed:
+            return previous.get("url") or intent.checkout_url
+        if previous.get("status") != "expired" and not (
+            retry_failed and previous.get("status") == "complete"
+        ):
+            raise HTTPException(409, "checkout_payment_processing")
+        intent.checkout_attempt += 1
     data: dict[str, str] = {
         "mode": "setup",
         # Required in setup mode and ONLY there: with no line items there is no price for
@@ -380,23 +382,21 @@ async def create_checkout_session_for_intent(
     billing._apply_setup_custom_text(data, selection)
 
     if owner_account_id is None:
-        # Same intent + same request -> same key: Stripe replays the original session
-        # (~24 h) instead of opening a parallel one. The digest changes with the request, so
-        # a changed setting never hits Stripe's "same key, different parameters" 400.
+        # Same intent + same attempt + same request -> same key: Stripe replays the original
+        # session (~24 h) instead of opening a parallel one. The digest changes with the
+        # request, so a changed setting never hits Stripe's "same key, different
+        # parameters" 400; the attempt moves only after Stripe reports the session expired.
         digest = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:32]
-        payload = await billing._stripe_post(
-            "/v1/checkout/sessions", data,
-            idempotency_key=f"signup-checkout-{intent.id}-{digest}",
-        )
+        idempotency_key = f"signup-checkout-{intent.id}-{intent.checkout_attempt}-{digest}"
     else:
-        payload = await billing._stripe_post(
-            "/v1/checkout/sessions", data,
-            idempotency_key=f"signup-checkout-{intent.id}-{intent.checkout_attempt}",
-        )
-        intent.checkout_url = payload["url"]
-        if retry_failed:
-            intent.status = "pending_payment"
-            intent.failure_reason = None
+        idempotency_key = f"signup-checkout-{intent.id}-{intent.checkout_attempt}"
+    payload = await billing._stripe_post(
+        "/v1/checkout/sessions", data, idempotency_key=idempotency_key
+    )
+    intent.checkout_url = payload["url"]
+    if owner_account_id is not None and retry_failed:
+        intent.status = "pending_payment"
+        intent.failure_reason = None
     intent.stripe_session_id = payload["id"]
     tenant_id, catalog_ids = intent.tenant_id, list(intent.catalog_ids)
     await session.commit()

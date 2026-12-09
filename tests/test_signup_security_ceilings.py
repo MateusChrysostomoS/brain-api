@@ -14,7 +14,7 @@ from brain_api.config import get_settings
 from brain_api.core.database import get_session
 from brain_api.main import app
 from brain_api.models import SecurityRateEvent
-from brain_api.services import signup_verification
+from brain_api.services import billing as billing_service, signup_verification
 from tests.test_signup import _install_setup_mode_stripe_fakes, _register
 
 _TEST_CLIENT_IP = "127.0.0.1"  # what httpx's ASGITransport reports as the peer
@@ -112,19 +112,29 @@ async def test_honeypot_spends_ip_budget_and_sends_nothing(client, monkeypatch, 
 async def test_anonymous_checkout_uses_a_stable_idempotency_key(client, monkeypatch):
     intent_id = await _register(client, email="idem@example.com", catalog_ids=["secretaria_basico"])
     calls = _install_setup_mode_stripe_fakes(monkeypatch)
+    # Task 6: an existing session is now looked up first; this fake reports its state.
+    session_status = {"value": "open"}
+
+    async def fake_get(path: str) -> dict:
+        assert path == "/v1/checkout/sessions/cs_setup", path
+        return {"status": session_status["value"], "url": "https://checkout.stripe.test/cs_setup"}
+
+    monkeypatch.setattr(billing_service, "_stripe_get", fake_get)
 
     first = await client.post("/public/checkout-sessions", json={"intent_id": intent_id})
     second = await client.post("/public/checkout-sessions", json={"intent_id": intent_id})
     assert first.status_code == second.status_code == 200, second.text
+    # The repeat reuses the open session: no second POST reaches Stripe.
+    assert len([c for c in calls if c["path"] == "/v1/checkout/sessions"]) == 1
 
-    # A changed request must not reuse the key: Stripe answers 400 to that.
+    # A changed request on a fresh attempt must not reuse the key: Stripe answers 400 to that.
     monkeypatch.setattr(get_settings(), "FRONTEND_BASE_URL", "https://other.example.test")
+    session_status["value"] = "expired"
     third = await client.post("/public/checkout-sessions", json={"intent_id": intent_id})
     assert third.status_code == 200, third.text
 
     keys = [c["idempotency_key"] for c in calls if c["path"] == "/v1/checkout/sessions"]
-    assert len(keys) == 3
-    assert keys[0] == keys[1]
-    assert keys[0].startswith(f"signup-checkout-{intent_id}-")
-    assert keys[2].startswith(f"signup-checkout-{intent_id}-")
-    assert keys[2] != keys[0]
+    assert len(keys) == 2
+    assert keys[0].startswith(f"signup-checkout-{intent_id}-0-")
+    assert keys[1].startswith(f"signup-checkout-{intent_id}-1-")
+    assert keys[0].rsplit("-", 1)[1] != keys[1].rsplit("-", 1)[1]  # digests differ

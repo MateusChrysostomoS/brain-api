@@ -759,6 +759,32 @@ the only thing that authorizes minting a PreCheck token for a brain login (§10)
 | `onboarding_token_expires_at` / `onboarding_token_used_at` | DateTime(tz) | nullable |
 | `created_at` / `updated_at` | DateTime(tz) | server_default now() (`updated_at` also onupdate now()) |
 
+### 6.6a `inbound_leads` (who proved an e-mail in the public signup, and how far they got — §15.3; migration `0045`)
+One row per person. Contact data typed into the signup form: it is shown to the admin (§11.5) and
+never written to a log line.
+| column | type | notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `email` | String(320) | not null, **UNIQUE**; trimmed + lower-cased (`inbound_leads.normalize_email`). A second verification of the same address updates the row, it never adds one |
+| `name` | String(255) | not null; as typed at registration |
+| `clinic_name` | String(255) | not null |
+| `phone` | String(32) | not null; the WhatsApp number typed at registration (`signup_intents.whatsapp_phone`) |
+| `catalog_ids` | JSON | not null, server_default `'[]'`; the selection at the last accepted write (registration, then `checkout_started`) |
+| `tenant_id` | UUID FK → `tenants.id` `ON DELETE SET NULL` | nullable, indexed; set at verification. The row OUTLIVES the clinic: deleting a clinic detaches it (`services/admin.py::delete_tenant` also nulls it explicitly, because SQLite does not enforce FKs) |
+| `stage` | String(20) | not null, server_default `'verified'`; `verified` \| `checkout_started` \| `subscribed` \| `paid` \| `lost` (rules in §15.3) |
+| `created_at` | DateTime(tz) | server_default now() |
+| `last_activity_at` | DateTime(tz) | server_default now(); touched by every accepted stage write, including a repeated checkout click. Drives `abandoned` (§11.5) |
+| `subscribed_at` | DateTime(tz) | nullable; first time the lead reached `subscribed` or `paid` |
+| `first_paid_at` | DateTime(tz) | nullable; first `invoice.paid` with `amount_paid > 0`. A lead with this set can never become `lost` |
+| `consent_at` | DateTime(tz) | nullable; **null until the buyer accepts the privacy text after subscribing** (`POST /billing/privacy-acceptance`); the first acceptance is kept |
+| `consent_version` | String(32) | nullable; the privacy-text date (`YYYY-MM-DD`) sent with that acceptance |
+| `contact_status` | String(20) | not null, server_default `'new'`; `new` \| `contacted` \| `converted` \| `dismissed` — what the team did, independent of `stage` (only `PATCH /admin/inbound-leads/{id}` writes it) |
+
+Indexes: unique on `email`, `ix_inbound_leads_tenant_id`, `ix_inbound_leads_stage_activity (stage, last_activity_at)`.
+Migration **`0045_inbound_leads`** (revises `0044_account_terms_pending`) is additive: a new table
+only, a code rollback is safe, and it must run BEFORE the brain-api that writes leads. Single
+writer module: `services/inbound_leads.py` (§15.3 lists its four call sites).
+
 Migration **`0001`** creates `tenants`/`users`/`entitlements`/`demo_requests`; migration
 **`0002`** adds `precheck_account_links`; migration **`0003`** adds `refresh_tokens` +
 `processed_stripe_events`; migration **`0004`** adds `privacy_requests`; migration
@@ -805,6 +831,8 @@ Migration **`0001`** creates `tenants`/`users`/`entitlements`/`demo_requests`; m
 | `STRIPE_CHECKOUT_SUCCESS_URL` / `STRIPE_CHECKOUT_CANCEL_URL` / `STRIPE_PORTAL_RETURN_URL` | localhost portal | browser return URLs for Checkout / Billing Portal |
 | `STRIPE_API_BASE` / `STRIPE_TIMEOUT_SECONDS` | `https://api.stripe.com` / `15` | Stripe HTTP client (async httpx; the SDK is used only for webhook signature verification) |
 | `SIGNUP_RATE_LIMIT_PER_MIN` | `10` | per-IP budget shared by all three `/public/*` cold-signup routes (§15.1; `core/ratelimit.py`, in-process, fail-open) |
+| `SIGNUP_CODE_IP_MAX_PER_HOUR` / `SIGNUP_CODE_IP_MAX_PER_DAY` | `20` / `60` | persisted per-client-IP ceiling on `POST /public/signup-email-code` (§15.1): over it the route answers `429`. Stored in `security_rate_events` (scope `signup_code_ip`, key hashed), so a restart gives no fresh budget. `<= 0` disables that window. **Only meaningful if `TRUSTED_PROXY_CIDRS` is set to the real ingress networks** (`docs/CHECKPOINT_TASK098_tetos_seguranca.md`); with the code default (empty) the client IP is the proxy's address and every signup shares this one bucket |
+| `SIGNUP_CODE_EMAIL_MAX_PER_HOUR` / `SIGNUP_CODE_EMAIL_MAX_PER_DAY` | `5` / `10` | persisted per-e-mail ceiling on the same route (scope `signup_code_email`, key = SHA-256 of the lower-cased address). **Silent**: over it the route still answers the same `202` and sends no mail. `<= 0` disables that window |
 | `ONBOARDING_TOKEN_EXPIRE_MINUTES` | `15` | lifetime of the one-time token `GET /public/onboarding-status` mints (§15.2) |
 | `STRIPE_SIGNUP_CHECKOUT_SUCCESS_URL` / `STRIPE_SIGNUP_CHECKOUT_CANCEL_URL` | `""` (falls back to `STRIPE_CHECKOUT_SUCCESS_URL`/`_CANCEL_URL`) | cold-signup Checkout Sessions land on a **public** onboarding page (the buyer has no session yet); the success URL should carry Stripe's `{CHECKOUT_SESSION_ID}` template so the page can poll `GET /public/onboarding-status` (§15.1) |
 | `STRIPE_SETUP_CURRENCY` | `brl` | currency for the cold-signup **`mode=setup`** Checkout Session (§15.1). Required by Stripe there and there only — a setup session carries no line items, so it cannot infer a currency off a price the way subscription mode does, and the request is rejected outright without it. Also drives which payment methods the hosted page offers |
@@ -990,6 +1018,9 @@ whitelisted `*Out` schemas (never `password_hash` / `*_encrypted`). List endpoin
 | `POST` | `/admin/users` | `201` create in any tenant/role. Body `{email, name, password, role, tenant_id?, is_manager?, is_owner?}` — `role: "admin"\|"doctor"\|"manager"\|"secretary"`; `is_manager`/`is_owner` (role-taxonomy round) default `false`, explicit opt-in (the admin UI does not send `is_owner` today, so an admin-created user always reads as a non-owner unless a caller sets it by hand); for role `manager` the service forces `is_manager=true` regardless of the payload — nothing is forced for `secretary` (a receptionist is neither owner nor manager unless a caller says so). **Password policy: 8–72 chars, at least one letter and one digit** (bcrypt's 72-byte ceiling; `422` otherwise). `admin` ⇒ `tenant_id` must be null AND `is_manager`/`is_owner` must be false; tenant roles ⇒ `tenant_id` required+existing. `409` dup email, `404` unknown tenant, `422` bad combo / policy violation |
 | `GET` | `/admin/demo_requests` | `Page` of brain's own demo leads, newest first |
 | `PATCH` | `/admin/demo_requests/{id}` | set `status ∈ {contacted, converted, dismissed}`; `404` unknown, `422` other value. (Portal actions "Marcar como contatado" / "Converter em tenant" / "Descartar") |
+| `GET` | `/admin/inbound-leads` | **(TASK-115)** `Page` of `AdminInboundLeadOut` (§11.5), most recent `last_activity_at` first. Query `stage ∈ {verified, checkout_started, subscribed, paid, lost}` (anything else `422`), `abandoned` (bool), `skip>=0`, `1<=limit<=100` |
+| `PATCH` | `/admin/inbound-leads/{lead_id}` | **(TASK-115)** body `{contact_status ∈ {new, contacted, converted, dismissed}}`, `extra=forbid` (the funnel `stage` is never editable by hand); returns the updated `AdminInboundLeadOut`; `404 inbound_lead_not_found`, `422` other value or field |
+| `DELETE` | `/admin/inbound-leads/{lead_id}` | **(TASK-115)** `204`, IRREVERSIBLE; removes only the lead row (§11.5); `404 inbound_lead_not_found` |
 | `GET` | `/admin/anamneses` | **proxy** → PreCheck `GET /api/v1/admin/anamneses` (§11.1), cross-tenant. Query `skip>=0`, `1<=limit<=100`. Unconfigured `PRECHECK_BASE_URL` ⇒ empty page `{items:[], total:0, skip, limit, "stub":true}` |
 | `GET` | `/admin/anamneses/{id}` | **proxy** → PreCheck `GET /api/v1/admin/anamneses/{id}` (§11.1); returns PreCheck's payload verbatim. **No fallback**: unconfigured `PRECHECK_BASE_URL` ⇒ `503 precheck_not_configured` |
 | `GET` | `/admin/metrics` | **proxy** → PreCheck `GET /api/v1/admin/metrics` (§11.1). Query `days` (default 30, `1<=days<=3650`), `all` (bool, default false). Unconfigured `PRECHECK_BASE_URL` ⇒ stub `{"stub": true}` (not a `Page` — this endpoint isn't a list) |
@@ -1098,6 +1129,65 @@ médico" button calls this, **stashes** the admin session, swaps the minted doct
 doctor portal shows a banner whose "Voltar ao admin" **restores** the stashed admin session.
 Because the minted token is an ordinary doctor token, the existing doctor guards + `/doctor/*`
 calls + the PreCheck SSO all work unchanged. (Logging out clears the marker + stash.)
+
+### 11.5 Inbound signup leads (TASK-115) — `/admin/inbound-leads`
+
+The people who proved an e-mail in the public signup (§15), and how far they got. Same
+router-level `require_role("admin")` gate and `Page` envelope as the rest of §11. This is the
+data behind brain-frontend `/admin/inbound`; the older `demo_requests` routes above stay as they
+are. The table and the stage rules are §6.6a and §15.3; the writer is `services/inbound_leads.py`.
+
+`GET /admin/inbound-leads?stage=verified&abandoned=true&skip=0&limit=50` → `200`:
+
+```json
+{
+  "items": [
+    {
+      "id": "5b0c8a52-6a64-4f8e-9d1e-2f4f3f7a9c10",
+      "email": "ana@example.com",
+      "name": "Ana Souza",
+      "clinic_name": "Clínica Souza",
+      "phone": "+5511999990000",
+      "catalog_ids": ["secretaria_basico"],
+      "tenant_id": "0f6a1d1e-3c0b-4a52-8d63-7b7a9f2e1c44",
+      "stage": "verified",
+      "created_at": "2026-12-07T13:02:11.512345Z",
+      "last_activity_at": "2026-12-07T13:02:11.512345Z",
+      "subscribed_at": null,
+      "first_paid_at": null,
+      "consent_at": null,
+      "consent_version": null,
+      "contact_status": "new",
+      "abandoned": true
+    }
+  ],
+  "total": 1,
+  "skip": 0,
+  "limit": 50
+}
+```
+
+- `abandoned` is DERIVED, never stored: `stage ∈ {verified, checkout_started}` AND
+  `last_activity_at` is 24 h or more in the past. The `abandoned` query filter is that same
+  predicate in SQL (`true` = only those, `false` = everything else). It **ignores `contact_status`**:
+  a lead the team already contacted or dismissed is still `abandoned: true`, so a client that wants
+  "abandoned and not yet handled" must also filter on `contact_status` itself.
+- `tenant_id` is `null` once the clinic was deleted. `consent_at`/`consent_version` are `null`
+  until the buyer accepts the privacy text after subscribing (§15.3).
+- Every field of the item is listed above; the schema is a whitelist (`AdminInboundLeadOut`).
+
+`PATCH /admin/inbound-leads/{lead_id}` with `{"contact_status": "contacted"}` → `200` with the
+same item shape (only `contact_status` changed; `last_activity_at` is NOT touched, so marking a
+lead never makes it "fresh"). `404 {"detail": "inbound_lead_not_found"}` for an unknown id;
+`422` for any other value or any extra key.
+
+`DELETE /admin/inbound-leads/{lead_id}` → `204`, no body. It deletes the lead row only. The
+account's own signup data (`signup_intents`, the user) is governed by the existing LGPD flow
+(§14), not by this route. `404 inbound_lead_not_found`. Logged at WARNING with the actor and lead
+id only.
+
+Logging: the three routes log ids and the new `contact_status`, never the lead's e-mail, name,
+phone or clinic name.
 
 ---
 
@@ -1855,10 +1945,10 @@ writes an *inert* row, never a paid one).
 
 | method | path | auth | notes |
 |---|---|---|---|
-| `POST` | `/public/signup-email-code` | public | Body `{email, website?}`. Uniform `202` with no account lookup. A short-lived, single-use code proves mailbox access before signup. |
-| `POST` | `/public/signup-intents` | public | REGISTERS the lead at the first card. Body: `name`, `clinic_name`, `email`, verified `email_code`, `whatsapp_phone`, **`password`** (8-72 chars, ≥1 letter + ≥1 digit — same policy as `set-password`, else `422`), `catalog_ids` (exactly one assignable non-free plan id + any number of add-on ids, else `422`), optional `intake` (§15.1a), honeypot `website`. Creates the Tenant + owner User (this password) + INERT Entitlement + linked intent in one transaction (`register_signup`). `201 {intent_id, session}` where `session` is the SAME `TokenResponse` (§2.1) login returns — the caller saves it immediately and is logged in from here on. `409 email_already_registered` (up-front check AND the `users.email` unique constraint). A filled honeypot silently accepts-and-drops (`201` with a synthetic all-zero id + empty session, never persisted — mirrors `POST /demo-requests`, §5) |
+| `POST` | `/public/signup-email-code` | public | Body `{email, website?}`. Uniform `202` with no account lookup. A short-lived, single-use code proves mailbox access before signup. Two persisted ceilings (§15.3, §7 `SIGNUP_CODE_*`): per client IP → `429` with `Retry-After: 3600`; per e-mail address → SILENT (same `202`, no mail). |
+| `POST` | `/public/signup-intents` | public | REGISTERS the lead at the first card. Body: `name`, `clinic_name`, `email`, verified `email_code`, `whatsapp_phone`, **`password`** (8-72 chars, ≥1 letter + ≥1 digit — same policy as `set-password`, else `422`), `catalog_ids` (exactly one assignable non-free plan id + any number of add-on ids, else `422`), optional `intake` (§15.1a), honeypot `website`. Creates the Tenant + owner User (this password) + INERT Entitlement + linked intent in one transaction (`register_signup`). `201 {intent_id, session}` where `session` is the SAME `TokenResponse` (§2.1) login returns — the caller saves it immediately and is logged in from here on. `409 email_already_registered` (up-front check AND the `users.email` unique constraint). A filled honeypot silently accepts-and-drops (`201` with a synthetic all-zero id + empty session, never persisted — mirrors `POST /demo-requests`, §5). **Lead side effect (§15.3):** a successful registration upserts the `inbound_leads` row for this e-mail at `verified`; the honeypot, `400` and `409` write nothing |
 | `PATCH` | `/public/signup-intents/{intent_id}` | public | **(corrections round, 2026-07-22)** Body `{catalog_ids}` — replaces the selection on a still-`pending_payment` intent (the pre-checkout add-on picker, called right before `POST /public/checkout-sessions`). Re-validates with the SAME rule as registration above (`schemas.signup._validate_catalog_ids`, factored out and shared by both schemas): known ids only, exactly one assignable non-free plan, else `422`. `404 signup_intent_not_found` unknown id; `409 intent_not_pending` once `status != "pending_payment"`; `409 plan_change_not_allowed` if the derived plan differs from the one already stored (add-ons are the only mutable part); `409 addon_not_available` if a requested add-on has no price in `billing.price_id_for` for this environment (defense-in-depth on top of the `addons` field below). `200 {intent_id, catalog_ids, status}`, persisted order normalized (plan id first, add-ons deduped). Shares the SAME `_limiter` bucket as the other three `/public/*` routes in this table |
-| `POST` | `/public/checkout-sessions` | public | Body `{intent_id}`. Creates a **`mode=setup`** Checkout Session (card capture ONLY — no line items, no subscription, no trial) for a `pending_payment` intent; `404` unknown intent, `409` already left `pending_payment`. Setup mode is deliberate: Stripe's hosted page renders an unsuppressable "X-day free trial" banner for any subscription-mode session carrying a trial, and that framing is the one this product does not want. The real subscription (same `STRIPE_TRIAL_PERIOD_DAYS`) is created server-side at webhook time (§15.2 step 0). Setup-mode specifics, all verified against the live Stripe API: `currency` (`STRIPE_SETUP_CURRENCY`, §7) is REQUIRED — there are no prices to infer it from; `customer_creation=always` is REQUIRED — Stripe otherwise defaults to `if_required`, `customer_email` alone does not make one required, and a completed session comes back `customer: null`, leaving nothing to subscribe; `phone_number_collection` is REJECTED (payment/subscription mode only — the number already rides `SignupIntent.whatsapp_phone` anyway). `client_reference_id`/`metadata[signup_intent_id]` carry the INTENT id (never a tenant id — the routing invariant), tagged `metadata[kind]=signup_intent` so the webhook (§13.1/15.2) routes it here instead of the tenant-linking path. `billing.validate_selection` (§13.3) still runs, purely to FAIL FAST (422/503) before a checkout URL is handed to the buyer; the selection is re-derived at webhook time, where it actually builds the subscription items. `billing._apply_setup_custom_text` supplies the only billing wording on the page. `200 {checkout_url}`; `503`/`502` as §13's checkout errors. Nothing marks an intent as "checkout started", so a buyer who abandons and retries simply gets a second session (the intent keeps only the LATEST `stripe_session_id`) |
+| `POST` | `/public/checkout-sessions` | public | Body `{intent_id}`. Creates a **`mode=setup`** Checkout Session (card capture ONLY — no line items, no subscription, no trial) for a `pending_payment` intent; `404` unknown intent, `409` already left `pending_payment`. Setup mode is deliberate: Stripe's hosted page renders an unsuppressable "X-day free trial" banner for any subscription-mode session carrying a trial, and that framing is the one this product does not want. The real subscription (same `STRIPE_TRIAL_PERIOD_DAYS`) is created server-side at webhook time (§15.2 step 0). Setup-mode specifics, all verified against the live Stripe API: `currency` (`STRIPE_SETUP_CURRENCY`, §7) is REQUIRED — there are no prices to infer it from; `customer_creation=always` is REQUIRED — Stripe otherwise defaults to `if_required`, `customer_email` alone does not make one required, and a completed session comes back `customer: null`, leaving nothing to subscribe; `phone_number_collection` is REJECTED (payment/subscription mode only — the number already rides `SignupIntent.whatsapp_phone` anyway). `client_reference_id`/`metadata[signup_intent_id]` carry the INTENT id (never a tenant id — the routing invariant), tagged `metadata[kind]=signup_intent` so the webhook (§13.1/15.2) routes it here instead of the tenant-linking path. `billing.validate_selection` (§13.3) still runs, purely to FAIL FAST (422/503) before a checkout URL is handed to the buyer; the selection is re-derived at webhook time, where it actually builds the subscription items. `billing._apply_setup_custom_text` supplies the only billing wording on the page. `200 {checkout_url}`; `503`/`502` as §13's checkout errors. The intent keeps only the LATEST `stripe_session_id`. **Anonymous path only (§15.3):** the Stripe call carries a deterministic `Idempotency-Key` (`signup-checkout-{intent_id}-{request digest}`), so the same request replays the original session for ~24 h instead of opening a second one, and a Stripe error is replayed with it; success also moves the intent's `inbound_leads` row to `checkout_started` |
 | `GET` | `/public/onboarding-status?session_id=` | public | Resolves a Checkout Session id to `{status, products, onboarding_token: null}`. Unknown IDs return 404. |
 | `POST` | `/auth/exchange-onboarding-token` | public | Compatibility endpoint. Always rejects legacy checkout tokens with `401 invalid_onboarding_token`. Owners sign in through the regular session or login. |
 | `POST` | `/auth/set-password` | Bearer | Body `{new_password, current_password?}`. An established credential requires its current password. Valid invitation setup proof (§16.3) sets the first password without that field. `204` success, `401` invalid or expired proof, `403 current_password_required` missing or incorrect current password. A successful change invalidates prior access and refresh generations. The invitation flow plants the initial refresh cookie on the `204` response. |
@@ -1942,6 +2032,78 @@ in a best-effort, fully self-contained try/except right after a successful ACTIV
 `Tenant` is returned only when the intent's status transitioned to `completed` THIS call,
 so the bridge fires exactly once, never on a redelivery), and `GET /doctor/onboarding`
 (§16.2) lazily retries it on every load.
+
+### 15.3 Inbound leads, signup-code ceilings, anonymous checkout key (TASK-115)
+
+Every person who proves an e-mail in this funnel leaves one `inbound_leads` row (§6.6a) so the
+team can follow up on whoever did not finish. Reading and handling it is §11.5. Documented from
+`services/inbound_leads.py`; checkpoint and decisions in `docs/CHECKPOINT_inbound_leads.md`.
+
+**Stage rule (`inbound_leads.can_advance`).** `verified` → `checkout_started` → `subscribed` →
+`paid`, forward only; a write that would not move forward is ignored (but still touches
+`last_activity_at`). `lost` is reachable from `verified`, `checkout_started` and `subscribed`,
+never from `paid`, and never once `first_paid_at` is set. A `lost` lead can only leave `lost` by
+going to `subscribed` or `paid` (a resubscription) — or back to `verified` when the same e-mail
+verifies again (see the table).
+
+**What each step writes.** Every writer is a no-op when the tenant has no lead (an existing
+account buying another clinic, an admin-created clinic) or when `tenant_id` is null.
+
+| step | writer | effect on the lead |
+|---|---|---|
+| `POST /public/signup-intents` succeeds (§15.1) | `record_verified` | **upsert by e-mail**: new row at `verified`, or the existing row refreshed (name, clinic, phone, `catalog_ids`, `tenant_id`, `last_activity_at`). Consent, `contact_status` and the payment timestamps survive. A lead at `lost` goes back to `verified`; any other stage is kept. A honeypot hit, a `400` (bad code) and a `409` (e-mail already registered) write nothing |
+| `POST /public/checkout-sessions` succeeds, **anonymous path only** | `mark_checkout_started` | → `checkout_started`, `catalog_ids` refreshed from the intent. `last_activity_at` is touched even when the lead is already further along, and on a repeated click |
+| Stripe `checkout.session.completed` of a signup intent activates the tenant (§15.2) | `mark_subscribed` | → `subscribed`, `subscribed_at` set. Runs right after the webhook commit and BEFORE the product-provisioning bridges |
+| `POST /public/courtesy-redemptions` succeeds | `mark_subscribed` | → `subscribed` (a courtesy activation is an activation). Runs after provisioning. It can never become `paid` or `lost` through Stripe: there is nothing in Stripe for it |
+| Stripe `invoice.paid` with `amount_paid > 0` (§13.1) | `mark_paid` | → `paid`, `first_paid_at` set. A zero-amount trial invoice does nothing |
+| Stripe `customer.subscription.deleted` whose resulting entitlement status is `canceled` | `mark_lost` | → `lost`, unless `first_paid_at` is set |
+| `POST /billing/privacy-acceptance` (below) | `record_privacy_acceptance` | `consent_at` + `consent_version`, first acceptance only |
+
+**Fail-soft.** A lead write must never break a signup or a webhook. Each writer runs in a
+savepoint, commits the caller's session, swallows any `Exception` and logs only the step name and
+the error type (never the contact data). If the caller left the session in a failed state, the
+writer rolls it back first. Consequences for callers: a writer runs LAST, after the caller's own
+commit, with everything it still needs copied to local variables (a failed commit rolls back and
+expires every loaded object). The Stripe webhook still answers as before whether or not the lead
+write worked.
+
+**`POST /billing/privacy-acceptance`** — the privacy text the buyer accepts AFTER subscribing.
+
+| | |
+|---|---|
+| auth | Bearer, same gate as `POST /billing/checkout` (`require_billing_manager`: a tenant in the token, not a test clinic, and a billing manager/owner) |
+| body | `{"version": "2026-12-01"}` — the date of the privacy text; `extra=forbid`. Validated by SHAPE only (`^\d{4}-\d{2}-\d{2}$`): the API does not know which dates are real versions |
+| `204` | no body. Also returned when the clinic has no lead or the write failed (fail-soft): this call must never block the buyer |
+| `401` | missing/invalid token |
+| `403` | `test_tenant_billing_disabled` (test clinic) or `billing_role_required` (not a billing manager) |
+| `409` | token has no tenant |
+| `422` | `version` is not `YYYY-MM-DD`, or any other key in the body |
+
+So a client must treat **any non-`204`** as non-blocking. The first acceptance wins; a second call
+does not overwrite `consent_at` or `consent_version`. A lead has `consent_at = null` until this
+call.
+
+**`POST /public/signup-email-code` ceilings (§7: `SIGNUP_CODE_*`).** On top of the shared
+in-process per-IP bucket (`SIGNUP_RATE_LIMIT_PER_MIN`, `429`), the route has two persisted
+ceilings in `security_rate_events` (they survive a restart):
+1. **Per client IP** (`SIGNUP_CODE_IP_MAX_PER_HOUR`=20, `_PER_DAY`=60): over it the route answers
+   `429` `{"detail": "Muitas solicitações. Tente novamente em instantes."}` with `Retry-After:
+   3600`. Every call spends it, including a honeypot hit. It is only per-person if
+   `client_ip` can see the real client (`TRUSTED_PROXY_CIDRS`, §7).
+2. **Per e-mail address** (`SIGNUP_CODE_EMAIL_MAX_PER_HOUR`=5, `_PER_DAY`=10): **silent**. Over it
+   the route answers the same `202 {"detail": "Se o e-mail estiver correto, você receberá um
+   código."}` and sends no mail, so the response reveals nothing about a mailbox. The address is
+   counted only when a code was actually issued, and the key is a SHA-256 of the lower-cased
+   address.
+
+**Anonymous checkout idempotency key.** For the anonymous path (no `owner_account_id`),
+`POST /public/checkout-sessions` sends Stripe `Idempotency-Key: signup-checkout-{intent_id}-{digest}`,
+where `digest` is the first 32 hex characters of the SHA-256 of the sorted-key JSON of the
+request parameters. The same intent with the same request replays the ORIGINAL session (Stripe
+keeps keys ~24 h) instead of opening a parallel one; a changed setting changes the digest, so it
+never hits Stripe's "same key, different parameters" `400`. The side effect is that a Stripe
+**error** answered to that exact request is also replayed for ~24 h. The existing-account path
+keeps its own key and is unchanged.
 
 ---
 

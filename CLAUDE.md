@@ -1,5 +1,7 @@
 # brain-api
 
+TASK-115 (2026-12-07): leads de entrada do cadastro público — tabela `inbound_leads` (migração `0045`), rotas `GET/PATCH/DELETE /admin/inbound-leads`, `POST /billing/privacy-acceptance`, tetos persistidos no envio do código de e-mail e chave de idempotência no checkout anônimo. LOCAL na branch `task/TASK-115-leads`, sem push/deploy; migração antes do código, e **confirmar `TRUSTED_PROXY_CIDRS` em produção antes de publicar**: [checkpoint](docs/CHECKPOINT_inbound_leads.md). Contrato em `CONTRACTS.md` §6.6a, §11.5 e §15.3.
+
 TASK-113 (2026-12-05): conta do paciente no Portal — `GET /patient-access/account`, `PATCH .../account/name`, troca de e-mail em dois passos (`POST .../account/email/request-code` + `PATCH .../account/email`, código no novo endereço com escopo da conta) e `GET /patient-access/consultation-history` (token da clínica). LOCAL, sem migração, sem deploy; secretarIA (A1/A2) vai ANTES: `docs/PORTAL_MESSAGING_API.md`, seção "Conta do paciente e histórico de consultas".
 
 TASK-093 Plano 3 (2026-11-24): `POST /internal/tenants/{id}/whatsapp-connected` — a secretarIA avisa que conectou o WhatsApp pelo caminho novo; reusa a lógica "virou conectado" (`onboarding_sync.mark_whatsapp_connected`, extraída de `post_attempt`), idempotente. LOCAL, sem migração, sem deploy; esta rota vai ANTES da secretarIA: [checkpoint](docs/CHECKPOINT_whatsapp_backend.md). Contrato em `CONTRACTS.md` §16.5.

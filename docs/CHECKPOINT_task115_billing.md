@@ -3,7 +3,8 @@
 ## Estado
 
 - **LOCAL**, branch `task/TASK-115-billing` (worktree `C:\TECH\BRAIN-worktrees\TASK-115\brain-api-billing`),
-  base `437c451` (topo do Plano 1). Commits de código `960f251`..`ee373a9` + o commit de documentação.
+  base `437c451` (topo do Plano 1). Commits de código `960f251`..`ee373a9` + o commit de documentação +
+  as correções da revisão final (`tasks/TASK-115/REVIEW_PLAN_2.md`: H1, M1, M2, M3, L1, segurança m1/m2).
 - Sem push, sem deploy, nenhuma migração aplicada em banco real, nenhuma chamada à Stripe real.
 - Contrato: `CONTRACTS.md` §3.2, §6.3, §6.3d, §7, §12.2, §13.1, §13.3, §13.5, §13.7, §15.
 
@@ -32,13 +33,19 @@
   `api/internal.py::create_usage_event`.
 - `ec38400`, `34e41ac`, `ee373a9` — `services/meter_delivery.py` (`decide`, `deliver_one`, `deliver_now`,
   `sweep_once`, `meter_delivery_loop`), `main.py::lifespan`.
+- Correções da revisão final — `billing.has_non_monthly_item` (recusa no add-product e no
+  `upgrade_precheck_plan`), `billing.redact_stripe_message` (logs de erro da Stripe), unicidade do preço por
+  consulta em `billing._parse_price_map`, log ERROR em `billing._apply_tenant_setup_checkout`,
+  `meter_delivery.deliver_one` (`needs_reconciliation` acima de `too_old`; WARNING em `no_metered_price`),
+  `.env.example` e comentário de `config.py`.
 
 ## Variáveis que o dono configura à mão (nomes; padrões de `config.py`)
 
 - `STRIPE_PRICE_MAP` (padrão `{}`): para a secretarIA são seis chaves — `secretaria_basico`,
   `secretaria_basico_metered_appointments`, `secretaria_anual`, `secretaria_anual_metered_appointments`,
   `complete_clinic_combo`, `complete_clinic_combo_metered_appointments`. **Acrescentar** às que já existem;
-  não apagar as do PreCheck.
+  não apagar as do PreCheck. Cada preço `*_metered_appointments` tem de ser **único** no mapa (não pode
+  repetir o de nenhuma outra chave): se repetir, o serviço recusa o mapa inteiro e a cobrança toda para.
 - `STRIPE_API_VERSION` (padrão `2025-07-30.basil`): não precisa definir. Não subir para `2025-09-30.clover`
   ou depois sem revisar os leitores de resposta.
 - `STRIPE_METER_EVENT_BOOKED_APPOINTMENTS` (padrão vazio): nome do medidor
@@ -47,7 +54,7 @@
 - `USAGE_METER_SWEEP_SECONDS` (padrão `300`).
 - `STRIPE_TRIAL_PERIOD_DAYS` (padrão `0`, já existia): o dono decidiu em 2026-12-09 que não há período de
   teste (`tasks/TASK-115/results/plan4-implementer.md`); manter `0` ou ausente.
-- As quatro variáveis novas **não** estão no `.env.example`.
+- As quatro variáveis novas estão no `.env.example` (nomes e padrões, sem valores reais).
 
 ## Ordem de deploy
 
@@ -72,7 +79,7 @@
   - O `PLAN_5_STRIPE_AND_RELEASE.md` (Task 5, passo 4) lista a ordem inversa. No código as duas são
     seguras; o dono/controlador deve fechar uma só.
   - Não deixar muito tempo entre os dois: com a entrega desligada as linhas ficam `pending`, e a que passar
-    de uns 35 dias vira `too_old` e **nunca é cobrada**.
+    de uns 35 dias sem nunca ter sido enviada vira `too_old` e **nunca é cobrada**.
 - Nada migra assinaturas antigas: sem o preço por consulta na assinatura, a consulta fica `skipped`
   (`no_metered_price`).
 
@@ -85,6 +92,15 @@
   `needs_reconciliation`.
 - A versão de API do endpoint de webhook (Dashboard) é `2025-07-30.basil` ou mais nova. Os leitores aceitam
   os dois formatos; reconferir um evento de renovação do PreCheck.
+- O Checkout em `mode=subscription` aceita `subscription_data[billing_mode][type]=flexible` nessa versão
+  (se recusar, todo checkout mensal logado responde `502`).
+- A prévia do add-product da secretarIA (item fixo + item por consulta, `always_invoice`) não cai em
+  `preview_unavailable`.
+- Adicionar o PreCheck a uma assinatura **anual**: hoje recusado com `409 subscription_shape_unsupported`;
+  medir prévia e cobrança no sandbox antes de liberar.
+- Relatórios de erro do medidor (Dashboard): um `2xx` em `/v1/billing/meter_events` **não** quer dizer
+  cobrado — a Stripe valida o cliente depois.
+- O Billing Portal **não** pode oferecer troca de plano (mensal/anual/combo): passaria por fora das regras.
 
 ## Nota para o operador
 
@@ -99,18 +115,23 @@ Motivos de `skipped` (todos os que o código produz):
   paga). Se a clínica **deveria** pagar por consulta, conferir a assinatura e o `STRIPE_PRICE_MAP`.
 - `subscription_dead` — assinatura `canceled`. Nada a fazer.
 - `in_trial` — consulta dentro do teste grátis. Nada a fazer.
-- `too_old` — passou da janela de 35 dias da Stripe (log ERROR `meter_event_too_old`).
-- `needs_reconciliation` — houve um envio de resultado desconhecido há mais de 23 h (log ERROR
-  `meter_event_needs_reconciliation`).
+- `too_old` — passou da janela de 35 dias da Stripe **sem nenhum envio em dúvida** (log ERROR
+  `meter_event_too_old`).
+- `needs_reconciliation` — houve um envio de resultado desconhecido (sem resposta da Stripe) e: ou ele tem
+  mais de 23 h, ou a linha passou dos 35 dias (log ERROR `meter_event_needs_reconciliation`). Uma linha
+  com envio em dúvida **nunca** fica como `too_old`.
+
+`no_metered_price` numa clínica com secretarIA ligada e `active` sai como WARNING
+`meter_event_no_metered_price` (ela deveria ser cobrada por consulta: conferir o `STRIPE_PRICE_MAP`); nos
+outros casos é INFO `meter_event_skipped`.
 
 O que fazer com `needs_reconciliation` e `too_old`:
 
 - **Conferir na Stripe primeiro** (consumo do medidor daquele cliente no período, contra as linhas `sent`).
-- `stripe_send_started_at` vazio: nenhum envio ficou em dúvida, a consulta **não** foi cobrada. Cobrar à mão
-  ou perdoar é decisão do dono.
-- `stripe_send_started_at` preenchido: **pode já ter sido contada**. Só cobrar à mão se a Stripe mostrar que
-  não foi. Atenção: hoje `too_old` tem precedência sobre `needs_reconciliation`, então uma linha `too_old`
-  também pode estar nesse caso.
+- `too_old` (`stripe_send_started_at` vazio): nenhum envio ficou em dúvida. Mesmo assim, conferir na
+  Stripe antes de cobrar à mão ou perdoar (decisão do dono).
+- `needs_reconciliation` (`stripe_send_started_at` preenchido): **pode já ter sido contada**. Só cobrar à
+  mão se a Stripe mostrar que não foi.
 - Não voltar a linha para `pending` sem essa conferência: um reenvio depois de 24 h pode cobrar duas vezes.
 - Corrigir a causa (chave da Stripe, nome do medidor, rede) antes que as próximas envelheçam.
 
@@ -127,6 +148,14 @@ Compra do plano anual, logs ERROR que pedem ação:
 - `tenant_setup_checkout_failed` — o campo `reason` diz o motivo; com `other_live_subscription` pode haver
   **duas assinaturas cobrando**.
 - `tenant_setup_checkout_without_payment_method` — a Stripe reenvia sozinha.
+- `tenant_setup_subscription_incomplete` — a assinatura foi criada (ou reaproveitada) mas não está
+  `active`: a primeira fatura pediu autenticação do banco ou foi recusada. Nada é liberado, mas o comprador
+  já viu a página de sucesso; alguém precisa contatá-lo (a solução de tela fica para o Plano 5).
+
+Outros logs novos: `precheck_upgrade_refused` e `billing_add_product_refused` com
+`reason=subscription_shape_unsupported` (WARNING) — clínica com assinatura anual tentou subir de faixa do
+PreCheck ou adicionar produto: é "fale conosco". Os logs `stripe_api_error` mascaram ids da Stripe e e-mails
+na mensagem de erro.
 
 ## Limites conhecidos
 
@@ -152,6 +181,14 @@ Compra do plano anual, logs ERROR que pedem ação:
   `recorded: false`.
 - Cadastro anônimo: clicar de novo com a sessão ainda aberta devolve a mesma URL e **não** renova
   `last_activity_at` do lead (o "abandonado" conta desde a criação da sessão).
+- Assinatura com item anual: add-product e subida de faixa do PreCheck respondem
+  `409 subscription_shape_unsupported` (atendimento manual) até o Plano 5 provar o comportamento.
+- O Checkout de recarga do PreCheck (`billing.create_precheck_topup_checkout_session`) não tem chave de
+  idempotência (anterior a esta tarefa; pagamento avulso, sem cobrança dupla automática).
+- Uma clínica existente consegue abrir um checkout mensal e um anual ao mesmo tempo e pagar os dois (classe
+  anterior a esta tarefa). Se o anual for pago por último, o webhook bloqueia e nada é cobrado
+  (`tenant_setup_checkout_blocked`); se o mensal for pago por último, a própria Stripe cria e cobra uma
+  segunda assinatura — precisa de cancelamento e **reembolso manual**.
 
 ## Itens em aberto do SPEC (§10) que tocam a cobrança
 
@@ -165,7 +202,9 @@ Compra do plano anual, logs ERROR que pedem ação:
 
 - `uv run ruff check src tests`: 9 erros, todos anteriores a esta tarefa (linha de base).
 - Última suíte completa registrada antes das mudanças de entrega: 2244 passed / 33 skipped (em `c6064f3`).
-  A suíte completa no estado final é rodada pelo controlador.
+  A suíte completa no estado final é rodada pelo controlador. Correções da revisão final: arquivos focados
+  de cobrança (`test_task115_*`, `test_billing*`, `test_test_window_add_product`, `test_precheck_billing`,
+  `test_usage_events`) 520 passed / 1 skipped.
 - Nada foi provado contra Stripe real nem Postgres (a suíte usa SQLite).
 
 ## Pendências

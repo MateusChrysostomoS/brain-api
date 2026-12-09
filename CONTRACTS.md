@@ -419,7 +419,9 @@ The three PreCheck rows are the **tier ladder** (`catalog.PRECHECK_TIER_PLAN_IDS
 cheapest first) — the set `POST /billing/precheck/upgrade` accepts as a swap target
 (§13.6). They differ ONLY in the monthly consultation quota; the combo is PreCheck-
 enabled too but is deliberately NOT a tier (swapping into a PreCheck-only plan would
-drop its secretarIA side).
+drop its secretarIA side). A subscription that carries a non-monthly item (the yearly
+`secretaria_anual` flat price) answers `409 subscription_shape_unsupported` before any
+Stripe write (TASK-115 review H1: the upgrade re-anchors the whole cycle).
 
 Legacy aliases: `"precheck"` → `precheck_basic` (the 2026-08-01 split of one PreCheck
 plan into tiers; a third, `precheck_start`, joined 2026-09-03),
@@ -847,7 +849,7 @@ Migration **`0001`** creates `tenants`/`users`/`entitlements`/`demo_requests`; m
 | `SECRETARIA_TIMEOUT_SECONDS` | `10` | timeout for the secretaria admin httpx client |
 | `STRIPE_SECRET_KEY` | `""` | Stripe secret API key (§13). Empty ⇒ billing endpoints `503`; entitlement reads never touch Stripe regardless |
 | `STRIPE_WEBHOOK_SECRET` | `""` | webhook signing secret (§13.3). Empty **fails CLOSED**: every delivery rejected `400` |
-| `STRIPE_PRICE_MAP` | `{}` | JSON: catalog id (§3.2) → Stripe price id, per environment. Unknown ids rejected at parse time (accepts the `"secretaria_ferro"` legacy alias, normalized to `secretaria_basico`; `precheck_topup` is accepted too). Every secretarIA plan needs TWO keys: `{plan_id}` (flat) and `{plan_id}_metered_appointments` (§13.3). The legacy `{plan_id}_metered_patients` / `_metered_professionals` / `_metered_reminders` keys stay accepted so old subscriptions are recognised, but are never attached to a new one; the single `{plan_id}_metered` key is tolerated and ignored. **A brain-api older than TASK-115 rejects the new keys** (every billing call then fails), so the map and the code change together (`docs/CHECKPOINT_task115_billing.md`) |
+| `STRIPE_PRICE_MAP` | `{}` | JSON: catalog id (§3.2) → Stripe price id, per environment. Unknown ids rejected at parse time (accepts the `"secretaria_ferro"` legacy alias, normalized to `secretaria_basico`; `precheck_topup` is accepted too). Every secretarIA plan needs TWO keys: `{plan_id}` (flat) and `{plan_id}_metered_appointments` (§13.3); each `*_metered_appointments` price id must be used by no other key (rejected at parse time). The legacy `{plan_id}_metered_patients` / `_metered_professionals` / `_metered_reminders` keys stay accepted so old subscriptions are recognised, but are never attached to a new one; the single `{plan_id}_metered` key is tolerated and ignored. **A brain-api older than TASK-115 rejects the new keys** (every billing call then fails), so the map and the code change together (`docs/CHECKPOINT_task115_billing.md`) |
 | `STRIPE_CHECKOUT_SUCCESS_URL` / `STRIPE_CHECKOUT_CANCEL_URL` / `STRIPE_PORTAL_RETURN_URL` | localhost portal | browser return URLs for Checkout / Billing Portal |
 | `STRIPE_API_BASE` / `STRIPE_TIMEOUT_SECONDS` | `https://api.stripe.com` / `15` | Stripe HTTP client (async httpx; the SDK is used only for webhook signature verification) |
 | `STRIPE_API_VERSION` | `2025-07-30.basil` | `Stripe-Version` header on EVERY outgoing request (`billing._stripe_headers`). Pins requests only; the webhook endpoint's own version is set in the Stripe Dashboard (§13.3) |
@@ -1683,6 +1685,17 @@ price list itself: `_selection_price_items` is the one builder of the ordered
 - **Adding secretarIA to a live subscription** (add-product) always sells the monthly plan and,
   because it has a flat item, is prorated and charged at once (`proration_for_items` →
   `always_invoice`).
+- **Yearly subscriptions are "talk to us"** (TASK-115 review H1). When the live subscription
+  has any non-monthly item — `price.recurring.interval != "month"`, or a price id that
+  reverse-maps to a catalog plan with `interval != "month"` (`billing.has_non_monthly_item`) —
+  `POST /billing/add-product` (preview AND confirm) and `POST /billing/precheck/upgrade`
+  answer `409 subscription_shape_unsupported`; no preview, no update reaches Stripe.
+- **Price map uniqueness.** Each `{plan_id}_metered_appointments` price id must not be used by
+  any other key of `STRIPE_PRICE_MAP`; otherwise the map is rejected at parse time (the error
+  names the keys, never the price id). Older keys are not checked against each other.
+- **Stripe error logs.** `stripe_api_error` logs Stripe's `error.message` with Stripe object
+  ids (`cus_`, `price_`, `sub_`, `pm_`, `seti_`, `cs_`, `si_`, `in_`, `pi_`) and e-mail
+  addresses masked; `StripeApiError.message` keeps the raw text for the callers that match on it.
 - **Connection trial.** Eligibility is checked when the signup webhook retrieves the
   saved card. Each card fingerprint, normalized e-mail and normalized phone can claim
   one connection trial. A past claim or unavailable card fingerprint leaves signup
@@ -1861,9 +1874,14 @@ commit (`deliver_now`, never raises) and the sweep (`meter_delivery_loop`, start
 | wait | `meter_not_configured` | `STRIPE_METER_EVENT_BOOKED_APPOINTMENTS` unset |
 | send | | otherwise (`active`, `trialing` outside the window, `past_due`, `unpaid`) |
 
-A row that is not skipped by a rule above but whose `stripe_send_started_at` is older than
-23 h is skipped `needs_reconciliation`: Stripe only dedups an identifier for about 24 h, so a
-resend could bill twice. A `wait` keeps the row `pending` (reason logged, not stored).
+A row with `stripe_send_started_at` set (a send whose outcome is unknown) is skipped
+`needs_reconciliation` when either it is not skipped by a rule above and the mark is older
+than 23 h (Stripe only dedups an identifier for about 24 h, so a resend could bill twice), or
+the rule above says `too_old` (whatever the mark's age: it may already have been counted).
+So `too_old` is only ever stored for a row with no unknown-outcome send. A `wait` keeps the
+row `pending` (reason logged, not stored). `no_metered_price` on a clinic with secretarIA
+enabled and `active` logs WARNING `meter_event_no_metered_price` (it should have been
+metered); other skips log INFO `meter_event_skipped`.
 
 **What is sent** (`POST /v1/billing/meter_events`): `event_name`, `identifier` = the event id,
 `timestamp` = `occurred_at` clamped to `[created_at - 34 days, created_at]` (stored values

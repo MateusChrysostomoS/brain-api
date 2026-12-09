@@ -59,3 +59,9 @@ class UsageEvent(Base):
     )
     stripe_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     stripe_skip_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # When the FIRST send whose outcome may be unknown (timeout, 5xx, lost commit after 2xx)
+    # started; cleared when Stripe definitely did not record it (4xx refusal, never sent).
+    # Older than Stripe's 24 h dedup window = never resend (services/meter_delivery.py).
+    stripe_send_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )

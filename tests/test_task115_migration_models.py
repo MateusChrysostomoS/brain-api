@@ -27,6 +27,7 @@ _USAGE_NEW = {
     "stripe_next_attempt_at",
     "stripe_sent_at",
     "stripe_skip_reason",
+    "stripe_send_started_at",
 }
 _ENT_NEW = {"trial_start", "trial_end", "stripe_metered_prices"}
 
@@ -70,6 +71,7 @@ async def test_usage_event_round_trips_the_delivery_columns(db_session):
     assert row.stripe_attempts == 0
     assert row.occurred_at.replace(tzinfo=UTC) == when
     assert row.stripe_sent_at is None and row.stripe_skip_reason is None
+    assert row.stripe_send_started_at is None
     legacy = await db_session.get(UsageEvent, "legacy:1")
     assert legacy.stripe_status is None and legacy.occurred_at is None
     assert legacy.stripe_attempts == 0

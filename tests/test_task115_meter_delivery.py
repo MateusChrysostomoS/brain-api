@@ -103,6 +103,7 @@ async def _seed(
     occurred_at: datetime | None = None,
     next_attempt_at: datetime | None = None,
     stripe_status: str = "pending",
+    created_at: datetime | None = None,
 ) -> str:
     event_id = f"appt:{uuid4()}"
     async with factory() as s:
@@ -132,6 +133,7 @@ async def _seed(
                 stripe_status=stripe_status,
                 stripe_attempts=0,
                 stripe_next_attempt_at=next_attempt_at or NOW - timedelta(minutes=1),
+                created_at=created_at or NOW - timedelta(minutes=5),
             )
         )
         await s.commit()
@@ -311,8 +313,13 @@ async def test_send_form_and_identifier(factory, meter_on, monkeypatch):
     assert row.stripe_status == "sent"
 
 
-def _decide_objects(occurred_at: datetime):
-    ev = UsageEvent(id="appt:x", feature=LIMIT_BOOKED_APPOINTMENTS, occurred_at=occurred_at)
+def _decide_objects(occurred_at: datetime, created_at: datetime = NOW):
+    ev = UsageEvent(
+        id="appt:x",
+        feature=LIMIT_BOOKED_APPOINTMENTS,
+        occurred_at=occurred_at,
+        created_at=created_at,
+    )
     ent = Entitlement(
         status="active",
         stripe_customer_id=CUSTOMER,
@@ -323,6 +330,7 @@ def _decide_objects(occurred_at: datetime):
 
 
 def test_timestamp_clamped_to_window(meter_on):
+    """The window is anchored on the row's `created_at`, never on `now`."""
     old = decide(*_decide_objects(NOW - timedelta(days=60)), NOW)
     assert old == Send(timestamp=int((NOW - timedelta(days=34)).timestamp()))
 
@@ -335,6 +343,127 @@ def test_timestamp_clamped_to_window(meter_on):
     # SQLite hands back naive datetimes: they are UTC.
     naive = decide(*_decide_objects((NOW - timedelta(days=3)).replace(tzinfo=None)), NOW)
     assert naive == inside
+
+    # Deciding again later gives the SAME timestamp (only stored values count).
+    for later in (NOW + timedelta(minutes=10), NOW + timedelta(hours=20)):
+        assert decide(*_decide_objects(NOW + timedelta(hours=1)), later) == future
+        assert decide(*_decide_objects(NOW - timedelta(days=60)), later) == old
+
+
+def test_too_old_is_terminal_skip(meter_on):
+    created = NOW - timedelta(days=40)
+    ev, ent, tenant = _decide_objects(created - timedelta(hours=1), created_at=created)
+    assert decide(ev, ent, tenant, NOW) == Skip("too_old")
+
+
+async def test_too_old_row_skipped_with_error_log(factory, meter_on, monkeypatch):
+    stripe = FakeStripe(monkeypatch)
+    created = NOW - timedelta(days=40)
+    event_id = await _seed(factory, occurred_at=created, created_at=created)
+
+    with capture_logs() as logs:
+        assert await _deliver(factory, event_id) == "skipped"
+
+    assert (await _get(factory, event_id)).stripe_skip_reason == "too_old"
+    assert stripe.requests == []
+    entry = next(e for e in logs if e["event"] == "meter_event_too_old")
+    assert entry["log_level"] == "error"
+    assert set(entry) == {"event", "log_level", "tenant_id", "event_id"}
+
+
+async def test_future_occurred_at_retry_sends_identical_form(factory, meter_on, monkeypatch):
+    """occurred_at 3 min ahead, first response lost: the retry is byte-identical."""
+    stripe = FakeStripe(
+        monkeypatch, httpx.ReadTimeout("lost"), httpx.Response(200, json={"object": "x"})
+    )
+    event_id = await _seed(factory, occurred_at=NOW + timedelta(minutes=3), created_at=NOW)
+
+    assert await _deliver(factory, event_id, now=NOW + timedelta(seconds=5)) == "pending"
+    assert await _deliver(factory, event_id, now=NOW + timedelta(minutes=30)) == "sent"
+
+    first, second = stripe.requests
+    assert first.content == second.content
+    assert first.headers["Idempotency-Key"] == second.headers["Idempotency-Key"]
+    assert stripe.form(0)["timestamp"] == str(int(NOW.timestamp()))
+
+
+# --- unknown-outcome sends vs Stripe's 24 h dedup window ---------------------------------
+
+
+@pytest.mark.parametrize(
+    "failure", [httpx.ReadTimeout("lost"), _stripe_error(500, "api_error", "boom")]
+)
+async def test_unknown_outcome_then_24h_needs_reconciliation(
+    factory, meter_on, monkeypatch, failure
+):
+    stripe = FakeStripe(monkeypatch, failure, httpx.Response(200, json={"object": "x"}))
+    event_id = await _seed(factory)
+
+    assert await _deliver(factory, event_id) == "pending"
+    assert _aware((await _get(factory, event_id)).stripe_send_started_at) == NOW
+
+    with capture_logs() as logs:
+        assert await _deliver(factory, event_id, now=NOW + timedelta(hours=24)) == "skipped"
+
+    row = await _get(factory, event_id)
+    assert row.stripe_skip_reason == "needs_reconciliation"
+    assert len(stripe.requests) == 1
+    entry = next(e for e in logs if e["event"] == "meter_event_needs_reconciliation")
+    assert entry["log_level"] == "error"
+    assert set(entry) == {"event", "log_level", "tenant_id", "event_id"}
+
+
+async def test_unknown_outcome_retry_within_23h_is_sent(factory, meter_on, monkeypatch):
+    stripe = FakeStripe(
+        monkeypatch, httpx.ReadTimeout("lost"), httpx.Response(200, json={"object": "x"})
+    )
+    event_id = await _seed(factory)
+
+    assert await _deliver(factory, event_id) == "pending"
+    assert await _deliver(factory, event_id, now=NOW + timedelta(hours=22)) == "sent"
+    assert len(stripe.requests) == 2
+    # The started-at mark is the FIRST unknown send's, not refreshed by later ones.
+    assert _aware((await _get(factory, event_id)).stripe_send_started_at) == NOW
+
+
+async def test_definite_4xx_then_24h_is_still_resent(factory, meter_on, monkeypatch):
+    stripe = FakeStripe(
+        monkeypatch,
+        _stripe_error(400, "parameter_missing", "Missing event_name."),
+        httpx.Response(200, json={"object": "x"}),
+    )
+    event_id = await _seed(factory)
+
+    assert await _deliver(factory, event_id) == "pending"
+    assert (await _get(factory, event_id)).stripe_send_started_at is None
+
+    assert await _deliver(factory, event_id, now=NOW + timedelta(hours=24)) == "sent"
+    assert len(stripe.requests) == 2
+
+
+async def test_503_unconfigured_then_later_is_still_sent(factory, meter_on, monkeypatch):
+    install_fake_settings(monkeypatch, STRIPE_SECRET_KEY="")
+    event_id = await _seed(factory)
+
+    assert await _deliver(factory, event_id) == "pending"
+    row = await _get(factory, event_id)
+    assert row.stripe_attempts == 1
+    assert row.stripe_send_started_at is None
+
+    stripe = FakeStripe(monkeypatch)  # key configured again
+    assert await _deliver(factory, event_id, now=NOW + timedelta(hours=24)) == "sent"
+    assert len(stripe.requests) == 1
+
+
+async def test_waiting_row_is_not_killed_after_24h(factory, meter_on, monkeypatch):
+    monkeypatch.setattr(get_settings(), "STRIPE_METER_EVENT_BOOKED_APPOINTMENTS", None)
+    stripe = FakeStripe(monkeypatch)
+    event_id = await _seed(factory)
+    assert await _deliver(factory, event_id) == "pending"
+
+    monkeypatch.setattr(get_settings(), "STRIPE_METER_EVENT_BOOKED_APPOINTMENTS", EVENT_NAME)
+    assert await _deliver(factory, event_id, now=NOW + timedelta(hours=30)) == "sent"
+    assert len(stripe.requests) == 1
 
 
 def test_decide_order(meter_on, monkeypatch):
@@ -447,6 +576,7 @@ async def test_crash_after_stripe_accept_resends_same_identifier(factory, meter_
     row = await _get(factory, event_id)
     assert row.stripe_status == "pending"
     assert row.stripe_attempts == 1
+    assert _aware(row.stripe_send_started_at) == NOW  # outcome unknown: kept
 
     processed = await sweep_once(factory, now=NOW + timedelta(minutes=2))
 

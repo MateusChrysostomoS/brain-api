@@ -38,8 +38,16 @@ logger = get_logger(__name__)
 
 METER_EVENTS_PATH = "/v1/billing/meter_events"
 
-#: Stripe accepts meter events up to 35 days in the past; one day of margin.
+#: Stripe accepts meter events up to 35 days in the past (and <= 5 min in the future). The
+#: timestamp is clamped to `[created_at - 34 days, created_at]` — STORED values only, so every
+#: retry sends a byte-identical form under the same Idempotency-Key.
 _MAX_PAST = timedelta(days=34)
+#: A clamped timestamp older than this (relative to now) is always refused: terminal skip.
+_STRIPE_MAX_PAST = timedelta(days=35)
+
+#: Stripe dedups an `identifier` for (at least) 24 h. A send whose outcome is unknown and
+#: started longer ago than this must never be repeated: it needs a human reconciliation.
+_UNKNOWN_OUTCOME_MAX_AGE = timedelta(hours=23)
 
 #: Backoff after attempt N (1-based): 1, 5, 15, 60 minutes, then a 6 h cap.
 _BACKOFF = (
@@ -117,16 +125,20 @@ def decide(
         return Skip("no_metered_price")
     if ent.status == _DEAD_SUBSCRIPTION_STATUS:
         return Skip("subscription_dead")
+    now = _aware(now)
+    anchor = _aware(ev.created_at) or now  # (unsaved rows only: a stored row has created_at)
+    occurred = _aware(ev.occurred_at) or anchor
+    stamp = min(max(occurred, anchor - _MAX_PAST), anchor)
+    if stamp < now - _STRIPE_MAX_PAST:
+        return Skip("too_old")
     if ent.status == _WAITING_SUBSCRIPTION_STATUS:
         return Wait("subscription_inactive")
-    now = _aware(now)
-    occurred = _aware(ev.occurred_at) or _aware(ev.created_at) or now
     trial_start, trial_end = _aware(ent.trial_start), _aware(ent.trial_end)
     if trial_start and trial_end and trial_start <= occurred < trial_end:
         return Skip("in_trial")
     if not get_settings().STRIPE_METER_EVENT_BOOKED_APPOINTMENTS:
         return Wait("meter_not_configured")
-    return Send(timestamp=int(min(max(occurred, now - _MAX_PAST), now).timestamp()))
+    return Send(timestamp=int(stamp.timestamp()))
 
 
 def _is_duplicate_identifier(err: billing.StripeApiError) -> bool:
@@ -150,6 +162,15 @@ async def _mark_sent(session: AsyncSession, event_id: str, now: datetime) -> Non
     ev.stripe_status = "sent"
     ev.stripe_sent_at = now
     ev.stripe_next_attempt_at = None
+    await session.commit()
+
+
+async def _clear_send_started(session: AsyncSession, event_id: str) -> None:
+    """Stripe definitely did not record THIS attempt: forget its unknown-outcome mark."""
+    ev = await session.get(UsageEvent, event_id)
+    if ev is None:
+        return
+    ev.stripe_send_started_at = None
     await session.commit()
 
 
@@ -193,14 +214,30 @@ async def deliver_one(session: AsyncSession, event_id: str, now: datetime | None
     decision = decide(ev, ent, tenant, now)
     tenant_id = str(ev.tenant_id)
 
+    # A send whose outcome is unknown and is older than Stripe's dedup window must never be
+    # repeated (a resend would be counted twice): checked before any Wait/Send outcome.
+    started = _aware(ev.stripe_send_started_at)
+    if (
+        not isinstance(decision, Skip)
+        and started is not None
+        and now - started > _UNKNOWN_OUTCOME_MAX_AGE
+    ):
+        decision = Skip("needs_reconciliation")
+
     if isinstance(decision, Skip):
         ev.stripe_status = "skipped"
         ev.stripe_skip_reason = decision.reason
         ev.stripe_next_attempt_at = None
         await session.commit()
-        logger.info(
-            "meter_event_skipped", tenant_id=tenant_id, event_id=event_id, reason=decision.reason
-        )
+        if decision.reason in ("needs_reconciliation", "too_old"):
+            logger.error(f"meter_event_{decision.reason}", tenant_id=tenant_id, event_id=event_id)
+        else:
+            logger.info(
+                "meter_event_skipped",
+                tenant_id=tenant_id,
+                event_id=event_id,
+                reason=decision.reason,
+            )
         return "skipped"
 
     # Lease: count the attempt and push the next one BEFORE any network call.
@@ -226,6 +263,11 @@ async def deliver_one(session: AsyncSession, event_id: str, now: datetime | None
         "payload[stripe_customer_id]": str(ent.stripe_customer_id),
         "payload[value]": "1",
     }
+    # Mark the start of a send whose outcome may become unknown — only the FIRST one, so the
+    # age is measured against Stripe's dedup window. Committed with the lease.
+    marked_here = ev.stripe_send_started_at is None
+    if marked_here:
+        ev.stripe_send_started_at = now
     await session.commit()
 
     try:
@@ -234,6 +276,8 @@ async def deliver_one(session: AsyncSession, event_id: str, now: datetime | None
         )
     except billing.StripeApiError as err:
         if not _is_duplicate_identifier(err):
+            if err.status_code < 500 and marked_here:  # a 4xx refusal: not recorded
+                await _clear_send_started(session, event_id)
             _log_send_failed(tenant_id, event_id, attempts, err.code or f"http_{err.status_code}")
             return "pending"
         logger.info(
@@ -246,6 +290,8 @@ async def deliver_one(session: AsyncSession, event_id: str, now: datetime | None
         await _mark_sent(session, event_id, now)
         return "sent"
     except HTTPException as exc:  # 503 billing_not_configured / 502 stripe_unavailable
+        if exc.status_code == 503 and marked_here:  # the request never left
+            await _clear_send_started(session, event_id)
         _log_send_failed(tenant_id, event_id, attempts, str(exc.detail))
         return "pending"
 
@@ -275,7 +321,7 @@ async def sweep_once(
     single concurrent meter call per customer). Returns how many rows were attempted."""
     if not get_settings().USAGE_METER_DELIVERY_ENABLED:
         return 0
-    now = _aware(now) or datetime.now(UTC)
+    selected_at = _aware(now) or datetime.now(UTC)
     async with factory() as session:
         ids = list(
             (
@@ -283,7 +329,7 @@ async def sweep_once(
                     select(UsageEvent.id)
                     .where(
                         UsageEvent.stripe_status == "pending",
-                        UsageEvent.stripe_next_attempt_at <= now,
+                        UsageEvent.stripe_next_attempt_at <= selected_at,
                     )
                     .order_by(UsageEvent.created_at, UsageEvent.id)
                     .limit(batch)
@@ -293,6 +339,7 @@ async def sweep_once(
     for event_id in ids:
         try:
             async with factory() as session:
+                # None = a fresh clock per row (an injected `now` is kept for tests).
                 await deliver_one(session, event_id, now=now)
         except Exception as exc:  # noqa: BLE001 - one bad row must not stop the batch
             logger.warning(

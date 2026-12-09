@@ -8,6 +8,10 @@ Allowed writer call sites, and only these four:
 3. the Stripe webhook in `services/billing.py` (`mark_subscribed`, `on_stripe_event`);
 4. `POST /billing/privacy-acceptance` (`record_privacy_acceptance`).
 
+The admin actions at the end of this module (`set_contact_status`, `delete_lead`) are not
+fail-soft, and `services/admin.py::delete_tenant` detaches a deleted clinic's lead
+(`tenant_id` -> NULL), so every writer ignores `tenant_id=None`.
+
 Fail-soft rule: a lead write must never break a signup or a webhook. Each writer runs in a
 savepoint, commits, and swallows any `Exception`, logging only the step and the error type.
 
@@ -20,7 +24,8 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, and_, case, select, update
+from fastapi import HTTPException, status
+from sqlalchemy import ColumnElement, and_, case, func, not_, select, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -35,6 +40,7 @@ from brain_api.models.inbound_lead import (
     STAGES,
     InboundLead,
 )
+from brain_api.schemas.admin import AdminInboundLeadOut
 
 logger = get_logger(__name__)
 
@@ -121,11 +127,13 @@ async def _upsert_verified(session: AsyncSession, **values) -> None:
 
 async def _advance(
     session: AsyncSession,
-    tenant_id: UUID,
+    tenant_id: UUID | None,
     target: str,
     *,
     catalog_ids: list[str] | None = None,
 ) -> None:
+    if tenant_id is None:  # `== None` would match every lead detached from a deleted clinic
+        return
     lead = await session.scalar(
         select(InboundLead)
         .where(InboundLead.tenant_id == tenant_id)
@@ -177,11 +185,13 @@ async def record_verified(
 
 
 async def record_privacy_acceptance(
-    session: AsyncSession, *, tenant_id: UUID, version: str
+    session: AsyncSession, *, tenant_id: UUID | None, version: str
 ) -> None:
     """Keep the first acceptance; a tenant without a lead is a no-op."""
 
     async def write() -> None:
+        if tenant_id is None:  # would match every lead detached from a deleted clinic
+            return
         await session.execute(
             update(InboundLead)
             .where(InboundLead.tenant_id == tenant_id, InboundLead.consent_at.is_(None))
@@ -192,7 +202,7 @@ async def record_privacy_acceptance(
 
 
 async def mark_checkout_started(
-    session: AsyncSession, *, tenant_id: UUID, catalog_ids: list[str]
+    session: AsyncSession, *, tenant_id: UUID | None, catalog_ids: list[str]
 ) -> None:
     await _fail_soft(
         session,
@@ -201,17 +211,17 @@ async def mark_checkout_started(
     )
 
 
-async def mark_subscribed(session: AsyncSession, *, tenant_id: UUID) -> None:
+async def mark_subscribed(session: AsyncSession, *, tenant_id: UUID | None) -> None:
     await _fail_soft(
         session, "mark_subscribed", lambda: _advance(session, tenant_id, STAGE_SUBSCRIBED)
     )
 
 
-async def mark_paid(session: AsyncSession, *, tenant_id: UUID) -> None:
+async def mark_paid(session: AsyncSession, *, tenant_id: UUID | None) -> None:
     await _fail_soft(session, "mark_paid", lambda: _advance(session, tenant_id, STAGE_PAID))
 
 
-async def mark_lost(session: AsyncSession, *, tenant_id: UUID) -> None:
+async def mark_lost(session: AsyncSession, *, tenant_id: UUID | None) -> None:
     """Only a lead that never paid can be lost."""
     await _fail_soft(session, "mark_lost", lambda: _advance(session, tenant_id, STAGE_LOST))
 
@@ -235,3 +245,62 @@ async def on_stripe_event(
             await mark_paid(session, tenant_id=tenant_id)
     elif event_type == "customer.subscription.deleted" and entitlement_status == "canceled":
         await mark_lost(session, tenant_id=tenant_id)
+
+
+# --- Admin reads and actions (not fail-soft: an admin wants to see the error) ----------
+
+
+def _lead_out(lead: InboundLead, *, now: datetime) -> AdminInboundLeadOut:
+    # `AdminInboundLeadOut` is the whitelist (`extra="ignore"`); `abandoned` is derived.
+    columns = {column.key: getattr(lead, column.key) for column in InboundLead.__table__.columns}
+    return AdminInboundLeadOut(**columns, abandoned=is_abandoned(lead, now=now))
+
+
+async def _get_lead(session: AsyncSession, lead_id: UUID) -> InboundLead:
+    lead = await session.get(InboundLead, lead_id)
+    if lead is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "inbound_lead_not_found")
+    return lead
+
+
+async def list_leads(
+    session: AsyncSession,
+    *,
+    stage: str | None,
+    abandoned: bool | None,
+    skip: int,
+    limit: int,
+    now: datetime | None = None,
+) -> tuple[list[AdminInboundLeadOut], int]:
+    """One page of leads, most recent activity first, plus the total matching the filters."""
+    now = now or datetime.now(UTC)
+    filters: list[ColumnElement[bool]] = []
+    if stage is not None:
+        filters.append(InboundLead.stage == stage)
+    if abandoned is not None:
+        clause = abandoned_clause(now)
+        filters.append(clause if abandoned else not_(clause))
+    total = await session.scalar(select(func.count()).select_from(InboundLead).where(*filters)) or 0
+    rows = await session.scalars(
+        select(InboundLead)
+        .where(*filters)
+        .order_by(InboundLead.last_activity_at.desc(), InboundLead.id)
+        .offset(skip)
+        .limit(limit)
+    )
+    return [_lead_out(lead, now=now) for lead in rows], total
+
+
+async def set_contact_status(
+    session: AsyncSession, lead_id: UUID, contact_status: str
+) -> AdminInboundLeadOut:
+    lead = await _get_lead(session, lead_id)
+    lead.contact_status = contact_status
+    await session.commit()
+    return _lead_out(lead, now=datetime.now(UTC))
+
+
+async def delete_lead(session: AsyncSession, lead_id: UUID) -> None:
+    lead = await _get_lead(session, lead_id)
+    await session.delete(lead)
+    await session.commit()

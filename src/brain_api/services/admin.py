@@ -22,6 +22,7 @@ from brain_api.core.security import create_access_token, hash_password
 from brain_api.models import (
     DemoRequest,
     Entitlement,
+    InboundLead,
     PrecheckAccountLink,
     PrivacyRequest,
     RefreshToken,
@@ -214,8 +215,9 @@ async def delete_tenant(session: AsyncSession, tenant_id: UUID) -> TenantDeletio
     (tests, no FK enforcement) and Postgres (prod) — the same robustness rationale as
     `list_tenants`. `privacy_requests` are LGPD audit rows that must OUTLIVE the account,
     so their `requested_by` is nulled rather than the row deleted (matching the column's
-    own `ON DELETE SET NULL`). The secretaria leg runs AFTER the brain commit and is
-    best-effort: it can never resurrect or block the brain deletion.
+    own `ON DELETE SET NULL`); an `inbound_leads` row is detached the same way (kept, tenant
+    nulled) because it records that the person reached us. The secretaria leg runs AFTER the
+    brain commit and is best-effort: it can never resurrect or block the brain deletion.
     """
     tenant = await session.get(Tenant, tenant_id)
     if tenant is None:
@@ -257,6 +259,12 @@ async def delete_tenant(session: AsyncSession, tenant_id: UUID) -> TenantDeletio
     )
     counts["signup_intents"] = await _bulk_delete(
         session, SignupIntent, SignupIntent.tenant_id == tenant_id
+    )
+
+    # The inbound lead is the prospecting record: it outlives the clinic with no tenant.
+    # (Postgres does this through `ON DELETE SET NULL`; SQLite does not enforce FKs.)
+    await session.execute(
+        sa_update(InboundLead).where(InboundLead.tenant_id == tenant_id).values(tenant_id=None)
     )
 
     await session.delete(tenant)

@@ -62,6 +62,7 @@ ADMIN_GET_ROUTES = [
     "/admin/tenants",
     "/admin/users",
     "/admin/demo_requests",
+    "/admin/inbound-leads",
     "/admin/anamneses",
     "/admin/metrics",
     f"/admin/tenants/{MISSING_ID}",

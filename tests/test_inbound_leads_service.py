@@ -119,6 +119,10 @@ async def test_first_privacy_acceptance_wins(db_session):
 
 async def test_checkout_started_records_the_new_selection_and_activity(db_session):
     tenant_id = await _verified(db_session)
+    # Backdated: two consecutive now() calls can return the same value on Windows.
+    lead = await _lead(db_session)
+    lead.last_activity_at = datetime.now(UTC) - timedelta(hours=1)
+    await db_session.commit()
     before = (await _lead(db_session)).last_activity_at
 
     await mark_checkout_started(db_session, tenant_id=tenant_id, catalog_ids=["precheck_basic"])
@@ -196,6 +200,29 @@ async def test_writers_without_a_lead_row_are_noops(db_session, log_spy):
     await record_privacy_acceptance(db_session, tenant_id=tenant_id, version="2026-12-07")
 
     assert await _leads(db_session) == []
+    assert log_spy == []
+
+
+async def test_writers_without_a_tenant_leave_detached_leads_alone(db_session, log_spy):
+    """Deleting a clinic leaves its lead with no tenant; `tenant_id=None` must not match it."""
+    await _verified(db_session)
+    lead = await _lead(db_session)
+    lead.tenant_id = None
+    lead.last_activity_at = datetime.now(UTC) - timedelta(hours=1)
+    await db_session.commit()
+    before = (await _lead(db_session)).last_activity_at
+
+    await mark_checkout_started(db_session, tenant_id=None, catalog_ids=["ehr"])
+    await mark_subscribed(db_session, tenant_id=None)
+    await mark_paid(db_session, tenant_id=None)
+    await mark_lost(db_session, tenant_id=None)
+    await record_privacy_acceptance(db_session, tenant_id=None, version="2026-12-07")
+
+    lead = await _lead(db_session)
+    assert lead.stage == "verified" and lead.catalog_ids == ["secretaria_basico"]
+    assert lead.last_activity_at == before
+    assert lead.consent_at is None and lead.consent_version is None
+    assert lead.subscribed_at is None and lead.first_paid_at is None
     assert log_spy == []
 
 

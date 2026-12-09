@@ -394,6 +394,45 @@ class AdminDemoRequestPatchIn(BaseModel):
     status: Literal["contacted", "converted", "dismissed"]
 
 
+# --- Inbound signup leads (TASK-115) ---------------------------------------
+
+
+class AdminInboundLeadOut(BaseModel):
+    """A person who proved an e-mail in the public signup, and how far they got.
+
+    Built by the service (`abandoned` is derived from the stage and the last activity, not
+    stored). Carries contact data typed into the form: it is for the admin table only and
+    never goes into a log line.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: UUID
+    email: str
+    name: str
+    clinic_name: str
+    phone: str
+    catalog_ids: list[str]
+    tenant_id: UUID | None
+    stage: str
+    created_at: datetime
+    last_activity_at: datetime
+    subscribed_at: datetime | None
+    first_paid_at: datetime | None
+    consent_at: datetime | None
+    consent_version: str | None
+    contact_status: str
+    abandoned: bool
+
+
+class AdminInboundLeadPatchIn(BaseModel):
+    """Record what the team did about a lead. Nothing else is editable."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    contact_status: Literal["new", "contacted", "converted", "dismissed"]
+
+
 # --- Doctor-mode impersonation ("Modo médico") -----------------------------
 
 

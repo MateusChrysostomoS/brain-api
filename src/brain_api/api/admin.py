@@ -9,9 +9,10 @@ Responses serialize through whitelisted `*Out` schemas (no `password_hash`, no
 (`principal.user_id`) — never the email, token, or password.
 """
 
+from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from brain_api.api.deps import Principal, get_current_principal, require_role
@@ -23,6 +24,8 @@ from brain_api.schemas.admin import (
     AdminContactEmailOut,
     AdminDemoRequestOut,
     AdminDemoRequestPatchIn,
+    AdminInboundLeadOut,
+    AdminInboundLeadPatchIn,
     AdminTenantCreateIn,
     AdminTenantCreateOut,
     AdminTenantDeleteOut,
@@ -40,6 +43,7 @@ from brain_api.schemas.admin import (
 from brain_api.schemas.secretaria import SecretariaResetIn
 from brain_api.services import (
     admin as admin_service,
+    inbound_leads,
     precheck_client,
     professional_capacity,
     secretaria_client,
@@ -349,6 +353,78 @@ async def patch_demo_request(
         new_status=patch.status,
     )
     return result
+
+
+# --- Inbound signup leads (TASK-115) ---------------------------------------
+# The contact data a lead typed (e-mail, name, phone, clinic name) is returned to the admin
+# but never logged: the log lines below carry only ids.
+
+_LEAD_NOT_FOUND = {404: {"description": "`inbound_lead_not_found`."}}
+
+
+@router.get(
+    "/inbound-leads",
+    response_model=Page[AdminInboundLeadOut],
+    summary="List inbound signup leads",
+)
+async def list_inbound_leads(
+    stage: Literal["verified", "checkout_started", "subscribed", "paid", "lost"] | None = Query(
+        None
+    ),
+    abandoned: bool | None = Query(None),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=100),
+    session: AsyncSession = Depends(get_session),
+) -> Page[AdminInboundLeadOut]:
+    """People who verified an e-mail in the public signup, most recent activity first.
+    `abandoned` = still verified/checkout_started and idle for 24h or more."""
+    items, total = await inbound_leads.list_leads(
+        session, stage=stage, abandoned=abandoned, skip=skip, limit=limit
+    )
+    return Page(items=items, total=total, skip=skip, limit=limit)
+
+
+@router.patch(
+    "/inbound-leads/{lead_id}",
+    response_model=AdminInboundLeadOut,
+    summary="Update what the team did about an inbound lead",
+    responses=_LEAD_NOT_FOUND,
+)
+async def patch_inbound_lead(
+    lead_id: UUID,
+    patch: AdminInboundLeadPatchIn,
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> AdminInboundLeadOut:
+    """Set `contact_status`; the funnel stage is never editable by hand."""
+    result = await inbound_leads.set_contact_status(session, lead_id, patch.contact_status)
+    logger.info(
+        "admin_inbound_lead_updated",
+        actor_user_id=principal.user_id,
+        lead_id=str(lead_id),
+        contact_status=patch.contact_status,
+    )
+    return result
+
+
+@router.delete(
+    "/inbound-leads/{lead_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_class=Response,
+    summary="Delete an inbound lead",
+    responses=_LEAD_NOT_FOUND,
+)
+async def delete_inbound_lead(
+    lead_id: UUID,
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    """Permanently remove the lead (IRREVERSIBLE). Logged at WARNING with ids only."""
+    await inbound_leads.delete_lead(session, lead_id)
+    logger.warning(
+        "admin_inbound_lead_deleted", actor_user_id=principal.user_id, lead_id=str(lead_id)
+    )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 # --- Doctor-mode impersonation ("Modo médico") -----------------------------

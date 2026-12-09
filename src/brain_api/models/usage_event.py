@@ -12,7 +12,7 @@ single `session.get`, mirroring `ProcessedStripeEvent`'s natural-key dedupe patt
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, func
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, func, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from brain_api.core.database import Base
@@ -28,6 +28,14 @@ class UsageEvent(Base):
         # quota check performs, potentially on every consultation attempt (precheck-
         # billing round; migration 0010_precheck_billing).
         Index("ix_usage_events_tenant_feature_created", "tenant_id", "feature", "created_at"),
+        # Backs the Stripe meter-delivery sweep (TASK-115, migration 0046): only the rows
+        # still waiting to be sent are indexed, so the index stays tiny.
+        Index(
+            "ix_usage_events_stripe_pending",
+            "stripe_status",
+            "stripe_next_attempt_at",
+            postgresql_where=text("stripe_status = 'pending'"),
+        ),
     )
 
     # Caller-supplied idempotency key, e.g. "reminder:24h:<appointment_id>".
@@ -38,3 +46,16 @@ class UsageEvent(Base):
     feature: Mapped[str] = mapped_column(String(32), nullable=False)
     amount: Mapped[int] = mapped_column(Integer, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    # --- Stripe meter delivery (TASK-115, migration 0046). All nullable/defaulted: legacy
+    # writers and old rows keep working; NULL stripe_status = not a Stripe-delivered feature.
+    # When the usage happened (e.g. the appointment moment), as opposed to when the row landed.
+    occurred_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # pending | sent | skipped
+    stripe_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    stripe_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    stripe_next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    stripe_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    stripe_skip_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)

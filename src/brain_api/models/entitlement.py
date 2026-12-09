@@ -83,6 +83,12 @@ class Entitlement(Base):
     cancel_scheduled_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # Trial window of the live subscription (TASK-115, migration 0046); NULL = none/unknown.
+    trial_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    trial_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Catalog feature keys whose METERED price is on the live subscription
+    # (e.g. ["booked_appointments"]); NULL = unknown/none. Reassign the whole list.
+    stripe_metered_prices: Mapped[list | None] = mapped_column(JSON, nullable=True)
     checkout_window: Mapped[int | None] = mapped_column(Integer, nullable=True)
     checkout_requests: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 

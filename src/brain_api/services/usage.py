@@ -13,12 +13,15 @@ same forward/fail-soft mechanics; only the configured Stripe Meter `event_name` 
 (`_METER_EVENT_SETTINGS` below).
 """
 
-from fastapi import HTTPException
+from datetime import UTC, datetime
+
+from fastapi import HTTPException, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from brain_api.config import get_settings
 from brain_api.core.logging import get_logger
-from brain_api.models import Entitlement, UsageEvent
+from brain_api.models import Entitlement, Tenant, UsageEvent
 from brain_api.schemas.internal import UsageEventIn
 from brain_api.services import billing, catalog
 
@@ -34,28 +37,55 @@ _METER_EVENT_SETTINGS: dict[str, str] = {
 }
 
 
+def _matches(existing: UsageEvent, payload: UsageEventIn) -> bool:
+    """Same idempotency key AND same (tenant, feature, amount) = a genuine replay."""
+    return (
+        existing.tenant_id == payload.tenant_id
+        and existing.feature == payload.feature
+        and existing.amount == payload.amount
+    )
+
+
 async def record_usage(session: AsyncSession, payload: UsageEventIn) -> bool:
     """Apply one usage event: idempotent ledger insert + entitlement counter increment.
 
-    Returns `False` (no-op) when `payload.event_id` was already recorded — events get
-    redelivered by callers and must not double-count. Otherwise inserts the ledger row
-    AND increments `entitlements.usage[feature]` in the SAME transaction (one commit),
-    so the marker and the counter can never drift apart; upserts the entitlement row if
-    the tenant doesn't have one yet (mirrors `services/admin.py::update_entitlement`).
+    Returns `False` (no-op) when `payload.event_id` was already recorded for the SAME
+    `(tenant_id, feature, amount)` — events get redelivered by callers and must not
+    double-count. The same id with a DIFFERENT triple is a caller bug (or a cross-tenant
+    key collision): `409 usage_event_conflict`, nothing touched, and the body never names
+    the other tenant. An unknown tenant is `404 tenant_not_found` before any write.
+    Otherwise inserts the ledger row AND increments `entitlements.usage[feature]` in the
+    SAME transaction (one commit), so the marker and the counter can never drift apart;
+    upserts the entitlement row if the tenant doesn't have one yet (mirrors
+    `services/admin.py::update_entitlement`).
+
+    `booked_appointments` rows are written `pending` (due now) for the Stripe delivery
+    sweep; this function never sends them (TASK-115 Plan 2).
     """
-    if await session.get(UsageEvent, payload.event_id) is not None:
-        return False
+    existing = await session.get(UsageEvent, payload.event_id)
+    if existing is not None:
+        return _replay_or_conflict(existing, payload)
 
-    session.add(
-        UsageEvent(
-            id=payload.event_id,
-            tenant_id=payload.tenant_id,
-            feature=payload.feature,
-            amount=payload.amount,
-        )
-    )
+    if await session.get(Tenant, payload.tenant_id) is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "tenant_not_found")
 
+    # Read BEFORE adding anything: a query autoflushes pending rows, which would raise a
+    # duplicate-key error here instead of at the guarded commit below.
     ent = await session.get(Entitlement, payload.tenant_id)
+
+    event = UsageEvent(
+        id=payload.event_id,
+        tenant_id=payload.tenant_id,
+        feature=payload.feature,
+        amount=payload.amount,
+        occurred_at=payload.occurred_at,
+    )
+    if payload.feature == catalog.LIMIT_BOOKED_APPOINTMENTS:
+        event.stripe_status = "pending"
+        event.stripe_attempts = 0
+        event.stripe_next_attempt_at = datetime.now(UTC)
+    session.add(event)
+
     if ent is None:
         ent = Entitlement(tenant_id=payload.tenant_id)
         session.add(ent)
@@ -65,7 +95,15 @@ async def record_usage(session: AsyncSession, payload: UsageEventIn) -> bool:
     current = (ent.usage or {}).get(payload.feature, 0)
     ent.usage = {**(ent.usage or {}), payload.feature: current + payload.amount}
 
-    await session.commit()
+    try:
+        await session.commit()
+    except IntegrityError:
+        # A concurrent delivery of the same event won the insert: treat it like a replay.
+        await session.rollback()
+        winner = await session.get(UsageEvent, payload.event_id)
+        if winner is None:
+            raise
+        return _replay_or_conflict(winner, payload)
 
     logger.info(
         "usage_recorded",
@@ -83,6 +121,17 @@ async def record_usage(session: AsyncSession, payload: UsageEventIn) -> bool:
     # `ent.limits[feature]` here (see stripe-billing-entitlements: quota alerts / upsell
     # trigger). Not implemented yet.
     return True
+
+
+def _replay_or_conflict(existing: UsageEvent, payload: UsageEventIn) -> bool:
+    if _matches(existing, payload):
+        return False
+    logger.warning(
+        "usage_event_conflict",
+        event_id=payload.event_id,
+        tenant_id=str(payload.tenant_id),
+    )
+    raise HTTPException(status.HTTP_409_CONFLICT, "usage_event_conflict")
 
 
 async def _forward_meter_event(ent: Entitlement, amount: int, event_name: str | None) -> None:

@@ -436,7 +436,17 @@ async def internal_staff_roles(
     "/usage-events",
     response_model=UsageEventOut,
     summary="Record one usage event (internal, metering leg)",
-    responses=_INTERNAL_RESPONSES,
+    responses={
+        **_INTERNAL_RESPONSES,
+        404: {"description": "Unknown tenant (`tenant_not_found`); nothing was written."},
+        409: {
+            "description": (
+                "`usage_event_conflict`: this `event_id` already exists for a different "
+                "(tenant, feature, amount). Nothing was touched. Callers treat it as "
+                "delivered (the original event stands)."
+            )
+        },
+    },
 )
 async def create_usage_event(
     payload: UsageEventIn,
@@ -449,6 +459,14 @@ async def create_usage_event(
     "reminder:24h:<appointment_id>"): a replayed event is `200 {"recorded": false}`, not
     an error, and does NOT double-increment `entitlements.usage`. `feature` is validated
     against the catalog's `LIMIT_KEYS` at the schema layer (422 on an unknown feature).
+
+    `booked_appointments` (TASK-115, per-appointment billing) has a strict contract:
+    `amount == 1`, `event_id == "appt:<lowercase uuid>"`, and an aware `occurred_at` (the
+    appointment start, normalised to UTC, at most 5 minutes in the future) — otherwise 422.
+    Its ledger row is stored `pending` for the Stripe delivery sweep. An unknown tenant is
+    `404 tenant_not_found`; the same `event_id` with a different tenant/feature/amount is
+    `409 usage_event_conflict` (the caller counts that as delivered; secretarIA owns the
+    retry), without naming the other tenant.
     """
     recorded = await record_usage(session, payload)
     return UsageEventOut(recorded=recorded)

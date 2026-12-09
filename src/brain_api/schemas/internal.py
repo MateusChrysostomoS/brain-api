@@ -6,7 +6,7 @@ arrives in the request body, is validated in-memory, and only booleans/ids leave
 """
 
 import re
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -22,6 +22,10 @@ from pydantic import (
 from brain_api.services import catalog
 
 _PHONE_RE = re.compile(r"^\d{8,15}$")
+#: `booked_appointments` event ids: "appt:" + canonical lowercase UUID (SPEC 6.5).
+_APPT_EVENT_ID_RE = re.compile(r"appt:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+#: Tolerated caller clock skew for `occurred_at` in the future.
+_OCCURRED_AT_MAX_SKEW = timedelta(minutes=5)
 
 
 class HubTokenVerifyIn(BaseModel):
@@ -108,6 +112,9 @@ class UsageEventIn(BaseModel):
     feature: str
     amount: int = Field(ge=1, le=10000)
     event_id: str = Field(min_length=1, max_length=128)
+    #: When the usage happened (TASK-115: the appointment start). Required for — and only
+    #: meaningful to — `booked_appointments`; legacy features may omit it and it is ignored.
+    occurred_at: datetime | None = None
 
     @field_validator("feature")
     @classmethod
@@ -115,6 +122,25 @@ class UsageEventIn(BaseModel):
         if v not in catalog.LIMIT_KEYS:
             raise ValueError(f"unknown feature {v!r}; known: {sorted(catalog.LIMIT_KEYS)}")
         return v
+
+    @model_validator(mode="after")
+    def _booked_appointments_contract(self) -> "UsageEventIn":
+        """Strict per-appointment contract (SPEC 6.5/7.5): one event = one appointment."""
+        if self.feature != catalog.LIMIT_BOOKED_APPOINTMENTS:
+            return self
+        if self.amount != 1:
+            raise ValueError("booked_appointments requires amount == 1")
+        if not _APPT_EVENT_ID_RE.fullmatch(self.event_id):
+            raise ValueError("booked_appointments event_id must be 'appt:<lowercase uuid>'")
+        if self.occurred_at is None:
+            raise ValueError("booked_appointments requires occurred_at")
+        if self.occurred_at.tzinfo is None or self.occurred_at.utcoffset() is None:
+            raise ValueError("occurred_at must be timezone-aware")
+        occurred = self.occurred_at.astimezone(UTC)
+        if occurred > datetime.now(UTC) + _OCCURRED_AT_MAX_SKEW:
+            raise ValueError("occurred_at must not be in the future")
+        self.occurred_at = occurred
+        return self
 
 
 class UsageEventOut(BaseModel):

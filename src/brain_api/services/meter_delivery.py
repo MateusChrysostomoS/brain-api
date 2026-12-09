@@ -216,11 +216,12 @@ async def deliver_one(session: AsyncSession, event_id: str, now: datetime | None
 
     # A send whose outcome is unknown and is older than Stripe's dedup window must never be
     # repeated (a resend would be counted twice): checked before any Wait/Send outcome.
+    # A row with an unknown-outcome send is NEVER labelled `too_old` either (review M1): Stripe
+    # may already have counted it, so an operator must not read it as "never billed".
     started = _aware(ev.stripe_send_started_at)
-    if (
-        not isinstance(decision, Skip)
-        and started is not None
-        and now - started > _UNKNOWN_OUTCOME_MAX_AGE
+    if started is not None and (
+        decision == Skip("too_old")
+        or (not isinstance(decision, Skip) and now - started > _UNKNOWN_OUTCOME_MAX_AGE)
     ):
         decision = Skip("needs_reconciliation")
 
@@ -231,6 +232,15 @@ async def deliver_one(session: AsyncSession, event_id: str, now: datetime | None
         await session.commit()
         if decision.reason in ("needs_reconciliation", "too_old"):
             logger.error(f"meter_event_{decision.reason}", tenant_id=tenant_id, event_id=event_id)
+        elif (
+            decision.reason == "no_metered_price"
+            and ent is not None
+            and ent.secretaria_enabled
+            and ent.status == "active"
+        ):
+            # Review L1: a paying secretarIA clinic SHOULD be metered (price rotated in Stripe
+            # but not in STRIPE_PRICE_MAP?): this appointment is permanently unbilled.
+            logger.warning("meter_event_no_metered_price", tenant_id=tenant_id, event_id=event_id)
         else:
             logger.info(
                 "meter_event_skipped",

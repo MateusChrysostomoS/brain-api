@@ -455,6 +455,92 @@ async def test_503_unconfigured_then_later_is_still_sent(factory, meter_on, monk
     assert len(stripe.requests) == 1
 
 
+@pytest.mark.parametrize("later", [timedelta(days=40), timedelta(hours=2)])
+async def test_too_old_after_unknown_outcome_needs_reconciliation(
+    factory, meter_on, monkeypatch, later
+):
+    """Review M1: a send that timed out (outcome unknown) must never be labelled `too_old`
+    afterwards — Stripe may already have counted it. Whether the mark is older than the 23 h
+    window (40 days later) or not (a row that crosses the 35-day line 2 h later)."""
+    stripe = FakeStripe(monkeypatch, httpx.ReadTimeout("lost"))
+    created = NOW - timedelta(days=34, hours=23)
+    event_id = await _seed(factory, occurred_at=created, created_at=created)
+
+    assert await _deliver(factory, event_id) == "pending"
+    assert _aware((await _get(factory, event_id)).stripe_send_started_at) == NOW
+
+    with capture_logs() as logs:
+        assert await _deliver(factory, event_id, now=NOW + later) == "skipped"
+
+    assert (await _get(factory, event_id)).stripe_skip_reason == "needs_reconciliation"
+    assert len(stripe.requests) == 1
+    entry = next(e for e in logs if e["event"] == "meter_event_needs_reconciliation")
+    assert entry["log_level"] == "error"
+    assert not [e for e in logs if e["event"] == "meter_event_too_old"]
+
+
+@pytest.mark.parametrize("second", ["http_400", "unconfigured_503"])
+async def test_unknown_outcome_mark_survives_later_definite_failure(
+    factory, meter_on, monkeypatch, second
+):
+    """Review T8-r2: timeout (mark set) -> a later definite 4xx or 503 (the request never
+    left) -> after 23 h no request is sent and the row needs reconciliation: the FIRST
+    unknown-outcome mark is not cleared by a later attempt's definite refusal."""
+    stripe = FakeStripe(
+        monkeypatch,
+        httpx.ReadTimeout("lost"),
+        _stripe_error(400, "parameter_missing", "Missing event_name."),
+    )
+    event_id = await _seed(factory)
+
+    assert await _deliver(factory, event_id) == "pending"
+    if second == "unconfigured_503":
+        install_fake_settings(monkeypatch, STRIPE_SECRET_KEY="")
+    assert await _deliver(factory, event_id, now=NOW + timedelta(hours=1)) == "pending"
+    assert _aware((await _get(factory, event_id)).stripe_send_started_at) == NOW
+
+    sent_before = len(stripe.requests)
+    stripe = FakeStripe(monkeypatch)  # Stripe reachable and configured again
+    assert await _deliver(factory, event_id, now=NOW + timedelta(hours=25)) == "skipped"
+
+    assert (await _get(factory, event_id)).stripe_skip_reason == "needs_reconciliation"
+    assert stripe.requests == []
+    assert sent_before == (2 if second == "http_400" else 1)
+
+
+async def test_no_metered_price_on_live_secretaria_logs_warning(factory, meter_on, monkeypatch):
+    """Review L1: a clinic that pays for secretarIA (enabled, active) but whose subscription
+    carries no metered appointments price is silently unbilled: WARNING, not INFO."""
+    FakeStripe(monkeypatch)
+    event_id = await _seed(factory, metered=[])
+    async with factory() as s:
+        ev = await s.get(UsageEvent, event_id)
+        ent = await s.get(Entitlement, ev.tenant_id)
+        ent.secretaria_enabled = True
+        await s.commit()
+
+    with capture_logs() as logs:
+        assert await _deliver(factory, event_id) == "skipped"
+
+    assert (await _get(factory, event_id)).stripe_skip_reason == "no_metered_price"
+    entry = next(e for e in logs if e["event"] == "meter_event_no_metered_price")
+    assert entry["log_level"] == "warning"
+    assert set(entry) == {"event", "log_level", "tenant_id", "event_id"}
+
+
+async def test_no_metered_price_without_secretaria_stays_info(factory, meter_on, monkeypatch):
+    FakeStripe(monkeypatch)
+    event_id = await _seed(factory, metered=[])  # secretaria_enabled defaults to False
+
+    with capture_logs() as logs:
+        assert await _deliver(factory, event_id) == "skipped"
+
+    entry = next(e for e in logs if e["event"] == "meter_event_skipped")
+    assert entry["log_level"] == "info"
+    assert entry["reason"] == "no_metered_price"
+    assert not [e for e in logs if e["event"] == "meter_event_no_metered_price"]
+
+
 async def test_waiting_row_is_not_killed_after_24h(factory, meter_on, monkeypatch):
     monkeypatch.setattr(get_settings(), "STRIPE_METER_EVENT_BOOKED_APPOINTMENTS", None)
     stripe = FakeStripe(monkeypatch)

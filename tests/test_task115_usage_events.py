@@ -212,6 +212,33 @@ async def test_event_id_reused_with_other_amount_or_feature_409(client, monkeypa
     assert await _usage(tenant, LIMIT_REMINDERS) == 3
 
 
+async def test_appt_event_id_reposted_with_other_feature_409(client, monkeypatch):
+    """Review T7-m1: the same `appt:<uuid>` re-posted as another feature (reminders, amount 1)
+    is a conflict, not a new event: 409 and nothing counted."""
+    _set_pair_key(monkeypatch)
+    tenant = (await _tenant_ids(client))[CLINIC_A]
+    body = _body(tenant)
+    assert (await client.post("/internal/usage-events", headers=KEY, json=body)).status_code == 200
+
+    resp = await client.post(
+        "/internal/usage-events",
+        headers=KEY,
+        json={
+            "tenant_id": tenant,
+            "feature": LIMIT_REMINDERS,
+            "amount": 1,
+            "event_id": body["event_id"],
+        },
+    )
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"] == "usage_event_conflict"
+    assert await _usage(tenant, LIMIT_REMINDERS) == 0
+    assert await _usage(tenant) == 1
+    assert await _count_rows() == 1
+    assert (await _row(body["event_id"])).feature == LIMIT_BOOKED_APPOINTMENTS
+
+
 async def test_unknown_tenant_404(client, monkeypatch):
     _set_pair_key(monkeypatch)
 

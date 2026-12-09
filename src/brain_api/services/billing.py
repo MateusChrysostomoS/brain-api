@@ -56,6 +56,7 @@ an "existing_tenant" checkout — is completely unaffected.
 import hashlib
 import hmac
 import json
+import re
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -174,6 +175,18 @@ def _parse_price_map(raw: str) -> dict[str, str]:
     unknown = set(normalized) - known - metered_known
     if unknown:
         raise ValueError(f"STRIPE_PRICE_MAP has unknown catalog ids: {sorted(unknown)}")
+    # TASK-115 security m2: a per-appointment metered price must be unique in the map, or the
+    # reverse lookup could read a flat/other item as "metered" (or the reverse). Only the NEW
+    # `*_metered_appointments` keys are checked: duplicates among older keys stay accepted so
+    # a deployed map does not start failing. The error names the KEYS, never the price id.
+    for key, price in normalized.items():
+        if not key.endswith(METERED_APPOINTMENTS_SUFFIX):
+            continue
+        clashing = sorted(k for k, v in normalized.items() if v == price and k != key)
+        if clashing:
+            raise ValueError(
+                f"STRIPE_PRICE_MAP reuses the price of {key} under other keys: {clashing}"
+            )
     return normalized
 
 
@@ -198,6 +211,27 @@ def catalog_id_for_price(price_id: str) -> str | None:
 
 
 # --- Stripe API calls (checkout + portal only; NEVER in a read path) --------
+
+
+#: Stripe object ids and e-mail addresses masked out of a LOGGED Stripe error message
+#: (TASK-115 security m1): Stripe echoes customer/price/subscription ids and e-mails in its
+#: `error.message`. Only the log line is redacted; `StripeApiError.message` keeps the raw text
+#: (callers match on it, e.g. the meter's duplicate-identifier check).
+_STRIPE_ID_RE = re.compile(r"\b(?:cus|price|sub|pm|seti|cs|si|in|pi)_[A-Za-z0-9_]+")
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def redact_stripe_message(message: str | None) -> str | None:
+    """`message` with Stripe ids (`cus_…`, `price_…`, `sub_…`, …) and e-mails masked."""
+    if message is None:
+        return None
+    masked = _EMAIL_RE.sub("[email]", message)
+    return _STRIPE_ID_RE.sub(lambda m: f"{m.group(0).split('_', 1)[0]}_[redacted]", masked)
+
+
+def _loggable(fields: dict[str, str | None]) -> dict[str, str | None]:
+    """`_stripe_error_fields` output safe for a log line (message redacted)."""
+    return {**fields, "error_message": redact_stripe_message(fields.get("error_message"))}
 
 
 def _stripe_error_fields(resp: httpx.Response) -> dict[str, str | None]:
@@ -285,7 +319,7 @@ async def _stripe_post(
             "stripe_api_error",
             path=path,
             upstream_status=resp.status_code,
-            **_stripe_error_fields(resp),
+            **_loggable(_stripe_error_fields(resp)),
         )
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "stripe_error")
     return resp.json()
@@ -322,7 +356,7 @@ async def _stripe_get(path: str) -> dict[str, Any]:
             "stripe_api_error",
             path=path,
             upstream_status=resp.status_code,
-            **_stripe_error_fields(resp),
+            **_loggable(_stripe_error_fields(resp)),
         )
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "stripe_error")
     return resp.json()
@@ -380,7 +414,9 @@ async def _stripe_post_or_raise(
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "stripe_unavailable") from exc
     if resp.status_code >= 400:
         fields = _stripe_error_fields(resp)
-        logger.warning("stripe_api_error", path=path, upstream_status=resp.status_code, **fields)
+        logger.warning(
+            "stripe_api_error", path=path, upstream_status=resp.status_code, **_loggable(fields)
+        )
         raise StripeApiError(
             resp.status_code,
             fields["error_code"],
@@ -818,6 +854,31 @@ def _id_of(value: Any) -> str | None:
     return str(value) if value else None
 
 
+def has_non_monthly_item(sub: dict[str, Any]) -> bool:
+    """True when ANY item of a live subscription is not billed monthly (TASK-115 review H1).
+
+    Two independent sources, so neither a missing `recurring` block nor an unmapped price id
+    hides a yearly item: Stripe's own `price.recurring.interval` (when present), and the
+    catalog plan the price id reverse-maps to (`PlanDef.interval`). Such a subscription carries
+    the yearly secretarIA plan; changing its items with a re-anchor or proration (PreCheck tier
+    upgrade, add-product) could invoice a new year or be refused — SPEC §2: "talk to us"."""
+    for item in (sub.get("items") or {}).get("data") or []:
+        if not isinstance(item, dict):
+            continue
+        price = item.get("price") or {}
+        if not isinstance(price, dict):
+            continue
+        interval = (price.get("recurring") or {}).get("interval")
+        if interval and interval != "month":
+            return True
+        price_id = price.get("id")
+        cid = catalog_id_for_price(str(price_id)) if price_id else None
+        plan = catalog.get_plan(cid) if cid else None
+        if plan is not None and plan.interval != "month":
+            return True
+    return False
+
+
 def _selection_for_product(req: AddProductRequest, tenant_id: UUID) -> CheckoutSelection:
     """The plan to buy for `req.product`, validated against the catalog and the price map.
 
@@ -879,6 +940,10 @@ async def _add_product_preflight(
         _refuse(409, "subscription_past_due", tenant_id=tenant_id, product=req.product)
     if live_status != "active":
         _refuse(409, "no_active_subscription", tenant_id=tenant_id, product=req.product)
+    if has_non_monthly_item(live):
+        # Review H1: a yearly item on the subscription (preview AND confirm, before any
+        # Stripe write) — "talk to us" until the Plan 5 sandbox proves the behaviour.
+        _refuse(409, "subscription_shape_unsupported", tenant_id=tenant_id, product=req.product)
 
     families = _families_from_subscription(live)
     if families is not None and req.product in families.carried:
@@ -1607,6 +1672,15 @@ async def upgrade_precheck_plan(
         or subscription.get("pause_collection")
     ):
         raise HTTPException(status.HTTP_409_CONFLICT, "no_active_subscription")
+    if has_non_monthly_item(subscription):
+        # Review H1: `billing_cycle_anchor=now` + `always_invoice` would re-anchor the YEARLY
+        # item too (a full new year invoiced, or Stripe refusing). Nothing written to Stripe.
+        logger.warning(
+            "precheck_upgrade_refused",
+            tenant_id=str(tenant_id),
+            reason="subscription_shape_unsupported",
+        )
+        raise HTTPException(status.HTTP_409_CONFLICT, "subscription_shape_unsupported")
     item_id: str | None = None
     for item in (subscription.get("items") or {}).get("data") or []:
         if (item.get("price") or {}).get("id") == current_price_id:
@@ -2695,6 +2769,17 @@ async def _apply_tenant_setup_checkout(
     sub_id = str(payload.get("id") or "")
     if not sub_id:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "subscription_without_id")
+    if payload.get("status") not in ("active", "trialing"):
+        # Review M3: the off-session first invoice needed 3DS / was declined. Nothing is
+        # granted (the status maps to `inactive`, fail closed) but the buyer already saw the
+        # success page: ERROR so someone follows up (UX decided in Plan 5).
+        logger.error(
+            "tenant_setup_subscription_incomplete",
+            tenant_id=tenant_id,
+            session_id=session_id,
+            subscription_id=sub_id,
+            subscription_status=str(payload.get("status")),
+        )
     last_event = await session.get(StripeSubscriptionEventOrder, sub_id)
     if last_event is not None and last_event.deleted:
         # Already deleted: its own webhook owns the row; never let this one rewrite it.

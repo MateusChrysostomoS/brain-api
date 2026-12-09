@@ -15,6 +15,7 @@ No real Stripe call: `_stripe_get` / `_stripe_post` are replaced by recording fa
 import json
 from uuid import UUID
 
+import pytest
 from structlog.testing import capture_logs
 
 from brain_api.models import Entitlement, ProcessedStripeEvent, Tenant
@@ -424,6 +425,66 @@ async def test_setup_webhook_reused_but_other_live_subscription_logs_error(clien
     ent = await _entitlement(tenant_b)
     assert ent.stripe_subscription_id == "sub_live_other"
     assert bridges == []
+
+
+@pytest.mark.parametrize("reused", [False, True], ids=["created", "reused"])
+async def test_setup_webhook_incomplete_subscription_logs_error(client, monkeypatch, reused):
+    """Review M3: the first yearly invoice needs 3DS / is declined -> subscription
+    `incomplete`, nothing granted (fail closed) — and an ERROR so someone follows up."""
+    _settings(monkeypatch)
+    _record_bridges(monkeypatch)
+    tenant_b = (await _tenant_ids(client))[CLINIC_B]
+    incomplete = {**_yearly_sub(tenant_b), "status": "incomplete"}
+    stripe = (_Stripe(listed=[incomplete]) if reused else _Stripe(created=incomplete)).install(
+        monkeypatch
+    )
+
+    with capture_logs() as logs:
+        resp = await _post_webhook(
+            client,
+            _event(
+                f"evt_ts_incomplete_{reused}",
+                "checkout.session.completed",
+                _setup_obj(tenant_b, "secretaria_anual"),
+            ),
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert len(stripe.posts) == (0 if reused else 1)
+    [entry] = [e for e in logs if e["event"] == "tenant_setup_subscription_incomplete"]
+    assert entry["log_level"] == "error"
+    assert set(entry) == {
+        "event",
+        "log_level",
+        "tenant_id",
+        "session_id",
+        "subscription_id",
+        "subscription_status",
+    }
+    assert entry["subscription_id"] == "sub_y1"
+    assert entry["subscription_status"] == "incomplete"
+    ent = await _entitlement(tenant_b)
+    assert ent.secretaria_enabled is False  # nothing granted on an unpaid subscription
+
+
+async def test_setup_webhook_active_subscription_logs_no_incomplete_error(client, monkeypatch):
+    _settings(monkeypatch)
+    _record_bridges(monkeypatch)
+    tenant_b = (await _tenant_ids(client))[CLINIC_B]
+    _Stripe(created=_yearly_sub(tenant_b)).install(monkeypatch)
+
+    with capture_logs() as logs:
+        resp = await _post_webhook(
+            client,
+            _event(
+                "evt_ts_active_no_err",
+                "checkout.session.completed",
+                _setup_obj(tenant_b, "secretaria_anual"),
+            ),
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert not [e for e in logs if e["event"] == "tenant_setup_subscription_incomplete"]
 
 
 async def _assert_nothing_committed(tenant_id: str, event_id: str) -> None:

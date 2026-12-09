@@ -228,15 +228,15 @@ class Settings(BaseSettings):
     # the way subscription mode does (which reads it off the prices) — omitting it makes
     # Stripe reject the request outright. Drives which payment methods the page offers.
     STRIPE_SETUP_CURRENCY: str = "brl"
-    # Trial length (days) when > 0, applied in two shapes: as
-    # subscription_data[trial_period_days] on every subscription-mode Checkout Session
-    # (services/billing.py::_apply_trial, the authenticated upsell), and as a TOP-LEVEL
-    # trial_period_days on the subscription the cold-signup webhook creates
+    # Trial length (days) when > 0, applied ONLY as a top-level trial_period_days on the
+    # subscription the cold-signup webhook creates for a plan with secretarIA
     # (services/billing.py::_create_subscription_for_signup — that path's Checkout Session
-    # is mode=setup and carries no subscription). Default 0/off; deploy sets it high
-    # enough (e.g. ~75) to outlast the onboarding retry window before Stripe would
-    # otherwise charge a still-unconnected tenant (services.billing.harden_charge ends
-    # the trial early once the tenant reaches 'ativo', regardless of this value).
+    # is mode=setup and carries no subscription). The authenticated monthly checkout and the
+    # yearly setup-mode flow never carry a trial (TASK-115: `_apply_trial` has no caller).
+    # The same value also sizes the WhatsApp test window (api/onboarding.py restart,
+    # services/onboarding_sync.py deadline), all inert at 0. Default 0/off, and the owner
+    # decided on 2026-12-09 to keep it 0 (no test period); when > 0,
+    # services.billing.harden_charge ends the trial early once the tenant reaches 'ativo'.
     STRIPE_TRIAL_PERIOD_DAYS: int = 0
 
     # Server-side LAUNCH GATE for `POST /billing/add-product` with product=secretaria

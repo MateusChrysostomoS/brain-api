@@ -12,11 +12,12 @@ Also here: the cold-signup flow sells the yearly plan unchanged (mixed-interval 
 No real Stripe call: `_stripe_get` / `_stripe_post` are replaced by recording fakes.
 """
 
+import json
 from uuid import UUID
 
 from structlog.testing import capture_logs
 
-from brain_api.models import Entitlement, Tenant
+from brain_api.models import Entitlement, ProcessedStripeEvent, Tenant
 from brain_api.services import billing, onboarding_sync
 from tests.billing_fakes import install_fake_settings, make_sub, set_entitlement
 from tests.signup_helpers import verified_signup
@@ -314,6 +315,8 @@ async def test_setup_webhook_tampered_catalog_ids_acks_without_charge(client, mo
     assert len(failures) == 1
     assert failures[0]["log_level"] == "error"
     assert failures[0]["reason"] == "unknown_addon:unknown"
+    async with _sessao() as session:  # acked: the dedup row is committed
+        assert await session.get(ProcessedStripeEvent, "evt_ts_tampered") is not None
     ent = await _entitlement(tenant_b)
     assert ent.stripe_subscription_id != "sub_y1"
     assert ent.stripe_customer_id != "cus_y1"
@@ -371,9 +374,108 @@ async def test_setup_webhook_missing_payment_method_propagates(client, monkeypat
     # Not acked: Stripe redelivers once the SetupIntent settles. Nothing was written.
     assert resp.status_code >= 500
     assert stripe.posts == []
+    await _assert_nothing_committed(tenant_b, "evt_ts_nopm")
+
+    # The SetupIntent settled: the SAME event redelivered now creates the subscription once.
+    stripe.payment_method = "pm_saved"
+    again = await _post_webhook(
+        client,
+        _event(
+            "evt_ts_nopm", "checkout.session.completed", _setup_obj(tenant_b, "secretaria_anual")
+        ),
+    )
+    assert again.status_code == 200, again.text
+    assert again.json() == {"received": True, "duplicate": False}
+    assert [path for path, _, _ in stripe.posts] == ["/v1/subscriptions"]
+    ent = await _entitlement(tenant_b)
+    assert ent.stripe_subscription_id == "sub_y1"
+    assert ent.stripe_customer_id == "cus_y1"
+
+
+async def test_setup_webhook_reused_but_other_live_subscription_logs_error(client, monkeypatch):
+    _settings(monkeypatch)
+    bridges = _record_bridges(monkeypatch)
+    tenant_b = (await _tenant_ids(client))[CLINIC_B]
+    await set_entitlement(
+        tenant_b,
+        plan="secretaria_basico",
+        status="active",
+        secretaria_enabled=True,
+        stripe_customer_id="cus_y1",
+        stripe_subscription_id="sub_live_other",
+    )
+    stripe = _Stripe(listed=[_yearly_sub(tenant_b)]).install(monkeypatch)
+
+    with capture_logs() as logs:
+        resp = await _post_webhook(
+            client,
+            _event(
+                "evt_ts_reuse_stale",
+                "checkout.session.completed",
+                _setup_obj(tenant_b, "secretaria_anual"),
+            ),
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert stripe.posts == []
+    errors = [e for e in logs if e["event"] == "tenant_setup_checkout_failed"]
+    assert len(errors) == 1 and errors[0]["log_level"] == "error"
+    assert errors[0]["reason"] == "other_live_subscription"
+    ent = await _entitlement(tenant_b)
+    assert ent.stripe_subscription_id == "sub_live_other"
+    assert bridges == []
+
+
+async def _assert_nothing_committed(tenant_id: str, event_id: str) -> None:
+    """No dedup row (Stripe's redelivery must re-run the handler) and no customer link."""
     async with _sessao() as session:
-        ent = await session.get(Entitlement, UUID(tenant_b))
+        assert await session.get(ProcessedStripeEvent, event_id) is None
+        ent = await session.get(Entitlement, UUID(tenant_id))
         assert ent is None or ent.stripe_customer_id != "cus_y1"
+
+
+async def test_setup_webhook_price_not_configured_is_not_acked(client, monkeypatch):
+    """Fail closed (spec §7.2): a 503 `price_not_configured` at webhook time is a config gap,
+    not a bad purchase — the card is saved, so acking would lose the purchase forever."""
+    from tests.billing_fakes import PRICE_MAP
+
+    _record_bridges(monkeypatch)
+    tenant_b = (await _tenant_ids(client))[CLINIC_B]
+    without_yearly = {k: v for k, v in PRICE_MAP.items() if not k.startswith("secretaria_anual")}
+    install_fake_settings(
+        monkeypatch,
+        STRIPE_SETUP_CURRENCY="brl",
+        STRIPE_SIGNUP_CHECKOUT_SUCCESS_URL=SIGNUP_SUCCESS,
+        STRIPE_PRICE_MAP=json.dumps(without_yearly),
+    )
+    stripe = _Stripe(created=_yearly_sub(tenant_b)).install(monkeypatch)
+    event = _event(
+        "evt_ts_unpriced", "checkout.session.completed", _setup_obj(tenant_b, "secretaria_anual")
+    )
+
+    with capture_logs() as logs:
+        resp = await _post_webhook(client, event)
+
+    assert resp.status_code >= 500
+    assert stripe.posts == [] and stripe.gets == []
+    failures = [e for e in logs if e["event"] == "tenant_setup_checkout_failed"]
+    assert len(failures) == 1 and failures[0]["log_level"] == "error"
+    assert failures[0]["reason"] == "price_not_configured:secretaria_anual"
+    await _assert_nothing_committed(tenant_b, "evt_ts_unpriced")
+
+    # The map is fixed: the SAME event redelivered creates the subscription exactly once.
+    _settings(monkeypatch)
+    again = await _post_webhook(client, event)
+    assert again.status_code == 200, again.text
+    assert again.json() == {"received": True, "duplicate": False}
+    assert [path for path, _, _ in stripe.posts] == ["/v1/subscriptions"]
+    ent = await _entitlement(tenant_b)
+    assert ent.stripe_subscription_id == "sub_y1"
+    assert ent.plan == "secretaria_anual"
+    # A further redelivery is a dedup no-op: no second subscription.
+    third = await _post_webhook(client, event)
+    assert third.json() == {"received": True, "duplicate": True}
+    assert len(stripe.posts) == 1
 
 
 async def test_setup_webhook_test_tenant_ignored(client, monkeypatch):

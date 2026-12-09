@@ -1326,7 +1326,8 @@ async def create_checkout_session(
     webhook creates the subscription (`_apply_tenant_setup_checkout`). Same guard, rate
     limit and idempotency key on both.
 
-    `tenant_id` rides in `metadata` AND `subscription_data.metadata` so every later
+    `tenant_id` rides in `metadata` (and, in subscription mode, `subscription_data.metadata`;
+    in setup mode the webhook stamps it on the subscription it creates) so every later
     subscription webhook can resolve the tenant without trusting anything client-side.
     An existing `stripe_customer_id` is reused so upgrades attach to the same customer.
 
@@ -2568,8 +2569,10 @@ async def _apply_tenant_setup_checkout(
     bridges post-commit); False when the event is acked with nothing applied.
 
     - WHAT was bought is re-derived from `metadata.catalog_ids` through `validate_selection`
-      (allow-list; no amount or price id is ever read from the event). 422/503 → ERROR
-      `tenant_setup_checkout_failed` and ack: nothing is created or charged.
+      (allow-list; no amount or price id is ever read from the event). Both log ERROR
+      `tenant_setup_checkout_failed`. A 422 (unknown/tampered ids) is acked, nothing is
+      created or charged. A 5xx (503 `price_not_configured:*`) propagates: not acked, so
+      Stripe redelivers once the price map is fixed (fail closed, spec §7.2).
     - Reuse first: a subscription of this customer whose `metadata.checkout_session_id` is
       this session was already created by an earlier delivery (crash before commit, or a
       redelivery after the 24 h idempotency window) — never POST a second one.
@@ -2596,6 +2599,11 @@ async def _apply_tenant_setup_checkout(
             session_id=session_id,
             reason=str(exc.detail),
         )
+        if exc.status_code >= 500:
+            # Fail closed (spec §7.2): a 503 `price_not_configured:*` is a config gap, not a
+            # bad purchase. The card is saved but no subscription exists, so an ack would lose
+            # the purchase; propagate (no ack, dedup row rolled back) so Stripe redelivers.
+            raise
         return False
 
     customer = str(obj["customer"]) if obj.get("customer") else None
@@ -2688,16 +2696,24 @@ async def _apply_tenant_setup_checkout(
     if not sub_id:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "subscription_without_id")
     last_event = await session.get(StripeSubscriptionEventOrder, sub_id)
-    if (last_event is not None and last_event.deleted) or _is_stale_subscription_event(
-        ent, sub_id, deleted=False
-    ):
-        # Already deleted (its own webhook owns the row) or another live subscription is
-        # the tenant's current one: never let this one rewrite it.
+    if last_event is not None and last_event.deleted:
+        # Already deleted: its own webhook owns the row; never let this one rewrite it.
         logger.warning(
             "stripe_event_stale_subscription",
             event_type="checkout.session.completed",
             tenant_id=tenant_id,
             subscription_id=sub_id,
+        )
+        return False
+    if _is_stale_subscription_event(ent, sub_id, deleted=False):
+        # Another live subscription is the tenant's current one: never let this one rewrite
+        # it. ERROR, not WARNING: this subscription may still be live and billing too.
+        logger.error(
+            "tenant_setup_checkout_failed",
+            tenant_id=tenant_id,
+            session_id=session_id,
+            subscription_id=sub_id,
+            reason="other_live_subscription",
         )
         return False
 

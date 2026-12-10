@@ -157,25 +157,39 @@ Outros logs novos: `precheck_upgrade_refused` e `billing_add_product_refused` co
 PreCheck ou adicionar produto: é "fale conosco". Os logs `stripe_api_error` mascaram ids da Stripe e e-mails
 na mensagem de erro.
 
-## Plano anual: primeira cobrança não concluída (investigado em 2026-12-10, SEM correção ainda)
+## Plano anual: primeira cobrança não concluída (implementado em 2026-12-10, só local)
 
-Reproduzido com um teste temporário (Stripe falsa), clínica existente, assinatura criada `incomplete`:
+**O problema.** O plano anual grava o cartão e a assinatura nasce no webhook. Se a primeira cobrança é
+recusada ou pede confirmação do banco, a assinatura fica `incomplete` por 23 h (depois vira
+`incomplete_expired` e a fatura é anulada) e quem comprou não era avisado.
 
-| Momento | Linha de direito | Novo checkout | E-mail |
-|---|---|---|---|
-| depois de `checkout.session.completed` | `inactive`, plano `free` | liberado | nenhum |
-| se `invoice.payment_failed` chegar depois | `past_due`, plano `free` | **bloqueado** (`has_active_subscription`) | chamado, mas não sai: clínica sem produto |
-| `customer.subscription.updated` → `incomplete_expired` | `inactive` | liberado | nenhum novo |
+**Escolha do dono:** e-mail **e** aviso na tela de cobrança, os dois levando à página de pagamento da Stripe
+(`hosted_invoice_url`). Vale para clínica existente e cadastro novo.
 
-- Quem compra volta para `success_url` = `/app?checkout=success`, que o brain-frontend leva a `/app/billing`
-  sem a query: a tela mostra a assinatura inativa, sem aviso e sem link para pagar.
-- Janela da Stripe: 23 h para pagar a primeira fatura (`hosted_invoice_url`); depois a assinatura vira
-  `incomplete_expired`, a fatura é anulada e é preciso comprar de novo. A Stripe não retenta sozinha.
-  Checkout hospedado não aceita intervalos mistos (anual + medido), então não dá para cobrar na página.
-- Liberado o novo checkout com a primeira fatura ainda pagável, a clínica consegue acabar com **duas**
-  assinaturas. A solução escolhida tem de tratar isso junto.
-- Cadastro anônimo anual tem a mesma causa: lá a página de sucesso já diz que não confirmou, sem link para pagar.
-- **Aguardando o dono** escolher o fluxo de aviso (e-mail, aviso na tela de cobrança, ambos).
+**O que entrou onde** (`services/pending_payment.py`; nada é gravado no banco, tudo é lido da Stripe):
+
+- `read_pending_payment` — aviso da tela (`GET /billing/pending-payment`) e do e-mail. Falha da Stripe = sem
+  aviso. Só consulta a Stripe se há `stripe_subscription_id`, o status não é `canceled` e a clínica não está
+  paga (ativa sem cortesia).
+- `is_pending` — trava de segunda compra: `POST /billing/checkout` responde `409 payment_pending`, e uma
+  segunda sessão de cartão concluída não cria assinatura (`reason=payment_pending`). Falha da Stripe = `502`.
+  Assinatura que a Stripe não conhece (`404`) não trava.
+- `notify_managers` — e-mail `first_charge_pending` aos gestores, depois do commit; clínica de teste não recebe.
+  Nunca derruba o webhook (e não faz `rollback`, que expiraria as linhas de quem chamou).
+- `services/billing.py`: `invoice.payment_failed` com `billing_reason=subscription_create` não marca
+  `past_due`; assinaturas criadas por nós levam `payment_settings[save_default_payment_method]=on_subscription`
+  (`SAVE_PAYING_CARD`), senão o cartão recusado continuaria sendo o cobrado depois; e
+  `incomplete_expired` em clínica com cortesia limpa o `stripe_subscription_id` (senão ela nunca mais compraria).
+
+**Limites deste trecho:**
+
+- Se a leitura da fatura falhar logo após criar a assinatura, o e-mail daquela compra não sai (o aviso na
+  tela continua aparecendo).
+- Uma aba de checkout **mensal** aberta antes de a cobrança anual ficar pendente ainda pode ser paga: dá para
+  ficar com as duas se a fatura anual também for paga dentro das 23 h.
+- Para cortesia, durante as 23 h o checkout responde `has_active_subscription` em vez de `payment_pending`.
+- Confirmar no sandbox (Plano 5): pagamento pela página da fatura liga o plano; o cartão usado vira o padrão
+  da assinatura; a expiração chega como `customer.subscription.updated`.
 
 ## Limites conhecidos
 

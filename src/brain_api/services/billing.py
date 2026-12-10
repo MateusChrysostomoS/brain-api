@@ -1413,6 +1413,38 @@ def success_url_for(base_url: str, return_to: str | None, *, carries_precheck: b
     return f"{head}{joiner}{query}{sep}{fragment}"
 
 
+SUPERSEDED_SIGNUP = "superseded_by_plan_checkout"
+
+
+async def _retire_abandoned_signup(intent: SignupIntent) -> None:
+    """Close an abandoned public signup so the clinic can buy from the plans page (TASK-115 F1).
+
+    The visitor proved the e-mail, got an account and left before paying; signed in again,
+    every plan checkout used to answer 409 `signup_checkout_required` with no way back to the
+    old payment page. Its Stripe page, if one was opened, is EXPIRED first, so it can never be
+    paid next to the new purchase; a page Stripe already completed is a payment in flight,
+    and the new purchase waits (409 `checkout_payment_processing`). The intent is marked
+    `failed` with `SUPERSEDED_SIGNUP`, and `_apply_signup_intent_checkout` ignores a late
+    completion of it. The caller's commit persists the row; a failure before that commit
+    leaves it `pending_payment` with a closed page, which the next attempt retires again.
+    """
+    if intent.stripe_session_id:
+        path = f"/v1/checkout/sessions/{intent.stripe_session_id}"
+        state = (await _stripe_get(path)).get("status")
+        if state == "open":
+            state = (await _stripe_post(f"{path}/expire", {})).get("status")
+        if state != "expired":
+            logger.warning(
+                "billing_checkout_refused",
+                tenant_id=str(intent.tenant_id),
+                reason="checkout_payment_processing",
+            )
+            raise HTTPException(status.HTTP_409_CONFLICT, "checkout_payment_processing")
+    intent.status = "failed"
+    intent.failure_reason = SUPERSEDED_SIGNUP
+    logger.info("signup_intent_superseded", intent_id=str(intent.id))
+
+
 async def create_checkout_session(
     session: AsyncSession,
     tenant_id: UUID,
@@ -1458,17 +1490,21 @@ async def create_checkout_session(
         raise HTTPException(status.HTTP_409_CONFLICT, "payment_pending")
 
     pending_signup = await session.scalar(
-        select(SignupIntent.id).where(
+        select(SignupIntent).where(
             SignupIntent.tenant_id == tenant_id,
             or_(
                 SignupIntent.status == "pending_payment",
                 SignupIntent.owner_account_id.is_not(None)
                 & (SignupIntent.status != "completed"),
             ),
-        ).limit(1)
+        ).limit(1).with_for_update().execution_options(populate_existing=True)
     )
     if pending_signup is not None:
-        raise HTTPException(409, "signup_checkout_required")
+        if pending_signup.owner_account_id is not None:
+            # A clinic created from a personal account resumes on its own page.
+            raise HTTPException(409, "signup_checkout_required")
+        # TASK-115 F1: an abandoned PUBLIC signup must not lock the clinic out of buying.
+        await _retire_abandoned_signup(pending_signup)
 
     plan = catalog.get_plan(selection.plan_id)
     # Ordinary purchases return to the account; console purchases use the public
@@ -2441,6 +2477,11 @@ async def _apply_signup_intent_checkout(
 
     if intent.owner_account_id is not None and obj.get("id") != intent.stripe_session_id:
         logger.warning("stripe_signup_event_obsolete_session", intent_id=str(intent_id))
+        return None
+    if intent.status == "failed" and intent.failure_reason == SUPERSEDED_SIGNUP:
+        # The clinic bought from the plans page instead (TASK-115 F1); its old signup page
+        # was expired, so this is a stale delivery. Subscribing here would charge twice.
+        logger.warning("stripe_signup_event_superseded", intent_id=str(intent_id))
         return None
 
     recovered_subscription = None

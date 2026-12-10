@@ -209,6 +209,19 @@ Duas falhas anteriores à TASK-115, achadas na revisão do Plano 2. LOCAL, sem p
   dobro; exige guardar o id da sessão ou criar o cliente na Stripe antes do checkout).
 - Sandbox (Plano 5): confirmar o `DELETE /v1/subscriptions/{id}` e a repetição da recarga com a mesma chave.
 
+## Reassinar depois de cancelar (2026-12-10, branch `task/TASK-115-resubscribe`)
+
+- **Erro (anterior à TASK-115, também na `main` em `b8acbf5`):** se o `checkout.session.completed` chegava antes
+  dos avisos da assinatura nova, a linha ficava com o id novo e o status `canceled` da anterior; a trava contra
+  avisos atrasados descartava então **todos** os avisos da nova. A clínica pagava e não recebia nada.
+- **Correção** (`billing.apply_stripe_event`): `canceled` com o mesmo id só descarta o aviso se a linha já
+  aplicou algum aviso daquela assinatura, ou se a Stripe não a reporta viva
+  (`billing._linked_subscription_is_live`). Assinatura excluída continua barrada pelo registro de exclusão.
+- **Clínica que já ficou presa:** volta sozinha no próximo `customer.subscription.updated` (renovação ou
+  qualquer alteração na assinatura). Reenviar o aviso antigo pela Stripe não adianta (id já processado).
+- **A correção não está na `main`:** vai junto com a TASK-115, ou precisa ser levada à parte.
+- Testes: `tests/test_billing_resubscribe.py`.
+
 ## Itens em aberto do SPEC (§10) que tocam a cobrança
 
 - Horário liberado e não reaproveitado **é cobrado** (a consulta continua de pé); a regra é aplicada pela

@@ -3055,6 +3055,10 @@ async def apply_stripe_event(
             or (event_created is not None and event_created < last_event.event_created)
         )
         formerly_canceled = sub_id == ent.stripe_subscription_id and ent.status == "canceled"
+        # A new subscription linked by `checkout.session.completed` before any of its events:
+        # the `canceled` is the previous one's. Never applied here + alive at Stripe = not dead.
+        if formerly_canceled and last_event is None:
+            formerly_canceled = not await _linked_subscription_is_live(session, ent)
         if (
             stale_order
             or formerly_canceled

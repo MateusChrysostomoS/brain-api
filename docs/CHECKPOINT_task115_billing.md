@@ -183,12 +183,31 @@ na mensagem de erro.
   `last_activity_at` do lead (o "abandonado" conta desde a criação da sessão).
 - Assinatura com item anual: add-product e subida de faixa do PreCheck respondem
   `409 subscription_shape_unsupported` (atendimento manual) até o Plano 5 provar o comportamento.
-- O Checkout de recarga do PreCheck (`billing.create_precheck_topup_checkout_session`) não tem chave de
-  idempotência (anterior a esta tarefa; pagamento avulso, sem cobrança dupla automática).
-- Uma clínica existente consegue abrir um checkout mensal e um anual ao mesmo tempo e pagar os dois (classe
-  anterior a esta tarefa). Se o anual for pago por último, o webhook bloqueia e nada é cobrado
-  (`tenant_setup_checkout_blocked`); se o mensal for pago por último, a própria Stripe cria e cobra uma
-  segunda assinatura — precisa de cancelamento e **reembolso manual**.
+- Dois links de pagamento de assinatura ainda podem ficar abertos ao mesmo tempo (ver "Cobrança em
+  dobro"): quem paga o segundo é cobrado uma vez nele e precisa de **reembolso manual**.
+
+## Cobrança em dobro (correções de 2026-12-10, branch `task/TASK-115-double-charge`)
+
+Duas falhas anteriores à TASK-115, achadas na revisão do Plano 2. LOCAL, sem push/deploy.
+
+- **Recarga do PreCheck** (`billing.create_precheck_topup_checkout_session`): agora tem chave de
+  idempotência (clínica + nº de recargas já creditadas + hora + conteúdo). Duas abas ou um reenvio recebem
+  a **mesma** página de pagamento; depois que a recarga é creditada, a próxima compra abre uma nova.
+  Quantidades diferentes abrem páginas diferentes. A virada de hora também abre outra: é o que limita por
+  quanto tempo a Stripe repete um erro guardado na chave.
+- **Duas assinaturas** (`billing._cancel_if_duplicate_checkout`): quando um checkout mensal pago chega e a
+  clínica já tem outra assinatura viva **na Stripe**, a nova é cancelada na hora e a linha não muda. Log
+  ERROR `duplicate_subscription_canceled` (`subscription_id` = a cancelada, `kept_subscription_id`):
+  **reembolsar à mão o primeiro pagamento da cancelada** — o cancelamento só para as renovações.
+- **Ordem inversa** (`billing._apply_tenant_setup_checkout`): o anual agora também pergunta à Stripe se a
+  assinatura já ligada está viva (`billing._linked_subscription_is_live`), porque o status local pode ainda
+  não ter sido atualizado; se estiver, nada é cobrado (`tenant_setup_checkout_blocked`).
+- **Avisos fora de ordem:** um `customer.subscription.created/updated` de OUTRO id, com o status local ainda
+  não vivo, só assume a linha se a assinatura ligada não estiver viva na Stripe — senão o segundo pagamento
+  passaria despercebido. Um id que a Stripe não conhece (resto de chaves de teste) conta como morto.
+- Fora daqui: invalidar o link de pagamento antigo ao abrir um novo (evitaria até o primeiro pagamento em
+  dobro; exige guardar o id da sessão ou criar o cliente na Stripe antes do checkout).
+- Sandbox (Plano 5): confirmar o `DELETE /v1/subscriptions/{id}` e a repetição da recarga com a mesma chave.
 
 ## Itens em aberto do SPEC (§10) que tocam a cobrança
 

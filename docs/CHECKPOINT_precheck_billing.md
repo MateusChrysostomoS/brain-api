@@ -132,6 +132,8 @@ rule.
 
 ### 5. Billing routes (`api/billing.py` + `services/billing.py`)
 
+- (2026-12-10) A sessão de recarga leva chave de idempotência (duas abas = a mesma página de
+  pagamento): [CHECKPOINT_task115_billing.md](CHECKPOINT_task115_billing.md), "Cobrança em dobro".
 - **`POST /billing/precheck/topup`** (`require_tenant`) body `{quantity}` → `{url}`. The
   **first `mode=payment`** Checkout Session in this codebase (every other session here is
   `mode=subscription` or, for cold signup, `mode=setup`). The top-up Price is **per unit**

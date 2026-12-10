@@ -68,7 +68,7 @@ import httpx
 from fastapi import HTTPException, status
 from jose import JWTError, jwt
 from jose.exceptions import ExpiredSignatureError
-from sqlalchemy import case, or_, select, text, update
+from sqlalchemy import case, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
@@ -325,7 +325,7 @@ async def _stripe_post(
     return resp.json()
 
 
-async def _stripe_get(path: str) -> dict[str, Any]:
+async def _stripe_get(path: str, *, missing_ok: bool = False) -> dict[str, Any]:
     """GET counterpart of `_stripe_post` (same 503/502 error mapping). Reads of Stripe's
     own state, deliberately rare — every other Stripe touchpoint in this module is a POST
     (checkout, portal, cancel scheduling, charge hardening). Two callers:
@@ -337,6 +337,8 @@ async def _stripe_get(path: str) -> dict[str, Any]:
       card id exists only on Stripe's side).
     `api/onboarding.py`'s test-window restart also calls it directly (payment methods +
     live subscription).
+
+    `missing_ok`: a 404 returns `{}` instead of raising.
     """
     settings = get_settings()
     if not settings.STRIPE_SECRET_KEY:
@@ -346,6 +348,35 @@ async def _stripe_get(path: str) -> dict[str, Any]:
             base_url=settings.STRIPE_API_BASE, timeout=settings.STRIPE_TIMEOUT_SECONDS
         ) as client:
             resp = await client.get(
+                path, auth=(settings.STRIPE_SECRET_KEY, ""), headers=_stripe_headers(None)
+            )
+    except httpx.RequestError as exc:
+        logger.warning("stripe_unreachable", path=path)
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "stripe_unavailable") from exc
+    if missing_ok and resp.status_code == 404:
+        return {}
+    if resp.status_code >= 400:
+        logger.warning(
+            "stripe_api_error",
+            path=path,
+            upstream_status=resp.status_code,
+            **_loggable(_stripe_error_fields(resp)),
+        )
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "stripe_error")
+    return resp.json()
+
+
+async def _stripe_delete(path: str) -> dict[str, Any]:
+    """DELETE counterpart of `_stripe_get` (same 503/502 error mapping). Only used to cancel
+    a duplicate subscription (`_cancel_if_duplicate_checkout`)."""
+    settings = get_settings()
+    if not settings.STRIPE_SECRET_KEY:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "billing_not_configured")
+    try:
+        async with httpx.AsyncClient(
+            base_url=settings.STRIPE_API_BASE, timeout=settings.STRIPE_TIMEOUT_SECONDS
+        ) as client:
+            resp = await client.delete(
                 path, auth=(settings.STRIPE_SECRET_KEY, ""), headers=_stripe_headers(None)
             )
     except httpx.RequestError as exc:
@@ -1617,7 +1648,21 @@ async def create_precheck_topup_checkout_session(
     if ent is not None and ent.stripe_customer_id:
         data["customer"] = ent.stripe_customer_id
 
-    payload = await _stripe_post("/v1/checkout/sessions", data)
+    # Two tabs or a client retry get the SAME payable session: the key holds until a purchase
+    # is granted, so the next deliberate one gets a new session. The hour bucket bounds how
+    # long Stripe can replay a cached failure under one key.
+    purchases = await session.scalar(
+        select(func.count())
+        .select_from(PrecheckTopupCredit)
+        .where(PrecheckTopupCredit.tenant_id == tenant_id)
+    )
+    hour = int(datetime.now(UTC).timestamp()) // 3600
+    data_hash = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    payload = await _stripe_post(
+        "/v1/checkout/sessions",
+        data,
+        idempotency_key=f"precheck-topup-{tenant_id}-{purchases}-{hour}-{data_hash}",
+    )
     logger.info("precheck_topup_checkout_created", tenant_id=str(tenant_id), quantity=quantity)
     return payload["url"]
 
@@ -2631,6 +2676,55 @@ def _is_stale_subscription_event(ent: Entitlement, sub_id: str | None, *, delete
     return ent.status in LIVE_SUBSCRIPTION_STATUSES
 
 
+async def _linked_subscription_is_live(session: AsyncSession, ent: Entitlement) -> bool:
+    """Whether Stripe still has `ent.stripe_subscription_id` alive. Asks Stripe instead of
+    trusting `ent.status`: a checkout completion links the id before the subscription events
+    that set the status are applied. An id Stripe does not know (left over from other keys)
+    is not alive."""
+    if not ent.stripe_subscription_id:
+        return False
+    last_event = await session.get(StripeSubscriptionEventOrder, ent.stripe_subscription_id)
+    if last_event is not None and last_event.deleted:
+        return False
+    current = await _stripe_get(
+        f"/v1/subscriptions/{quote(ent.stripe_subscription_id, safe='')}", missing_ok=True
+    )
+    return _STATUS_MAP.get(str(current.get("status"))) in LIVE_SUBSCRIPTION_STATUSES
+
+
+async def _cancel_if_duplicate_checkout(
+    session: AsyncSession, ent: Entitlement, obj: dict[str, Any]
+) -> bool:
+    """True when a completed `existing_tenant` subscription checkout is the clinic's SECOND
+    live subscription (two checkouts opened, both paid): it is canceled at Stripe and the row
+    keeps the first one. Runs under the entitlement row lock.
+
+    Canceling stops the renewals only. The first payment of the duplicate is NOT refunded
+    here: the ERROR log is the cue for a human to refund it. A Stripe failure propagates, so
+    the event is not acked and Stripe redelivers.
+    """
+    new_id = str(obj.get("subscription") or "")
+    if (obj.get("metadata") or {}).get("kind") != "existing_tenant":
+        return False
+    if not new_id or new_id == ent.stripe_subscription_id:
+        return False
+    if not await _linked_subscription_is_live(session, ent):
+        return False
+    path = f"/v1/subscriptions/{quote(new_id, safe='')}"
+    if (await _stripe_get(path)).get("status") not in ("canceled", "incomplete_expired"):
+        await _stripe_delete(path)
+    # Late events of the duplicate must never repoint the row to it.
+    await _record_subscription_deletion(session, new_id, None)
+    logger.error(
+        "duplicate_subscription_canceled",
+        tenant_id=str(ent.tenant_id),
+        session_id=str(obj.get("id") or ""),
+        subscription_id=new_id,
+        kept_subscription_id=ent.stripe_subscription_id,
+    )
+    return True
+
+
 async def _apply_tenant_setup_checkout(
     session: AsyncSession, ent: Entitlement, obj: dict[str, Any]
 ) -> bool:
@@ -2711,6 +2805,8 @@ async def _apply_tenant_setup_checkout(
         )
     else:
         block = checkout_block_reason(ent)
+        if block is None and await _linked_subscription_is_live(session, ent):
+            block = HAS_ACTIVE_SUBSCRIPTION
         if block is not None:
             if not ent.stripe_customer_id:
                 ent.stripe_customer_id = customer
@@ -2937,6 +3033,8 @@ async def apply_stripe_event(
             # `subscription`; the subscription is created here, under this row lock, BEFORE
             # (never through) the generic link-ids fallback below.
             provision_after_commit = await _apply_tenant_setup_checkout(session, ent, obj)
+        elif await _cancel_if_duplicate_checkout(session, ent, obj):
+            pass  # second live subscription: canceled, nothing on the row changes
         else:
             if obj.get("customer"):
                 ent.stripe_customer_id = str(obj["customer"])
@@ -2961,6 +3059,14 @@ async def apply_stripe_event(
             stale_order
             or formerly_canceled
             or _is_stale_subscription_event(ent, sub_id, deleted=False)
+            # Another id while the local status is not live yet: only Stripe knows whether
+            # the linked one is alive. Taking over would hide a second payment from
+            # `_cancel_if_duplicate_checkout`.
+            or (
+                sub_id
+                and sub_id != ent.stripe_subscription_id
+                and await _linked_subscription_is_live(session, ent)
+            )
         ):
             logger.warning(
                 "stripe_event_stale_subscription",

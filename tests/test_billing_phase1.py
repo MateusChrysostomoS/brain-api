@@ -939,7 +939,7 @@ async def test_resubscription_resets_both_markers_and_reprotects_the_new_trial(
         db_session,
         "evt_resub_deleted",
         "customer.subscription.deleted",
-        {"customer": "cus_resub"},
+        {"id": "sub_old", "customer": "cus_resub"},
     )
     assert deleted is True
     await db_session.refresh(ent)

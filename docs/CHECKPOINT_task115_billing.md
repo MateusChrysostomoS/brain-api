@@ -157,6 +157,26 @@ Outros logs novos: `precheck_upgrade_refused` e `billing_add_product_refused` co
 PreCheck ou adicionar produto: é "fale conosco". Os logs `stripe_api_error` mascaram ids da Stripe e e-mails
 na mensagem de erro.
 
+## Plano anual: primeira cobrança não concluída (investigado em 2026-12-10, SEM correção ainda)
+
+Reproduzido com um teste temporário (Stripe falsa), clínica existente, assinatura criada `incomplete`:
+
+| Momento | Linha de direito | Novo checkout | E-mail |
+|---|---|---|---|
+| depois de `checkout.session.completed` | `inactive`, plano `free` | liberado | nenhum |
+| se `invoice.payment_failed` chegar depois | `past_due`, plano `free` | **bloqueado** (`has_active_subscription`) | chamado, mas não sai: clínica sem produto |
+| `customer.subscription.updated` → `incomplete_expired` | `inactive` | liberado | nenhum novo |
+
+- Quem compra volta para `success_url` = `/app?checkout=success`, que o brain-frontend leva a `/app/billing`
+  sem a query: a tela mostra a assinatura inativa, sem aviso e sem link para pagar.
+- Janela da Stripe: 23 h para pagar a primeira fatura (`hosted_invoice_url`); depois a assinatura vira
+  `incomplete_expired`, a fatura é anulada e é preciso comprar de novo. A Stripe não retenta sozinha.
+  Checkout hospedado não aceita intervalos mistos (anual + medido), então não dá para cobrar na página.
+- Liberado o novo checkout com a primeira fatura ainda pagável, a clínica consegue acabar com **duas**
+  assinaturas. A solução escolhida tem de tratar isso junto.
+- Cadastro anônimo anual tem a mesma causa: lá a página de sucesso já diz que não confirmou, sem link para pagar.
+- **Aguardando o dono** escolher o fluxo de aviso (e-mail, aviso na tela de cobrança, ambos).
+
 ## Limites conhecidos
 
 - A página de cartão do plano anual (`mode=setup`) não tem **nenhum texto sobre a cobrança**.

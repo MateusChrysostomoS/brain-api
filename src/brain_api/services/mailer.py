@@ -155,6 +155,21 @@ TEMPLATES: dict[str, EmailTemplate] = {
             "— Equipe Brain"
         ),
     ),
+    # First charge of a new subscription declined or waiting for the bank (TASK-115) —
+    # services/pending_payment.py. `link` is Stripe's hosted invoice page.
+    "first_charge_pending": EmailTemplate(
+        subject="Falta concluir o pagamento da {clinic_name} — Brain",
+        body=(
+            "Olá!\n\n"
+            "A cobrança da assinatura da {clinic_name} na Brain não foi concluída: o banco "
+            "recusou o cartão ou pediu uma confirmação.\n\n"
+            "Para concluir, acesse a página segura de pagamento:\n"
+            "{link}\n\n"
+            "O prazo é de 23 horas a partir da compra. Depois disso ela é cancelada, nada é "
+            "cobrado e será preciso contratar de novo.\n\n"
+            "— Equipe Brain"
+        ),
+    ),
     # TASK-093 follow-up (owner, 2026-11-24) — the same notice for a clinic that has PreCheck
     # but not the secretary (services/payment_notices.py). Same two variables, nothing else.
     "payment_attention_precheck": EmailTemplate(

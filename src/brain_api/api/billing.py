@@ -32,6 +32,8 @@ from brain_api.schemas.billing import (
     AddProductOut,
     CheckoutRequest,
     CheckoutSessionOut,
+    PendingPaymentInfo,
+    PendingPaymentOut,
     PortalSessionOut,
     PrecheckSpendOut,
     PrecheckTopupIn,
@@ -39,7 +41,7 @@ from brain_api.schemas.billing import (
     PrecheckUsageOut,
     PrivacyAcceptanceIn,
 )
-from brain_api.services import billing, inbound_leads, precheck_billing
+from brain_api.services import billing, inbound_leads, pending_payment, precheck_billing
 from brain_api.services.entitlements import resolve_entitlement
 
 logger = get_logger(__name__)
@@ -170,6 +172,31 @@ async def privacy_acceptance(
     or a failed write, still answers 204 — this must never block the buyer."""
     await inbound_leads.record_privacy_acceptance(
         session, tenant_id=principal.tenant_id, version=payload.version
+    )
+
+
+@router.get(
+    "/billing/pending-payment",
+    response_model=PendingPaymentOut,
+    summary="Payment page of a first charge that was not completed",
+    responses={
+        401: {"description": "Missing/invalid token."},
+        403: {"description": "`billing_role_required` or `test_tenant_billing_disabled`."},
+        409: {"description": "Token has no tenant."},
+    },
+)
+async def pending_payment_status(
+    principal: Principal = Depends(require_billing_manager),
+    session: AsyncSession = Depends(get_session),
+) -> PendingPaymentOut:
+    """The Stripe page where the clinic finishes a declined / unconfirmed first charge."""
+    payment = await pending_payment.read_pending_payment(
+        await session.get(Entitlement, principal.tenant_id)
+    )
+    if payment is None:
+        return PendingPaymentOut(pending=None)
+    return PendingPaymentOut(
+        pending=PendingPaymentInfo(url=payment.url, expires_at=payment.expires_at)
     )
 
 

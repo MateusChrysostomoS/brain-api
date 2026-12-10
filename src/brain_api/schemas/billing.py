@@ -52,6 +52,19 @@ class PortalSessionOut(BaseModel):
     url: str
 
 
+class PendingPaymentInfo(BaseModel):
+    """Stripe's hosted page of an unpaid first invoice, and until when it can be paid."""
+
+    url: str
+    expires_at: datetime
+
+
+class PendingPaymentOut(BaseModel):
+    """`GET /billing/pending-payment`: `pending` is null when there is nothing to pay."""
+
+    pending: PendingPaymentInfo | None
+
+
 # --- PreCheck billing (precheck-billing round) ------------------------------
 
 

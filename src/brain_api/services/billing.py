@@ -285,6 +285,10 @@ def _stripe_headers(idempotency_key: str | None) -> dict[str, str]:
 #: subscription-mode Checkout Session the same switch is nested under `subscription_data`.
 FLEXIBLE_BILLING_MODE: dict[str, str] = {"billing_mode[type]": "flexible"}
 
+# A subscription we create server-side can be left `incomplete` and paid on Stripe's hosted
+# invoice page: keep the card that paid, or every later invoice goes to the declined one.
+SAVE_PAYING_CARD = {"payment_settings[save_default_payment_method]": "on_subscription"}
+
 
 async def _stripe_post(
     path: str, data: dict[str, str], *, idempotency_key: str | None = None
@@ -325,7 +329,7 @@ async def _stripe_post(
     return resp.json()
 
 
-async def _stripe_get(path: str) -> dict[str, Any]:
+async def _stripe_get(path: str, *, missing_ok: bool = False) -> dict[str, Any]:
     """GET counterpart of `_stripe_post` (same 503/502 error mapping). Reads of Stripe's
     own state, deliberately rare — every other Stripe touchpoint in this module is a POST
     (checkout, portal, cancel scheduling, charge hardening). Two callers:
@@ -337,6 +341,8 @@ async def _stripe_get(path: str) -> dict[str, Any]:
       card id exists only on Stripe's side).
     `api/onboarding.py`'s test-window restart also calls it directly (payment methods +
     live subscription).
+
+    `missing_ok`: a 404 returns `{}` instead of raising.
     """
     settings = get_settings()
     if not settings.STRIPE_SECRET_KEY:
@@ -351,6 +357,8 @@ async def _stripe_get(path: str) -> dict[str, Any]:
     except httpx.RequestError as exc:
         logger.warning("stripe_unreachable", path=path)
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "stripe_unavailable") from exc
+    if missing_ok and resp.status_code == 404:
+        return {}
     if resp.status_code >= 400:
         logger.warning(
             "stripe_api_error",
@@ -1413,6 +1421,14 @@ async def create_checkout_session(
             reason=block,
         )
         raise HTTPException(status.HTTP_409_CONFLICT, block)
+    # TASK-115: a first charge still waiting to be paid would make this a second purchase.
+    from brain_api.services import pending_payment
+
+    if await pending_payment.is_pending(ent):
+        logger.warning(
+            "billing_checkout_refused", tenant_id=str(tenant_id), reason="payment_pending"
+        )
+        raise HTTPException(status.HTTP_409_CONFLICT, "payment_pending")
 
     pending_signup = await session.scalar(
         select(SignupIntent.id).where(
@@ -2210,6 +2226,7 @@ async def _create_subscription_for_signup(
         # link back to the signup intent.
         "metadata[signup_intent_id]": str(intent_id),
         "default_payment_method": str(payment_method),
+        **SAVE_PAYING_CARD,
         **FLEXIBLE_BILLING_MODE,
     }
     if tenant_id is not None:
@@ -2721,6 +2738,17 @@ async def _apply_tenant_setup_checkout(
                 reason=block,
             )
             return False
+        from brain_api.services import pending_payment
+
+        if await pending_payment.is_pending(ent):
+            # Two card pages opened before either finished: the first invoice is still payable.
+            logger.error(
+                "tenant_setup_checkout_blocked",
+                tenant_id=tenant_id,
+                session_id=session_id,
+                reason="payment_pending",
+            )
+            return False
         setup_intent_id = obj.get("setup_intent")
         if not setup_intent_id:
             logger.error(
@@ -2752,6 +2780,7 @@ async def _apply_tenant_setup_checkout(
             "metadata[tenant_id]": tenant_id,
             # The reuse key above: finds this subscription again on any redelivery.
             "metadata[checkout_session_id]": session_id,
+            **SAVE_PAYING_CARD,
             **FLEXIBLE_BILLING_MODE,
         }
         _append_subscription_items(data, selection)
@@ -2880,6 +2909,9 @@ async def apply_stripe_event(
             # The lead goes first: nothing redelivers this branch, and provisioning is slow
             # network I/O that may poison or outlive the session.
             await inbound_leads.mark_subscribed(session, tenant_id=activated_tenant_id)
+            from brain_api.services import pending_payment
+
+            await pending_payment.notify_managers(session, activated_tenant_id)
             # Provision only enabled products. The bridges retry independently of Stripe
             # after commit. The import stays local because onboarding_sync also uses billing.
             from brain_api.services import onboarding_sync
@@ -2991,6 +3023,10 @@ async def apply_stripe_event(
             applied = apply_subscription_state(ent, obj)
             if sub_id:
                 ent.stripe_subscription_id = sub_id
+            # TASK-115: a first charge never completed leaves a dead subscription. A manual
+            # grant keeps the row `active`, which would read as live and block every purchase.
+            if obj.get("status") == "incomplete_expired" and ent.manual_products:
+                ent.stripe_subscription_id = None
             # secretarIA newly covered by a subscription on a clinic that already had a
             # product (added to a PreCheck subscription, or a courtesy clinic starting to
             # pay) = a fresh Meta/WABA test window. PreCheck added to secretarIA never is.
@@ -3090,7 +3126,10 @@ async def apply_stripe_event(
                         locked_ent.cancel_scheduled_at = datetime.now(UTC)
 
     elif event_type == "invoice.payment_failed":
-        ent.status = "past_due"
+        # A declined FIRST invoice is not a clinic in arrears: nothing was ever granted and
+        # the subscription stays `incomplete` (services/pending_payment.py, TASK-115).
+        if obj.get("billing_reason") != "subscription_create":
+            ent.status = "past_due"
 
     elif event_type == "invoice.paid":
         if ent.status == "past_due":
@@ -3104,6 +3143,14 @@ async def apply_stripe_event(
 
     if payment_after != payment_before and payment_after in ("overdue", "canceled"):
         await _notify_payment_problem(session, tenant_id, payment_after)
+    if (
+        event_type == "checkout.session.completed"
+        and (obj.get("metadata") or {}).get("kind") == EXISTING_TENANT_SETUP
+        and provision_after_commit
+    ):
+        from brain_api.services import pending_payment
+
+        await pending_payment.notify_managers(session, tenant_id)
 
     if provision_after_commit:
         # Uma troca de plano pode LIGAR um produto que o signup não tinha (só-PreCheck ->

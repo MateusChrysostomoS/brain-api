@@ -27,17 +27,54 @@ class _StripeHTTP:
     """Fake Stripe API. `subs` maps subscription id -> status. POSTs honour
     `Idempotency-Key` the way Stripe does: the same key returns the same object."""
 
-    def __init__(self, subs: dict[str, str] | None = None, *, delete_status: int = 200) -> None:
+    def __init__(
+        self,
+        subs: dict[str, str] | None = None,
+        *,
+        delete_status: int = 200,
+        invoices: dict[str, dict] | None = None,
+        refund_status: int = 200,
+    ) -> None:
         self.subs = dict(subs or {})
         self.delete_status = delete_status
+        # subscription id -> its latest invoice (returned on the subscription GET)
+        self.invoices = dict(invoices or {})
+        self.refund_status = refund_status
+        self.refunds: list[dict] = []
+        self.refund_keys: list[str | None] = []
         self.requests: list[tuple[str, str]] = []
         self.keys: list[str | None] = []
         self._by_key: dict[str, dict] = {}
         self._sessions = 0
 
+    def _refund(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            intent = request.url.params.get("payment_intent")
+            return httpx.Response(
+                200, json={"data": [r for r in self.refunds if r["payment_intent"] == intent]}
+            )
+        if self.refund_status >= 400:
+            return httpx.Response(self.refund_status, json={"error": {"type": "api_error"}})
+        key = request.headers.get("Idempotency-Key")
+        self.refund_keys.append(key)
+        if key is not None and key in self._by_key:
+            return httpx.Response(200, json=self._by_key[key])
+        form = dict(parse_qsl(request.content.decode()))
+        refund = {
+            "id": f"re_{len(self.refunds) + 1}",
+            "payment_intent": form["payment_intent"],
+            "status": "succeeded",
+        }
+        self.refunds.append(refund)
+        if key is not None:
+            self._by_key[key] = refund
+        return httpx.Response(200, json=refund)
+
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         self.requests.append((request.method, path))
+        if path == "/v1/refunds":
+            return self._refund(request)
         if request.method == "POST" and path == "/v1/checkout/sessions":
             key = request.headers.get("Idempotency-Key")
             self.keys.append(key)
@@ -59,7 +96,10 @@ class _StripeHTTP:
         if request.method == "GET":
             if sub_id not in self.subs:
                 return httpx.Response(404, json={"error": {"code": "resource_missing"}})
-            return httpx.Response(200, json={"id": sub_id, "status": self.subs[sub_id]})
+            body = {"id": sub_id, "status": self.subs[sub_id]}
+            if sub_id in self.invoices:
+                body["latest_invoice"] = self.invoices[sub_id]
+            return httpx.Response(200, json=body)
         if request.method == "DELETE":
             if self.delete_status >= 400:
                 return httpx.Response(self.delete_status, json={"error": {"type": "api_error"}})
@@ -199,7 +239,112 @@ async def test_second_paid_checkout_is_canceled_not_linked(db_session, monkeypat
     assert stripe.deleted() == ["/v1/subscriptions/sub_second"]
     assert await _row(db_session, tenant_id) == ("sub_first", "cus_first")
     [entry] = [e for e in logs if e["event"] == "duplicate_subscription_canceled"]
-    assert entry["log_level"] == "error"  # a human has to refund the first payment
+    assert entry["subscription_id"] == "sub_second"
+
+
+# --- 2b. The duplicate's first payment is refunded (owner decision, 2026-12-11) --------------
+
+
+def _invoice(*, amount_paid: int = 14999, status: str = "paid", intent: str = "pi_dup") -> dict:
+    """The duplicate's first invoice as Stripe API `2025-07-30.basil` returns it with
+    `expand[]=latest_invoice.payments`: the payment intent id lives on each invoice payment."""
+    return {
+        "id": "in_dup",
+        "status": status,
+        "amount_paid": amount_paid,
+        "payments": {
+            "data": [
+                {
+                    "status": "paid" if status == "paid" else "open",
+                    "payment": {"type": "payment_intent", "payment_intent": intent},
+                }
+            ]
+        },
+    }
+
+
+def _duplicate_stripe(monkeypatch, invoice: dict, **kwargs) -> _StripeHTTP:
+    return _StripeHTTP(
+        {"sub_first": "active", "sub_second": "active"},
+        invoices={"sub_second": invoice},
+        **kwargs,
+    ).install(monkeypatch)
+
+
+async def test_duplicate_first_payment_is_refunded(db_session, monkeypatch):
+    install_fake_settings(monkeypatch)
+    stripe = _duplicate_stripe(monkeypatch, _invoice())
+    tenant_id = (await _yearly_clinic(db_session)).tenant_id
+
+    with capture_logs() as logs:
+        await _complete(db_session, _paid_monthly(tenant_id))
+
+    assert stripe.deleted() == ["/v1/subscriptions/sub_second"]
+    assert [r["payment_intent"] for r in stripe.refunds] == ["pi_dup"]
+    # A fixed key: whatever runs this again, Stripe answers with the same refund.
+    assert stripe.refund_keys == ["duplicate-refund-in_dup-pi_dup"]
+    [entry] = [e for e in logs if e["event"] == "duplicate_subscription_refunded"]
+    assert entry["subscription_id"] == "sub_second"
+    assert entry["invoice_id"] == "in_dup"
+    assert entry["refund_id"] == "re_1"
+    assert entry["tenant_id"] == str(tenant_id)
+    assert set(entry) <= {
+        "event",
+        "log_level",
+        "tenant_id",
+        "subscription_id",
+        "invoice_id",
+        "payment_intent_id",
+        "refund_id",
+        "amount",
+    }
+
+
+@pytest.mark.parametrize(
+    "invoice",
+    [_invoice(amount_paid=0), _invoice(status="open", amount_paid=0), _invoice(status="void")],
+    ids=["zero_amount", "unpaid", "voided"],
+)
+async def test_nothing_paid_means_no_refund(db_session, monkeypatch, invoice):
+    install_fake_settings(monkeypatch)
+    stripe = _duplicate_stripe(monkeypatch, invoice)
+    tenant_id = (await _yearly_clinic(db_session)).tenant_id
+
+    await _complete(db_session, _paid_monthly(tenant_id))
+
+    assert stripe.deleted() == ["/v1/subscriptions/sub_second"]
+    assert ("POST", "/v1/refunds") not in stripe.requests
+
+
+async def test_redelivery_refunds_only_once(db_session, monkeypatch):
+    """The cancel and the refund ran but the commit did not: Stripe delivers the completion
+    again, the duplicate is already canceled, and its payment must not be refunded twice."""
+    install_fake_settings(monkeypatch)
+    stripe = _duplicate_stripe(monkeypatch, _invoice())
+    tenant_id = (await _yearly_clinic(db_session)).tenant_id
+
+    await _complete(db_session, _paid_monthly(tenant_id), "evt_dup")
+    await _complete(db_session, _paid_monthly(tenant_id), "evt_dup_again")
+
+    assert len(stripe.refunds) == 1
+    assert stripe.deleted() == ["/v1/subscriptions/sub_second"]
+
+
+async def test_refund_failure_keeps_the_cancel_and_tells_a_person(db_session, monkeypatch):
+    install_fake_settings(monkeypatch)
+    stripe = _duplicate_stripe(monkeypatch, _invoice(), refund_status=500)
+    tenant_id = (await _yearly_clinic(db_session)).tenant_id
+
+    with capture_logs() as logs:
+        await _complete(db_session, _paid_monthly(tenant_id))
+
+    assert stripe.deleted() == ["/v1/subscriptions/sub_second"]
+    assert stripe.refunds == []
+    # The event is acked: redelivering it would not cancel anything more.
+    assert await db_session.get(ProcessedStripeEvent, "evt_dup") is not None
+    assert await _row(db_session, tenant_id) == ("sub_first", "cus_first")
+    [entry] = [e for e in logs if e["event"] == "duplicate_subscription_refund_failed"]
+    assert entry["log_level"] == "error"
     assert entry["subscription_id"] == "sub_second"
 
 

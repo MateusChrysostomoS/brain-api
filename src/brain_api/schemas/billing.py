@@ -52,17 +52,28 @@ class PortalSessionOut(BaseModel):
     url: str
 
 
+#: Why a payment did not go through (services/pending_payment.py). A small code the frontend
+#: maps to its own copy — never Stripe's text, a decline code or anything about the card.
+PaymentProblemCode = Literal["card_declined", "authentication_required", "processing", "expired"]
+
+
 class PendingPaymentInfo(BaseModel):
-    """Stripe's hosted page of an unpaid first invoice, and until when it can be paid."""
+    """Stripe's hosted page of an unpaid first invoice, until when it can be paid, and why it
+    is unpaid (null when that cannot be told)."""
 
     url: str
     expires_at: datetime
+    reason: PaymentProblemCode | None = None
 
 
 class PendingPaymentOut(BaseModel):
-    """`GET /billing/pending-payment`: `pending` is null when there is nothing to pay."""
+    """`GET /billing/pending-payment`: `pending` is null when there is nothing to pay.
+    `problem` is why the clinic's last payment did not go through: the pending first
+    charge's reason, a renewal that was not paid, or `expired` (the 23 h ran out); null
+    when every payment is fine or the reason cannot be told."""
 
     pending: PendingPaymentInfo | None
+    problem: PaymentProblemCode | None = None
 
 
 # --- PreCheck billing (precheck-billing round) ------------------------------

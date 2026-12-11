@@ -8,10 +8,12 @@ No real Stripe call: `_stripe_get` / `_stripe_post` are replaced by recording fa
 """
 
 from datetime import UTC, datetime
+from uuid import UUID
 
 import pytest
 from fastapi import HTTPException
 
+from brain_api.models import SignupIntent
 from brain_api.services import billing, mailer
 from tests.billing_fakes import set_entitlement
 from tests.test_billing import _event, _post_webhook, _tenant_ids
@@ -29,6 +31,7 @@ from tests.test_task115_tenant_setup_checkout import (
     _entitlement,
     _record_bridges,
     _register,
+    _sessao,
     _settings,
     _setup_obj,
     _signup_obj,
@@ -57,15 +60,22 @@ def _incomplete(tenant_id, *, created=None, **kwargs) -> dict:
 class _Stripe:
     """`current` is what `GET /v1/subscriptions/{id}` answers (an exception is raised)."""
 
-    def __init__(self, *, current=None, created=None):
+    def __init__(self, *, current=None, created=None, intents=None):
         self.current = current
         self.created = created
+        # payment intent id -> what `GET /v1/payment_intents/{id}` answers (or raises)
+        self.intents = dict(intents or {})
         self.gets: list[str] = []
         self.posts: list[str] = []
         self.sent: dict[str, dict] = {}
 
     async def get(self, path, *, missing_ok=False):
         self.gets.append(path)
+        if path.startswith("/v1/payment_intents/"):
+            intent = self.intents[path.removeprefix("/v1/payment_intents/")]
+            if isinstance(intent, Exception):
+                raise intent
+            return intent
         if path.startswith("/v1/subscriptions?"):
             return {"object": "list", "data": [], "has_more": False}
         if path.startswith("/v1/setup_intents/"):
@@ -133,7 +143,7 @@ async def test_pending_payment_gives_the_stripe_page_and_the_deadline(client, mo
     pending = resp.json()["pending"]
     assert pending["url"] == PAY_URL
     assert datetime.fromisoformat(pending["expires_at"]).timestamp() == created + 23 * HOUR
-    assert stripe.gets == ["/v1/subscriptions/sub_y1?expand[]=latest_invoice"]
+    assert stripe.gets == ["/v1/subscriptions/sub_y1?expand[]=latest_invoice.payments"]
 
 
 async def test_courtesy_clinic_with_an_unpaid_subscription_also_sees_it(client, monkeypatch):
@@ -155,21 +165,20 @@ async def test_paid_clinic_is_answered_without_asking_stripe(client, monkeypatch
 
     resp = await _pending_route(client)
 
-    assert resp.json() == {"pending": None}
+    assert resp.json() == {"pending": None, "problem": None}
     assert stripe.gets == []
 
 
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"status": "incomplete_expired"},
         {"status": "active"},
         {"created": 1_700_000_000},
         {"latest_invoice": {"id": "in_1", "status": "void", "hosted_invoice_url": PAY_URL}},
         {"latest_invoice": {"id": "in_1", "status": "open"}},
         {"latest_invoice": "in_1"},
     ],
-    ids=["expired", "paid", "past_deadline", "void_invoice", "no_url", "not_expanded"],
+    ids=["paid", "past_deadline", "void_invoice", "no_url", "not_expanded"],
 )
 async def test_nothing_to_pay(client, monkeypatch, overrides):
     _settings(monkeypatch)
@@ -179,7 +188,7 @@ async def test_nothing_to_pay(client, monkeypatch, overrides):
     resp = await _pending_route(client)
 
     assert resp.status_code == 200, resp.text
-    assert resp.json() == {"pending": None}
+    assert resp.json() == {"pending": None, "problem": None}
 
 
 async def test_a_stripe_failure_never_breaks_the_billing_screen(client, monkeypatch):
@@ -190,7 +199,178 @@ async def test_a_stripe_failure_never_breaks_the_billing_screen(client, monkeypa
     resp = await _pending_route(client)
 
     assert resp.status_code == 200, resp.text
-    assert resp.json() == {"pending": None}
+    assert resp.json() == {"pending": None, "problem": None}
+
+
+# --- Why the payment did not go through (owner, 2026-12-11) --------------------------------
+#
+# The clinic is told the reason in a small code; Stripe's own text never leaves brain-api.
+
+STRIPE_TEXT = "Your card was declined."
+DECLINED = {
+    "id": "pi_first",
+    "status": "requires_payment_method",
+    "last_payment_error": {
+        "code": "card_declined",
+        "decline_code": "insufficient_funds",
+        "message": STRIPE_TEXT,
+    },
+}
+BANK_CONFIRMATION = {"id": "pi_first", "status": "requires_action"}
+PROCESSING = {"id": "pi_first", "status": "processing"}
+OFF_SESSION_NEEDS_BANK = {
+    "id": "pi_first",
+    "status": "requires_payment_method",
+    "last_payment_error": {"code": "authentication_required", "message": STRIPE_TEXT},
+}
+
+
+def _with_payment(sub: dict, intent_id: str = "pi_first") -> dict:
+    """`sub` whose latest invoice lists its payment, as `expand[]=latest_invoice.payments`
+    returns it (API `2025-07-30.basil`)."""
+    payment = {"status": "open", "payment": {"type": "payment_intent", "payment_intent": intent_id}}
+    return {**sub, "latest_invoice": {**sub["latest_invoice"], "payments": {"data": [payment]}}}
+
+
+@pytest.mark.parametrize(
+    ("intent", "reason"),
+    [
+        (DECLINED, "card_declined"),
+        (BANK_CONFIRMATION, "authentication_required"),
+        (OFF_SESSION_NEEDS_BANK, "authentication_required"),
+        (PROCESSING, "processing"),
+    ],
+    ids=["declined", "bank_confirmation", "off_session_needs_bank", "processing"],
+)
+async def test_pending_payment_says_why(client, monkeypatch, intent, reason):
+    _settings(monkeypatch)
+    tenant_a = await _unpaid_tenant_a(client)
+    _Stripe(current=_with_payment(_incomplete(tenant_a)), intents={"pi_first": intent}).install(
+        monkeypatch
+    )
+
+    resp = await _pending_route(client)
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["pending"]["url"] == PAY_URL
+    assert body["pending"]["reason"] == reason
+    assert body["problem"] == reason
+    assert STRIPE_TEXT not in resp.text
+    assert "insufficient_funds" not in resp.text
+
+
+async def test_an_unreadable_reason_still_shows_the_payment_page(client, monkeypatch):
+    _settings(monkeypatch)
+    tenant_a = await _unpaid_tenant_a(client)
+    _Stripe(
+        current=_with_payment(_incomplete(tenant_a)),
+        intents={"pi_first": HTTPException(502, "stripe_error")},
+    ).install(monkeypatch)
+
+    body = (await _pending_route(client)).json()
+
+    assert body["pending"]["url"] == PAY_URL
+    assert body["pending"]["reason"] is None
+
+
+async def test_an_expired_first_purchase_says_the_deadline_passed(client, monkeypatch):
+    _settings(monkeypatch)
+    tenant_a = await _unpaid_tenant_a(client)
+    expired = {
+        **_incomplete(tenant_a),
+        "status": "incomplete_expired",
+        "latest_invoice": {"id": "in_1", "status": "void"},
+    }
+    _Stripe(current=expired).install(monkeypatch)
+
+    resp = await _pending_route(client)
+
+    assert resp.json() == {"pending": None, "problem": "expired"}
+
+
+def _renewal(tenant_id: str, status: str = "past_due") -> dict:
+    sub = {**_yearly_sub(tenant_id), "status": status}
+    sub["latest_invoice"] = {"id": "in_2", "status": "open", "hosted_invoice_url": PAY_URL}
+    return _with_payment(sub)
+
+
+@pytest.mark.parametrize(
+    ("row_status", "intent", "reason"),
+    [
+        ("past_due", DECLINED, "card_declined"),
+        ("past_due", BANK_CONFIRMATION, "authentication_required"),
+        ("unpaid", DECLINED, "card_declined"),
+    ],
+    ids=["declined", "bank_confirmation", "stripe_gave_up"],
+)
+async def test_a_failed_renewal_says_why(client, monkeypatch, row_status, intent, reason):
+    _settings(monkeypatch)
+    tenant_a = await _unpaid_tenant_a(client, status=row_status)
+    _Stripe(current=_renewal(tenant_a, row_status), intents={"pi_first": intent}).install(
+        monkeypatch
+    )
+
+    resp = await _pending_route(client)
+
+    # No first-charge notice: the renewal is paid through "Gerenciar assinatura".
+    assert resp.json() == {"pending": None, "problem": reason}
+    assert STRIPE_TEXT not in resp.text
+
+
+async def test_a_reason_that_cannot_be_read_never_breaks_the_screen(client, monkeypatch):
+    _settings(monkeypatch)
+    tenant_a = await _unpaid_tenant_a(client, status="past_due")
+    _Stripe(
+        current=_renewal(tenant_a), intents={"pi_first": HTTPException(502, "stripe_error")}
+    ).install(monkeypatch)
+
+    resp = await _pending_route(client)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"pending": None, "problem": None}
+
+
+async def test_new_signup_return_page_says_why(client, monkeypatch):
+    """The page Stripe sends a new clinic back to: it said only "Algo deu errado"."""
+    _settings(monkeypatch)
+    _record_bridges(monkeypatch)
+    intent_id, tenant_id = await _register(client, "motivo@example.com", ["secretaria_anual"])
+    async with _sessao() as session:
+        intent = await session.get(SignupIntent, UUID(intent_id))
+        intent.stripe_session_id = "cs_signup_y"
+        await session.commit()
+    created = _with_payment(_incomplete(tenant_id, sub_id="sub_signup_p", customer="cus_signup_y"))
+    _Stripe(created=created, intents={"pi_first": DECLINED}).install(monkeypatch)
+    await _post_webhook(
+        client, _event("evt_signup_reason", "checkout.session.completed", _signup_obj(intent_id))
+    )
+
+    resp = await client.get("/public/onboarding-status", params={"session_id": "cs_signup_y"})
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "failed"
+    assert resp.json()["reason"] == "card_declined"
+    assert STRIPE_TEXT not in resp.text
+
+
+async def test_the_mail_says_why_too(client, monkeypatch, mail_spy):
+    _settings(monkeypatch)
+    _record_bridges(monkeypatch)
+    tenant_b = (await _tenant_ids(client))[CLINIC_B]
+    created = _with_payment(_incomplete(tenant_b))
+    _Stripe(created=created, intents={"pi_first": BANK_CONFIRMATION}).install(monkeypatch)
+
+    await _post_webhook(
+        client,
+        _event("evt_buy", "checkout.session.completed", _setup_obj(tenant_b, "secretaria_anual")),
+    )
+
+    sent = mail_spy.of(TEMPLATE)
+    assert sent
+    _, body = mailer.render(TEMPLATE, sent[0][2])
+    assert "o banco pediu uma confirmação" in body
+    assert STRIPE_TEXT not in body
 
 
 async def test_the_payment_page_is_only_for_who_manages_billing(client, monkeypatch):
@@ -342,7 +522,7 @@ async def test_incomplete_purchase_mails_the_gestores_once(client, monkeypatch, 
     assert sent, "the gestores are told"
     assert len({to for to, _, _ in sent}) == len(sent)
     assert {variables["link"] for _, _, variables in sent} == {PAY_URL}
-    assert all(set(variables) == {"clinic_name", "link"} for _, _, variables in sent)
+    assert all(set(variables) == {"clinic_name", "link", "reason"} for _, _, variables in sent)
 
 
 async def test_a_broken_notice_never_fails_the_webhook(client, monkeypatch):
@@ -430,7 +610,9 @@ async def test_new_signup_with_an_unconfirmed_charge_is_mailed_too(client, monke
 
 
 def test_the_mail_carries_the_deadline_and_the_link():
-    subject, body = mailer.render(TEMPLATE, {"clinic_name": "Clínica Sol", "link": PAY_URL})
+    subject, body = mailer.render(
+        TEMPLATE, {"clinic_name": "Clínica Sol", "link": PAY_URL, "reason": ""}
+    )
 
     assert "Clínica Sol" in subject
     assert PAY_URL in body

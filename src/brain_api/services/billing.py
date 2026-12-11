@@ -2753,9 +2753,10 @@ async def _cancel_if_duplicate_checkout(
     live subscription (two checkouts opened, both paid): it is canceled at Stripe and the row
     keeps the first one. Runs under the entitlement row lock.
 
-    Canceling stops the renewals only. The first payment of the duplicate is NOT refunded
-    here: the ERROR log is the cue for a human to refund it. A Stripe failure propagates, so
-    the event is not acked and Stripe redelivers.
+    Canceling stops the renewals; the duplicate's first payment is then refunded
+    (`_refund_duplicate_first_payment`, owner decision 2026-12-11). A failed CANCEL
+    propagates, so the event is not acked and Stripe redelivers; a failed REFUND never
+    undoes the cancel — it logs ERROR `duplicate_subscription_refund_failed` for a person.
     """
     new_id = str(obj.get("subscription") or "")
     if (obj.get("metadata") or {}).get("kind") != "existing_tenant":
@@ -2769,14 +2770,79 @@ async def _cancel_if_duplicate_checkout(
         await _stripe_delete(path)
     # Late events of the duplicate must never repoint the row to it.
     await _record_subscription_deletion(session, new_id, None)
-    logger.error(
+    logger.warning(
         "duplicate_subscription_canceled",
         tenant_id=str(ent.tenant_id),
         session_id=str(obj.get("id") or ""),
         subscription_id=new_id,
         kept_subscription_id=ent.stripe_subscription_id,
     )
+    await _refund_duplicate_first_payment(str(ent.tenant_id), new_id)
     return True
+
+
+async def _refund_duplicate_first_payment(tenant_id: str, subscription_id: str) -> None:
+    """Refund what a duplicate subscription already charged: its latest invoice, when it is
+    `paid` with an amount above zero. Never raises — the cancel already happened and must
+    stand; any failure logs ERROR `duplicate_subscription_refund_failed` (ids only) so a
+    person refunds by hand.
+
+    Never twice: a payment that already has a refund is skipped, and the refund is created
+    with a key fixed by invoice + payment, so a retry gets Stripe's original refund back.
+    The live restricted key needs write permission on Refunds.
+    """
+    invoice_id = ""
+    try:
+        sub = await _stripe_get(
+            f"/v1/subscriptions/{quote(subscription_id, safe='')}?expand[]=latest_invoice.payments"
+        )
+        invoice = sub.get("latest_invoice")
+        if not isinstance(invoice, dict):
+            return
+        invoice_id = str(invoice.get("id") or "")
+        if invoice.get("status") != "paid" or int(invoice.get("amount_paid") or 0) <= 0:
+            return
+        payments = (invoice.get("payments") or {}).get("data") or []
+        intents = [
+            str(p["payment"]["payment_intent"])
+            for p in payments
+            if p.get("status") == "paid"
+            and (p.get("payment") or {}).get("type") == "payment_intent"
+            and (p.get("payment") or {}).get("payment_intent")
+        ]
+        if not intents:
+            raise ValueError("paid_invoice_without_payment_intent")
+        for intent in intents:
+            already = await _stripe_get(f"/v1/refunds?payment_intent={quote(intent, safe='')}")
+            if already.get("data"):
+                continue
+            refund = await _stripe_post(
+                "/v1/refunds",
+                {
+                    "payment_intent": intent,
+                    "reason": "duplicate",
+                    "metadata[tenant_id]": tenant_id,
+                    "metadata[subscription_id]": subscription_id,
+                },
+                idempotency_key=f"duplicate-refund-{invoice_id}-{intent}",
+            )
+            logger.warning(
+                "duplicate_subscription_refunded",
+                tenant_id=tenant_id,
+                subscription_id=subscription_id,
+                invoice_id=invoice_id,
+                payment_intent_id=intent,
+                refund_id=str(refund.get("id") or ""),
+                amount=int(refund.get("amount") or invoice.get("amount_paid") or 0),
+            )
+    except Exception as exc:  # noqa: BLE001 — the cancel stands; a person refunds by hand
+        logger.error(
+            "duplicate_subscription_refund_failed",
+            tenant_id=tenant_id,
+            subscription_id=subscription_id,
+            invoice_id=invoice_id,
+            error_type=type(exc).__name__,
+        )
 
 
 async def _apply_tenant_setup_checkout(

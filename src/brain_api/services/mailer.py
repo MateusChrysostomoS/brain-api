@@ -156,14 +156,14 @@ TEMPLATES: dict[str, EmailTemplate] = {
         ),
     ),
     # First charge of a new subscription declined or waiting for the bank (TASK-115) —
-    # services/pending_payment.py. `link` is Stripe's hosted invoice page.
+    # services/pending_payment.py. `link` is Stripe's hosted invoice page; `reason` is one of
+    # `pending_payment.MAIL_REASONS` (why it failed + what to do; owner, 2026-12-11).
     "first_charge_pending": EmailTemplate(
         subject="Falta concluir o pagamento da {clinic_name} — Brain",
         body=(
             "Olá!\n\n"
-            "A cobrança da assinatura da {clinic_name} na Brain não foi concluída: o banco "
-            "recusou o cartão ou pediu uma confirmação.\n\n"
-            "Para concluir, acesse a página segura de pagamento:\n"
+            "A cobrança da assinatura da {clinic_name} na Brain não foi concluída: "
+            "{reason} na página segura de pagamento:\n"
             "{link}\n\n"
             "O prazo é de 23 horas a partir da compra. Depois disso ela é cancelada, nada é "
             "cobrado e será preciso contratar de novo.\n\n"

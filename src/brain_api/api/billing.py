@@ -189,14 +189,19 @@ async def pending_payment_status(
     principal: Principal = Depends(require_billing_manager),
     session: AsyncSession = Depends(get_session),
 ) -> PendingPaymentOut:
-    """The Stripe page where the clinic finishes a declined / unconfirmed first charge."""
-    payment = await pending_payment.read_pending_payment(
-        await session.get(Entitlement, principal.tenant_id)
-    )
+    """The Stripe page where the clinic finishes a declined / unconfirmed first charge, and
+    why the clinic's last payment did not go through (a small code, never Stripe's text)."""
+    ent = await session.get(Entitlement, principal.tenant_id)
+    payment = await pending_payment.read_pending_payment(ent)
     if payment is None:
-        return PendingPaymentOut(pending=None)
+        return PendingPaymentOut(
+            pending=None, problem=await pending_payment.read_payment_problem(ent)
+        )
     return PendingPaymentOut(
-        pending=PendingPaymentInfo(url=payment.url, expires_at=payment.expires_at)
+        pending=PendingPaymentInfo(
+            url=payment.url, expires_at=payment.expires_at, reason=payment.reason
+        ),
+        problem=payment.reason,
     )
 
 

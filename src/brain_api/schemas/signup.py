@@ -264,8 +264,15 @@ class OnboardingStatusOut(BaseModel):
     `products`/`onboarding_token` are `null` while `status != "ready"`. Once ready,
     `onboarding_token` carries a FRESH plaintext token each poll until it has been
     redeemed (`POST /auth/exchange-onboarding-token`), after which it stays `null`.
+
+    `reason` (only when `failed`): why the first charge did not go through, as a small code
+    (`card_declined`, `authentication_required`, `processing`, `expired`); null when the
+    failure is not a payment the clinic can act on, or it cannot be told.
     """
 
     status: Literal["pending", "ready", "failed"]
     products: dict[str, bool] | None = None
     onboarding_token: str | None = None
+    reason: Literal["card_declined", "authentication_required", "processing", "expired"] | None = (
+        None
+    )

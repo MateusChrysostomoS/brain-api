@@ -892,7 +892,13 @@ async def test_onboarding_status_pending_then_ready_without_login_credential(cli
 
     pending = await client.get("/public/onboarding-status", params={"session_id": "cs_status_flow"})
     assert pending.status_code == 200
-    assert pending.json() == {"status": "pending", "products": None, "onboarding_token": None}
+    # `reason` is only filled when the first charge failed (owner, 2026-12-11).
+    assert pending.json() == {
+        "status": "pending",
+        "products": None,
+        "onboarding_token": None,
+        "reason": None,
+    }
 
     obj = {
         "customer": "cus_status_flow",

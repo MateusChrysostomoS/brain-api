@@ -444,7 +444,19 @@ async def ready_status(session: AsyncSession, intent: SignupIntent) -> Onboardin
         raise HTTPException(404, "signup_intent_not_found")
     ent = await session.get(Entitlement, intent.tenant_id) if intent.tenant_id else None
     if ent is None or ent.status not in ACTIVE_STATUSES:
-        return OnboardingStatusOut(status="failed", products=None, onboarding_token=None)
+        # Owner, 2026-12-11: say why. The first charge declined / waiting for the bank /
+        # out of time — a small code the return page turns into plain words.
+        from brain_api.services import pending_payment
+
+        payment = await pending_payment.read_pending_payment(ent)
+        reason = (
+            payment.reason
+            if payment is not None
+            else await pending_payment.read_payment_problem(ent)
+        )
+        return OnboardingStatusOut(
+            status="failed", products=None, onboarding_token=None, reason=reason
+        )
     products = {
         "secretaria": ent.secretaria_enabled,
         "precheck": ent.precheck_enabled,

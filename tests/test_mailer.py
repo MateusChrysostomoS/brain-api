@@ -44,10 +44,12 @@ CALLER_VARIABLES = {
         "clinic_name": "Clínica X",
         "link": "https://brain.example.com/app/billing",
     },
-    # TASK-115 — services/pending_payment.py: clinic name + Stripe's payment page.
+    # TASK-115 — services/pending_payment.py: clinic name, Stripe's payment page and why
+    # the charge did not go through (pending_payment.MAIL_REASONS, owner 2026-12-11).
     "first_charge_pending": {
         "clinic_name": "Clínica X",
         "link": "https://invoice.stripe.com/i/abc",
+        "reason": "o banco recusou o cartão. Pague com outro cartão",
     },
     # TASK-093 follow-up — the same notice for a PreCheck-only clinic.
     "payment_attention_precheck": {

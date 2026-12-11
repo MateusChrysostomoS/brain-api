@@ -141,12 +141,13 @@ TEMPLATES: dict[str, EmailTemplate] = {
         ),
     ),
     # Payment overdue or canceled — services/payment_notices.py (TASK-093), to each active
-    # gestor of the clinic. ONLY the clinic name and the link to Brain's billing screen.
+    # gestor of the clinic. ONLY the clinic name, the link to Brain's billing screen and
+    # `reason`, one of payment_notices.RENEWAL_REASONS / CANCELED_REASON (owner, 2026-12-11).
     "payment_attention": EmailTemplate(
         subject="O pagamento da {clinic_name} não está em dia — Brain",
         body=(
             "Olá!\n\n"
-            "O pagamento da assinatura da {clinic_name} na Brain não está em dia.\n\n"
+            "O pagamento da assinatura da {clinic_name} na Brain não está em dia. {reason}\n\n"
             "Enquanto ele não for regularizado, a secretária fica desligada e não responde "
             "aos pacientes. Você e sua equipe continuam podendo entrar no Portal e "
             "configurar tudo.\n\n"
@@ -171,12 +172,12 @@ TEMPLATES: dict[str, EmailTemplate] = {
         ),
     ),
     # TASK-093 follow-up (owner, 2026-11-24) — the same notice for a clinic that has PreCheck
-    # but not the secretary (services/payment_notices.py). Same two variables, nothing else.
+    # but not the secretary (services/payment_notices.py). Same three variables, nothing else.
     "payment_attention_precheck": EmailTemplate(
         subject="O pagamento da {clinic_name} não está em dia — Brain",
         body=(
             "Olá!\n\n"
-            "O pagamento da assinatura da {clinic_name} na Brain não está em dia.\n\n"
+            "O pagamento da assinatura da {clinic_name} na Brain não está em dia. {reason}\n\n"
             "Para manter ou retomar as anamneses (PreCheck), regularize o pagamento. Você e "
             "sua equipe continuam podendo entrar no Portal.\n\n"
             "Para regularizar o pagamento, acesse:\n"

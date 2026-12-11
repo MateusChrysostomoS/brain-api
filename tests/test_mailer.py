@@ -43,6 +43,7 @@ CALLER_VARIABLES = {
     "payment_attention": {
         "clinic_name": "Clínica X",
         "link": "https://brain.example.com/app/billing",
+        "reason": "O banco recusou o cartão na cobrança da renovação.",
     },
     # TASK-115 — services/pending_payment.py: clinic name, Stripe's payment page and why
     # the charge did not go through (pending_payment.MAIL_REASONS, owner 2026-12-11).
@@ -55,6 +56,7 @@ CALLER_VARIABLES = {
     "payment_attention_precheck": {
         "clinic_name": "Clínica X",
         "link": "https://brain.example.com/app/billing",
+        "reason": "O banco recusou o cartão na cobrança da renovação.",
     },
 }
 

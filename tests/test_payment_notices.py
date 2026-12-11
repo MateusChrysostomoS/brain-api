@@ -12,7 +12,7 @@ import pytest
 
 from brain_api.config import get_settings
 from brain_api.models import Entitlement, Tenant, User
-from brain_api.services import billing, mailer, payment_notices
+from brain_api.services import billing, mailer, payment_notices, pending_payment
 from brain_api.services.entitlements import resolve_entitlement
 from brain_api.services.payment_notices import notify_managers_payment_problem
 from brain_api.services.payment_state import payment_state
@@ -238,7 +238,11 @@ async def test_precheck_mail_carries_only_clinic_name_and_link(db_session, mail_
 
     _to, template, variables = mail_spy.of(PRECHECK_TEMPLATE)[0]
     link = f"{get_settings().FRONTEND_BASE_URL.strip().rstrip('/')}/app/billing"
-    assert variables == {"clinic_name": "Clinica Aviso", "link": link}
+    assert variables == {
+        "clinic_name": "Clinica Aviso",
+        "link": link,
+        "reason": payment_notices.RENEWAL_REASONS[None],
+    }
     subject, body = mailer.render(template, variables)
     assert "Clinica Aviso" in body and link in body
     assert "secretária" not in (subject + body).lower()
@@ -269,11 +273,104 @@ async def test_mail_carries_only_clinic_name_and_link(db_session, mail_spy):
 
     _to, template, variables = mail_spy.of("payment_attention")[0]
     link = f"{get_settings().FRONTEND_BASE_URL.strip().rstrip('/')}/app/billing"
-    assert variables == {"clinic_name": "Clinica Aviso", "link": link}
+    assert variables == {
+        "clinic_name": "Clinica Aviso",
+        "link": link,
+        "reason": payment_notices.RENEWAL_REASONS[None],
+    }
     subject, body = mailer.render(template, variables)
     assert "Clinica Aviso" in body and link in body
     for user in users.values():
         assert user.name not in subject + body
+
+
+# --- The reason, in the mail too (owner, 2026-12-11: "It must be in the email too") ---
+
+
+@pytest.mark.parametrize(
+    ("problem", "phrase"),
+    [
+        ("card_declined", "O banco recusou o cartão"),
+        ("authentication_required", "O banco pediu que você confirme"),
+        ("processing", "O banco ainda está analisando"),
+    ],
+)
+async def test_renewal_mail_says_why(db_session, mail_spy, monkeypatch, problem, phrase):
+    tenant, _ = await _clinic(db_session)
+    seen = []
+
+    async def reason(ent):
+        seen.append(ent.tenant_id)
+        return problem
+
+    monkeypatch.setattr(pending_payment, "read_payment_problem", reason)
+
+    await _event(db_session, "evt_fail_why", "invoice.payment_failed", {"customer": CUSTOMER})
+
+    assert seen == [tenant.id]  # read once per change, not once per gestor
+    mails = mail_spy.of("payment_attention")
+    assert sorted(to for to, _t, _v in mails) == sorted(EXPECTED_RECIPIENTS)
+    _to, template, variables = mails[0]
+    assert variables["reason"] == payment_notices.RENEWAL_REASONS[problem]
+    _subject, body = mailer.render(template, variables)
+    assert phrase in body
+
+
+async def test_precheck_renewal_mail_says_why_too(db_session, mail_spy, monkeypatch):
+    tenant, _ = await _clinic(db_session)
+    await _make_precheck_only(db_session, tenant)
+
+    async def reason(_ent):
+        return "card_declined"
+
+    monkeypatch.setattr(pending_payment, "read_payment_problem", reason)
+
+    await notify_managers_payment_problem(db_session, tenant.id, "overdue")
+
+    _to, template, variables = mail_spy.of(PRECHECK_TEMPLATE)[0]
+    _subject, body = mailer.render(template, variables)
+    assert "O banco recusou o cartão" in body
+
+
+async def test_an_unknown_reason_still_says_the_renewal_was_not_paid(db_session, mail_spy):
+    tenant, _ = await _clinic(db_session)  # no Stripe subscription: nothing to read
+
+    await notify_managers_payment_problem(db_session, tenant.id, "overdue")
+
+    _to, template, variables = mail_spy.of("payment_attention")[0]
+    _subject, body = mailer.render(template, variables)
+    assert "A cobrança da renovação não foi paga" in body
+
+
+async def test_a_reason_that_cannot_be_read_never_stops_the_mail(db_session, mail_spy, monkeypatch):
+    tenant, _ = await _clinic(db_session)
+
+    async def boom(_ent):
+        raise RuntimeError("stripe down")
+
+    monkeypatch.setattr(pending_payment, "read_payment_problem", boom)
+
+    sent = await notify_managers_payment_problem(db_session, tenant.id, "overdue")
+
+    assert sent == len(EXPECTED_RECIPIENTS)
+    _to, _template, variables = mail_spy.of("payment_attention")[0]
+    assert variables["reason"] == payment_notices.RENEWAL_REASONS[None]
+
+
+async def test_canceled_mail_says_the_plan_was_canceled(db_session, mail_spy, monkeypatch):
+    tenant, _ = await _clinic(db_session)
+
+    async def never(_ent):
+        raise AssertionError("a canceled plan has no renewal to explain")
+
+    monkeypatch.setattr(pending_payment, "read_payment_problem", never)
+
+    await notify_managers_payment_problem(db_session, tenant.id, "canceled")
+
+    _to, template, variables = mail_spy.of("payment_attention")[0]
+    assert variables["reason"] == payment_notices.CANCELED_REASON
+    _subject, body = mailer.render(template, variables)
+    assert "A assinatura foi cancelada" in body
 
 
 async def test_a_failing_notifier_never_breaks_the_webhook(db_session, mail_spy, monkeypatch):

@@ -11,7 +11,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from brain_api.schemas.entitlement import EntitlementOut
+from brain_api.schemas.entitlement import EntitlementOut, PaymentProblemCode
+
+__all__ = ["PaymentProblemCode"]  # re-exported: defined beside EntitlementReadOut
 
 
 class CheckoutRequest(BaseModel):
@@ -50,11 +52,6 @@ class PortalSessionOut(BaseModel):
     """The Stripe-hosted Billing Portal page to redirect the browser to."""
 
     url: str
-
-
-#: Why a payment did not go through (services/pending_payment.py). A small code the frontend
-#: maps to its own copy — never Stripe's text, a decline code or anything about the card.
-PaymentProblemCode = Literal["card_declined", "authentication_required", "processing", "expired"]
 
 
 class PendingPaymentInfo(BaseModel):

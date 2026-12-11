@@ -22,7 +22,7 @@ from brain_api.models import Entitlement, SignupIntent, Tenant
 from brain_api.services.entitlements import resolve_entitlement
 from tests.test_rbac import OWNER_A_EMAIL, OWNER_A_PASSWORD, _bearer, _token
 
-NEW_FIELDS = {"payment_state", "can_manage_billing", "secretaria_access"}
+NEW_FIELDS = {"payment_state", "can_manage_billing", "secretaria_access", "payment_problem"}
 
 
 async def _clinic(
@@ -181,6 +181,55 @@ async def test_old_fields_are_unchanged(db_session, state):
     assert out.model_dump(exclude=NEW_FIELDS) == before.model_dump()
 
 
+# --- Why the renewal was not paid, for the Portal too (owner, 2026-12-11) ---------------
+
+
+async def test_overdue_clinic_carries_the_reason(db_session, monkeypatch):
+    tenant = await _clinic(db_session, **CLINICS["overdue"])
+    seen = []
+
+    async def reason(ent):
+        seen.append(ent.tenant_id)
+        return "card_declined"
+
+    monkeypatch.setattr(entitlements_api.pending_payment, "read_payment_problem", reason)
+
+    out = await _read(db_session, _caller(tenant, role="manager"))
+
+    assert out.payment_state == "overdue"
+    assert out.payment_problem == "card_declined"
+    assert seen == [tenant.id]
+
+
+@pytest.mark.parametrize("state", ["paid", "canceled", "never_paid"])
+async def test_only_an_overdue_clinic_asks_stripe_why(db_session, monkeypatch, state):
+    """Every Portal login reads this route: only an overdue clinic costs a Stripe read."""
+    tenant = await _clinic(db_session, **CLINICS[state])
+
+    async def never(_ent):
+        raise AssertionError("no Stripe read outside an overdue payment")
+
+    monkeypatch.setattr(entitlements_api.pending_payment, "read_payment_problem", never)
+
+    out = await _read(db_session, _caller(tenant, role="manager"))
+
+    assert out.payment_problem is None
+
+
+async def test_a_reason_that_cannot_be_read_never_breaks_the_route(db_session, monkeypatch):
+    tenant = await _clinic(db_session, **CLINICS["overdue"])
+
+    async def boom(_ent):
+        raise RuntimeError("stripe down")
+
+    monkeypatch.setattr(entitlements_api.pending_payment, "read_payment_problem", boom)
+
+    out = await _read(db_session, _caller(tenant, role="manager"))
+
+    assert out.payment_state == "overdue"
+    assert out.payment_problem is None
+
+
 async def test_route_carries_the_new_fields_on_the_wire(client):
     """Clínica A of the seeded client is PreCheck-only and its owner is a gestor."""
     owner = await _token(client, OWNER_A_EMAIL, OWNER_A_PASSWORD)
@@ -192,6 +241,7 @@ async def test_route_carries_the_new_fields_on_the_wire(client):
     assert body["payment_state"] == "paid"  # PreCheck-only and paying
     assert body["can_manage_billing"] is True
     assert body["secretaria_access"] is False
+    assert body["payment_problem"] is None  # paying: nothing to explain
     for old in ("products", "channels", "plan", "status", "addons", "limits", "usage"):
         assert old in body
     assert body["products"] == {"precheck": True, "secretaria": False}

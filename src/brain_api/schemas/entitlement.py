@@ -9,9 +9,15 @@ This is a hand-built response: the service constructs it explicitly (not via
 `precheck_enabled` / `secretaria_enabled` columns rather than a 1:1 attribute map.
 """
 
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
+
+#: Why a payment did not go through (services/pending_payment.py). A small code the frontend
+#: maps to its own copy — never Stripe's text, a decline code or anything about the card.
+#: Also read as `schemas.billing.PaymentProblemCode`.
+PaymentProblemCode = Literal["card_declined", "authentication_required", "processing", "expired"]
 
 
 class ProductsOut(BaseModel):
@@ -105,3 +111,7 @@ class EntitlementReadOut(EntitlementOut):
     payment_state: str
     can_manage_billing: bool
     secretaria_access: bool
+    #: Why an `overdue` payment failed (owner, 2026-12-11): `card_declined |
+    #: authentication_required | processing` (`expired` is a first purchase, never here).
+    #: None = in order, not overdue, or Stripe could not tell. Only this code leaves Brain.
+    payment_problem: PaymentProblemCode | None = None

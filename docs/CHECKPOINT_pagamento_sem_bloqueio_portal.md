@@ -63,6 +63,10 @@ Resultado da execução: `../../tasks/TASK-093/results/plano1-brain-api.md`.
   - `secretaria_access=true` e `payment_state≠paid` → faixa/avisos da secretária;
   - botão "regularizar" só com `can_manage_billing=true`;
   - campo ausente (brain-api antigo) → tratar como `paid`; valor desconhecido → aviso genérico.
+  - **TASK-115 (2026-12-11, LOCAL em `release/TASK-115`):** `payment_problem` — por que a renovação não
+    foi paga (`card_declined | authentication_required | processing`, ou `null`). Só preenchido com
+    `payment_state=overdue`: é a ÚNICA leitura do Stripe desta rota, e só para clínica atrasada; falha →
+    `null` + WARNING `entitlements_payment_problem_failed`. O Portal põe o motivo na faixa e no pop-up.
 - `status` pode valer `unpaid` (novo). brain-frontend precisa rotular ("Pagamento pendente").
 
 ## Riscos aceitos pelo dono (2026-11-24)

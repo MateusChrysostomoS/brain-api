@@ -15,8 +15,10 @@ from brain_api.api.deps import Principal, is_billing_manager, require_tenant
 from brain_api.core.database import get_session
 from brain_api.core.invite_codes import generate_invite_code, invite_link
 from brain_api.core.logging import get_logger
-from brain_api.models import Tenant
+from brain_api.models import Entitlement as EntitlementRow, Tenant
+from brain_api.schemas.billing import PaymentProblemCode
 from brain_api.schemas.entitlement import EntitlementReadOut, PatientInviteOut
+from brain_api.services import pending_payment
 from brain_api.services.entitlements import resolve_entitlement
 from brain_api.services.payment_state import payment_state
 from brain_api.services.secretaria_access import secretaria_access
@@ -46,13 +48,35 @@ async def get_entitlements(
     tenant = await session.get(Tenant, principal.tenant_id)
     is_test = tenant is not None and tenant.is_test
     has_secretaria = await secretaria_access(session, principal.tenant_id, ent)
+    state = payment_state(ent, has_secretaria=has_secretaria)
     return EntitlementReadOut(
         **ent.model_dump(),
         # a clinic without secretarIA (e.g. PreCheck only) reads its payment through PreCheck
-        payment_state=payment_state(ent, has_secretaria=has_secretaria),
+        payment_state=state,
         can_manage_billing=is_billing_manager(principal) and not is_test,
         secretaria_access=has_secretaria,
+        payment_problem=await _payment_problem(session, principal, state),
     )
+
+
+async def _payment_problem(
+    session: AsyncSession, principal: Principal, state: str
+) -> PaymentProblemCode | None:
+    """Why the renewal was not paid (owner, 2026-12-11: the Portal says it too). The ONLY
+    Stripe read of this route, and only for an overdue clinic — every other clinic answers
+    from the local row as before. A failure is logged and reads as "no reason"."""
+    if state != "overdue":
+        return None
+    try:
+        row = await session.get(EntitlementRow, principal.tenant_id)
+        return await pending_payment.read_payment_problem(row)
+    except Exception as exc:  # noqa: BLE001 — a reason never breaks the Portal's login
+        logger.warning(
+            "entitlements_payment_problem_failed",
+            tenant_id=str(principal.tenant_id),
+            error_type=type(exc).__name__,
+        )
+        return None
 
 
 @router.get("/entitlements/patient-invite", response_model=PatientInviteOut)

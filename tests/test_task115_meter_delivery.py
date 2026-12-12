@@ -24,6 +24,7 @@ from brain_api.models import Entitlement, Tenant, UsageEvent
 from brain_api.services import billing, meter_delivery
 from brain_api.services.catalog import LIMIT_BOOKED_APPOINTMENTS, LIMIT_REMINDERS
 from brain_api.services.meter_delivery import Send, Skip, Wait, decide, deliver_one, sweep_once
+from tests._billing_exclusion import exclude_from_billing
 from tests.billing_fakes import install_fake_settings
 from tests.test_rbac import CLINIC_A
 from tests.test_task115_usage_events import _body, _set_pair_key, _tenant_ids
@@ -107,9 +108,11 @@ async def _seed(
 ) -> str:
     event_id = f"appt:{uuid4()}"
     async with factory() as s:
-        tenant = Tenant(clinic_name=f"Clinica {event_id[-6:]}", is_test=is_test)
+        tenant = Tenant(clinic_name=f"Clinica {event_id[-6:]}")
         s.add(tenant)
         await s.flush()
+        if is_test:
+            exclude_from_billing(tenant.id)
         if has_ent:
             s.add(
                 Entitlement(
@@ -259,7 +262,7 @@ def test_decide_inactive_is_wait_after_earlier_rules(meter_on):
     ent.stripe_metered_prices = [LIMIT_BOOKED_APPOINTMENTS]
     ent.stripe_customer_id = None
     assert decide(ev, ent, tenant, NOW) == Skip("no_customer")
-    tenant.is_test = True
+    exclude_from_billing(tenant.id)
     assert decide(ev, ent, tenant, NOW) == Skip("test_tenant")
 
 
@@ -325,7 +328,7 @@ def _decide_objects(occurred_at: datetime, created_at: datetime = NOW):
         stripe_customer_id=CUSTOMER,
         stripe_metered_prices=[LIMIT_BOOKED_APPOINTMENTS],
     )
-    tenant = Tenant(clinic_name="X", is_test=False)
+    tenant = Tenant(id=uuid4(), clinic_name="X")
     return ev, ent, tenant
 
 

@@ -23,9 +23,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from brain_api.api.deps import Principal, is_billing_manager, require_tenant
 from brain_api.config import get_settings
+from brain_api.core.billing_exclusion import is_billing_excluded
 from brain_api.core.database import get_session
 from brain_api.core.logging import get_logger
-from brain_api.models import Entitlement, Tenant
+from brain_api.models import Entitlement
 from brain_api.schemas.billing import (
     AddProductChargeOut,
     AddProductIn,
@@ -54,15 +55,15 @@ async def require_billable_tenant(
     principal: Principal = Depends(require_tenant),
     session: AsyncSession = Depends(get_session),
 ) -> Principal:
-    """`require_tenant`, plus: a test clinic (`Tenant.is_test`, created by `POST
-    /admin/tenants`) may not start ANY Stripe action — 403 `test_tenant_billing_disabled`.
+    """`require_tenant`, plus: a clinic in `APPOINTMENT_BILLING_EXCLUDED_TENANT_IDS`
+    (`core/billing_exclusion.py`) may not start ANY Stripe action —
+    403 `test_tenant_billing_disabled`.
 
     Without this, the test clinic's owner could open a checkout and the webhook would link
     the clinic to Stripe (it resolves `metadata.tenant_id` first). The webhook refuses test
     tenants too; this is the door, that is the lock. Read-only routes don't need it.
     """
-    tenant = await session.get(Tenant, principal.tenant_id)
-    if tenant is not None and tenant.is_test:
+    if is_billing_excluded(principal.tenant_id):
         logger.warning("billing_refused_test_tenant", tenant_id=str(principal.tenant_id))
         raise HTTPException(status.HTTP_403_FORBIDDEN, "test_tenant_billing_disabled")
     return principal

@@ -221,3 +221,19 @@ lançamento, decida se ele continua existindo.
 
 
 Capacidade de profissionais por clínica (TASK-063): `docs/CHECKPOINT_admin_professional_capacity.md`.
+
+## TASK-118 (2026-12-11) — a marca `is_test` saiu
+
+Decisão do dono: não existe mais "clínica de teste" no banco. Fica fora de toda cobrança só a
+clínica cujo id está em `APPOINTMENT_BILLING_EXCLUDED_TENANT_IDS` (mesma variável e mesmo valor
+no brain-api e no worker da secretarIA; lista JSON ou separada por vírgula). No brain-api o
+leitor é `core/billing_exclusion.py::is_billing_excluded`, usado nos mesmos pontos que liam
+`Tenant.is_test` (403 `test_tenant_billing_disabled`, webhook, medidor, e-mails de pagamento,
+`can_manage_billing`, reinício da janela de teste). As respostas do admin trocam `is_test` por
+`billing_excluded`. No brain-frontend, o toggle "Clínica de teste" (criação e detalhe em
+`/admin/tenants`) só abre um popup com o código da clínica para colar na variável — o app não
+escreve variável de ambiente.
+
+Deploy: copiar para a variável os ids que hoje têm `is_test = true` → brain-api novo → só então
+a migração `0047_drop_tenant_is_test` (o código antigo lê a coluna) → brain-frontend.
+LOCAL na branch `task/TASK-118-sem-clinica-teste`, sem push/deploy.

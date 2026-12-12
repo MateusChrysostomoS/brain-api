@@ -6,7 +6,8 @@ import pytest
 
 from brain_api.api.deps import Principal, is_billing_manager
 from brain_api.core.security import hash_password
-from brain_api.models import Tenant, User
+from brain_api.models import User
+from tests._billing_exclusion import exclude_from_billing
 from tests.test_billing import _tenant_ids
 from tests.test_courtesy_coupon import _sessao
 from tests.test_rbac import (
@@ -109,10 +110,7 @@ async def test_reading_the_usage_stays_open_to_a_secretary(client):
 async def test_a_test_clinic_gets_its_own_403_before_the_role_gate(client):
     tenant_a = (await _tenant_ids(client))[CLINIC_A]
     await _add_user(tenant_a, "recepcao@example.com", "secretary")
-    async with _sessao() as session:
-        tenant = await session.get(Tenant, UUID(tenant_a))
-        tenant.is_test = True
-        await session.commit()
+    exclude_from_billing(tenant_a)
     token = await _token(client, "recepcao@example.com", PASSWORD)
     resp = await client.post("/billing/portal", headers=_bearer(token))
     assert resp.status_code == 403

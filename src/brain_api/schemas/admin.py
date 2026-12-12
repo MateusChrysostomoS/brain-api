@@ -51,8 +51,8 @@ class AdminTenantOut(BaseModel):
     precheck_enabled: bool
     secretaria_enabled: bool
     users_count: int
-    # Test clinic created by `POST /admin/tenants` (no Stripe, billing refused).
-    is_test: bool = False
+    # TASK-118: id is in APPOINTMENT_BILLING_EXCLUDED_TENANT_IDS (never pays).
+    billing_excluded: bool = False
 
 
 class EntitlementAdminOut(BaseModel):
@@ -91,7 +91,7 @@ class AdminTenantDetailOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     users_count: int
-    is_test: bool = False
+    billing_excluded: bool = False
     entitlements: EntitlementAdminOut
 
 
@@ -146,12 +146,12 @@ class AdminTenantCreateIn(BaseModel):
 class AdminTenantCreateOut(BaseModel):
     """Result of `POST /admin/tenants`: the new tenant id, its entitlement as written and
     the owner user. Carries no `password_hash`. The entitlement's Stripe ids are always
-    `null` here, and `is_test` is always true: billing is refused for this clinic and the
-    webhook ignores it, so it can never become Stripe-linked."""
+    `null` here. `billing_excluded` says whether the id is already in
+    APPOINTMENT_BILLING_EXCLUDED_TENANT_IDS (normally false for a brand-new id)."""
 
     tenant_id: UUID
     clinic_name: str
-    is_test: bool
+    billing_excluded: bool
     entitlements: "EntitlementAdminOut"
     owner: "AdminUserOut"
 

@@ -16,15 +16,18 @@ from brain_api.services import billing, mailer, payment_notices, pending_payment
 from brain_api.services.entitlements import resolve_entitlement
 from brain_api.services.payment_notices import notify_managers_payment_problem
 from brain_api.services.payment_state import payment_state
+from tests._billing_exclusion import exclude_from_billing
 
 CUSTOMER = "cus_notice"
 
 
 async def _clinic(session, *, is_test: bool = False) -> tuple[Tenant, dict[str, User]]:
     """A paying secretarIA clinic and a team covering every recipient rule."""
-    tenant = Tenant(clinic_name="Clinica Aviso", is_test=is_test)
+    tenant = Tenant(clinic_name="Clinica Aviso")
     session.add(tenant)
     await session.flush()
+    if is_test:
+        exclude_from_billing(tenant.id)
     session.add(
         Entitlement(
             tenant_id=tenant.id,

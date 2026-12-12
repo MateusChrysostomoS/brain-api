@@ -11,12 +11,13 @@ from datetime import UTC, datetime
 
 import pytest
 
-from brain_api.models import Entitlement, Tenant
+from brain_api.models import Entitlement
 from brain_api.services.billing import (
     HAS_ACTIVE_SUBSCRIPTION,
     LIVE_SUBSCRIPTION_STATUSES,
     checkout_block_reason,
 )
+from tests._billing_exclusion import exclude_from_billing
 from tests.billing_fakes import set_entitlement, snapshot
 from tests.test_billing import (
     _admin_entitlements,
@@ -25,7 +26,6 @@ from tests.test_billing import (
     _post_webhook,
     _tenant_ids,
 )
-from tests.test_courtesy_coupon import _sessao
 from tests.test_rbac import (
     CLINIC_A,
     CLINIC_B,
@@ -266,7 +266,6 @@ async def test_canceled_subscription_may_check_out_again(client, monkeypatch):
 
 
 async def test_test_clinic_is_still_refused_by_the_403_door_not_the_guard(client, monkeypatch):
-    from uuid import UUID
 
     tenant_b = (await _tenant_ids(client))[CLINIC_B]
     await set_entitlement(
@@ -277,10 +276,7 @@ async def test_test_clinic_is_still_refused_by_the_403_door_not_the_guard(client
         stripe_customer_id="cus_t",
         stripe_subscription_id="sub_t",
     )
-    async with _sessao() as session:
-        tenant = await session.get(Tenant, UUID(tenant_b))
-        tenant.is_test = True
-        await session.commit()
+    exclude_from_billing(tenant_b)
     captured: dict = {}
     _install_fake_stripe_httpx(monkeypatch, captured, {"url": FAKE_URL})
 

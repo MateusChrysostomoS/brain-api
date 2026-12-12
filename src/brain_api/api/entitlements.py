@@ -12,6 +12,7 @@ from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from brain_api.api.deps import Principal, is_billing_manager, require_tenant
+from brain_api.core.billing_exclusion import is_billing_excluded
 from brain_api.core.database import get_session
 from brain_api.core.invite_codes import generate_invite_code, invite_link
 from brain_api.core.logging import get_logger
@@ -45,8 +46,7 @@ async def get_entitlements(
     """
     logger.info("entitlements_read", tenant_id=str(principal.tenant_id))
     ent = await resolve_entitlement(session, principal.tenant_id)
-    tenant = await session.get(Tenant, principal.tenant_id)
-    is_test = tenant is not None and tenant.is_test
+    is_test = is_billing_excluded(principal.tenant_id)
     has_secretaria = await secretaria_access(session, principal.tenant_id, ent)
     state = payment_state(ent, has_secretaria=has_secretaria)
     return EntitlementReadOut(

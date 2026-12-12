@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from brain_api.config import get_settings
 from brain_api.core import database
+from brain_api.core.billing_exclusion import is_billing_excluded
 from brain_api.core.logging import get_logger
 from brain_api.models import Entitlement, Tenant, UsageEvent
 from brain_api.services import billing, catalog
@@ -117,7 +118,7 @@ def decide(
     ev: UsageEvent, ent: Entitlement | None, tenant: Tenant | None, now: datetime
 ) -> Send | Skip | Wait:
     """What to do with one pending row (pure; first matching rule wins)."""
-    if tenant is None or tenant.is_test:
+    if tenant is None or is_billing_excluded(tenant.id):
         return Skip("test_tenant")
     if ent is None or not ent.stripe_customer_id:
         return Skip("no_customer")

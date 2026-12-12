@@ -11,7 +11,7 @@ Owner decisions (DESIGN.md 1-2, answers of 2026-11-24, and 2026-11-25 after the 
   route (`/internal/tenants/{id}/entitlements`), which is untouched and stays closed;
 - a clinic with PreCheck only (bought, or merely chosen at signup) NEVER gets the secretarIA
   hub — in the Portal it only sees anamneses;
-- test clinics (admin-created, `is_test`) need no payment: they are born active.
+- clinics in APPOINTMENT_BILLING_EXCLUDED_TENANT_IDS need no payment: they are born active.
 
 `active` changes meaning: "token and user valid AND this is a secretarIA clinic", whatever
 the payment; the payment travels in the additive `payment_state`.
@@ -32,6 +32,7 @@ from brain_api.api.deps import Principal
 from brain_api.core.security import create_hub_token
 from brain_api.models import Entitlement, SignupIntent, Tenant, User
 from brain_api.schemas.internal import HubTokenVerifyIn
+from tests._billing_exclusion import exclude_from_billing
 from tests.hub_tokens import tamper_hub_token
 from tests.signup_helpers import verified_signup
 from tests.test_rbac import _bearer
@@ -49,9 +50,11 @@ async def _clinic(
 ) -> tuple[Tenant, User]:
     """One clinic + its owner. `status=None` = no entitlement row at all; `chosen` = the
     catalog ids of its signup intent (None = no intent)."""
-    tenant = Tenant(clinic_name="Clinica X", is_test=is_test)
+    tenant = Tenant(clinic_name="Clinica X")
     session.add(tenant)
     await session.flush()
+    if is_test:
+        exclude_from_billing(tenant.id)
     user = User(
         tenant_id=tenant.id,
         email=f"{uuid4().hex}@example.com",

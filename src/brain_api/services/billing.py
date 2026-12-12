@@ -75,6 +75,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from brain_api.config import get_settings
+from brain_api.core.billing_exclusion import is_billing_excluded
 from brain_api.core.logging import get_logger
 from brain_api.models import (
     Entitlement,
@@ -1853,10 +1854,10 @@ async def _entitlement_for_event(session: AsyncSession, obj: dict[str, Any]) -> 
 
 
 async def _is_test_tenant(session: AsyncSession, tenant_id: UUID) -> bool:
-    """A test clinic (`POST /admin/tenants`) must never be linked or changed by Stripe, even
-    by an event that names it in its metadata — logged, then treated as unresolvable."""
-    tenant = await session.get(Tenant, tenant_id)
-    if tenant is not None and tenant.is_test:
+    """A clinic in `APPOINTMENT_BILLING_EXCLUDED_TENANT_IDS` must never be
+    linked or changed by Stripe, even by an event that names it in its
+    metadata — logged, then treated as unresolvable."""
+    if is_billing_excluded(tenant_id):
         logger.warning("stripe_event_test_tenant_ignored", tenant_id=str(tenant_id))
         return True
     return False

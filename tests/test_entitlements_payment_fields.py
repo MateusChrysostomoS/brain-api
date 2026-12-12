@@ -20,6 +20,7 @@ from brain_api.api import entitlements as entitlements_api
 from brain_api.api.deps import Principal
 from brain_api.models import Entitlement, SignupIntent, Tenant
 from brain_api.services.entitlements import resolve_entitlement
+from tests._billing_exclusion import exclude_from_billing
 from tests.test_rbac import OWNER_A_EMAIL, OWNER_A_PASSWORD, _bearer, _token
 
 NEW_FIELDS = {"payment_state", "can_manage_billing", "secretaria_access", "payment_problem"}
@@ -35,9 +36,11 @@ async def _clinic(
     chosen: list[str] | None = None,
     is_test: bool = False,
 ) -> Tenant:
-    tenant = Tenant(clinic_name="Clinica Y", is_test=is_test)
+    tenant = Tenant(clinic_name="Clinica Y")
     session.add(tenant)
     await session.flush()
+    if is_test:
+        exclude_from_billing(tenant.id)
     session.add(
         Entitlement(
             tenant_id=tenant.id,

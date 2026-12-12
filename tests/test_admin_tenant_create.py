@@ -16,6 +16,7 @@ from sqlalchemy import select
 
 from brain_api.models import Entitlement, Tenant, User
 from brain_api.services import billing, onboarding_sync
+from tests._billing_exclusion import exclude_from_billing
 from tests.test_billing import _event, _post_webhook
 from tests.test_courtesy_coupon import _sessao
 from tests.test_rbac import (
@@ -204,25 +205,24 @@ async def test_secretaria_fora_do_ar_nao_derruba_a_criacao(client, monkeypatch):
     assert tenant.secretaria_provisioned_at is None
 
 
-# ── is_test: a clínica de teste nunca vira cliente do Stripe ────────────────────────
+# ── TASK-118: sem marca; quem não paga é quem está em APPOINTMENT_BILLING_EXCLUDED_TENANT_IDS
 
 
-async def test_clinica_nasce_marcada_como_teste_e_admin_ve(client, pontes):
+async def test_admin_ve_se_a_clinica_esta_na_lista_sem_cobranca(client, pontes):
     resp = await _create(client, _body(secretaria=True))
     assert resp.status_code == 201, resp.text
     tid = resp.json()["tenant_id"]
-    assert resp.json()["is_test"] is True
-
-    tenant, _, _ = await _estado(tid)
-    assert tenant.is_test is True
+    assert resp.json()["billing_excluded"] is False  # id novo: ainda não está na lista
+    assert "is_test" not in resp.json()
 
     admin = await _token(client, ADMIN_EMAIL, ADMIN_PASSWORD)
+    exclude_from_billing(tid)
     lista = (await client.get("/admin/tenants", headers=_bearer(admin))).json()["items"]
-    marcadas = {t["id"]: t["is_test"] for t in lista}
+    marcadas = {t["id"]: t["billing_excluded"] for t in lista}
     assert marcadas[tid] is True
-    assert sum(marcadas.values()) == 1  # as clínicas semeadas (reais) seguem False
+    assert sum(marcadas.values()) == 1
     detalhe = (await client.get(f"/admin/tenants/{tid}", headers=_bearer(admin))).json()
-    assert detalhe["is_test"] is True
+    assert detalhe["billing_excluded"] is True
 
 
 @pytest.mark.parametrize(
@@ -239,6 +239,7 @@ async def test_dono_da_clinica_de_teste_nao_abre_nada_no_stripe(
 ):
     resp = await _create(client, _body(precheck=True, secretaria=True))
     assert resp.status_code == 201, resp.text
+    exclude_from_billing(resp.json()["tenant_id"])
     owner = await _token(client, "gestor.teste@example.com", OWNER_PASSWORD)
 
     resp = await client.post(path, json=body, headers=_bearer(owner))
@@ -248,7 +249,7 @@ async def test_dono_da_clinica_de_teste_nao_abre_nada_no_stripe(
 
 
 async def test_clinica_real_nao_e_barrada_pela_trava(client):
-    """Controle: a trava só pega `is_test`. Uma clínica real segue o caminho normal (aqui
+    """Controle: a trava só pega quem está na lista. Uma clínica real segue o caminho normal (aqui
     503, porque a suíte não configura a chave do Stripe) — nunca o 403 da trava."""
     owner = await _token(client, OWNER_A_EMAIL, OWNER_A_PASSWORD)
     resp = await client.post(
@@ -262,6 +263,7 @@ async def test_webhook_com_metadata_da_clinica_de_teste_e_ignorado(client, ponte
     """Mesmo um evento assinado que nomeia a clínica de teste no metadata não a toca."""
     resp = await _create(client, _body(secretaria=True))
     tid = resp.json()["tenant_id"]
+    exclude_from_billing(tid)
     now = int(time.time())
     obj = {
         "id": "sub_teste",
@@ -288,6 +290,7 @@ async def test_webhook_por_customer_da_clinica_de_teste_e_ignorado(client, ponte
     de teste (só alcançável se alguém gravar um customer id nele à mão)."""
     resp = await _create(client, _body(secretaria=True))
     tid = resp.json()["tenant_id"]
+    exclude_from_billing(tid)
     async with _sessao() as session:
         ent = await session.get(Entitlement, UUID(tid))
         ent.stripe_customer_id = "cus_manual"

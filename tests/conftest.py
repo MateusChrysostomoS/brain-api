@@ -150,6 +150,14 @@ def mail_spy(monkeypatch):
     return spy
 
 
+@pytest.fixture(autouse=True)
+def _billing_excluded_list_reset(monkeypatch):
+    """TASK-118: every test starts with an empty APPOINTMENT_BILLING_EXCLUDED_TENANT_IDS."""
+    from brain_api.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "APPOINTMENT_BILLING_EXCLUDED_TENANT_IDS", "")
+
+
 @pytest.fixture
 def legacy_staff_invites(monkeypatch):
     """Run a test against the legacy invite flow (staff credentials flag off)."""

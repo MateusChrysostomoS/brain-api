@@ -85,8 +85,8 @@ async def create_tenant(
     session: AsyncSession = Depends(get_session),
 ) -> AdminTenantCreateOut:
     """Create a clinic for testing, with only the products the admin picked turned on,
-    already `active` and provisioned downstream. Born `is_test=True`: every Stripe action
-    is refused for it and the webhook ignores it, so it can never be billed."""
+    already `active` and provisioned downstream. It never pays only while its id is in
+    APPOINTMENT_BILLING_EXCLUDED_TENANT_IDS (TASK-118)."""
     result = await admin_service.create_tenant(session, payload)
     logger.info(
         "admin_tenant_created",

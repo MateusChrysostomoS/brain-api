@@ -18,8 +18,9 @@ from uuid import UUID
 import pytest
 from structlog.testing import capture_logs
 
-from brain_api.models import Entitlement, ProcessedStripeEvent, Tenant
+from brain_api.models import Entitlement, ProcessedStripeEvent
 from brain_api.services import billing, onboarding_sync
+from tests._billing_exclusion import exclude_from_billing
 from tests.billing_fakes import install_fake_settings, make_sub, set_entitlement
 from tests.signup_helpers import verified_signup
 from tests.test_billing import _event, _post_webhook, _tenant_ids
@@ -543,10 +544,7 @@ async def test_setup_webhook_test_tenant_ignored(client, monkeypatch):
     _settings(monkeypatch)
     bridges = _record_bridges(monkeypatch)
     tenant_b = (await _tenant_ids(client))[CLINIC_B]
-    async with _sessao() as session:
-        tenant = await session.get(Tenant, UUID(tenant_b))
-        tenant.is_test = True
-        await session.commit()
+    exclude_from_billing(tenant_b)
     stripe = _Stripe(created=_yearly_sub(tenant_b)).install(monkeypatch)
 
     resp = await _post_webhook(

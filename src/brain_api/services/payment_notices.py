@@ -18,6 +18,7 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from brain_api.config import get_settings
+from brain_api.core.billing_exclusion import is_billing_excluded
 from brain_api.core.logging import get_logger
 from brain_api.models import Entitlement, Tenant
 from brain_api.services import mailer
@@ -92,7 +93,7 @@ async def notify_managers_payment_problem(
     if state not in PROBLEM_STATES:
         return 0
     tenant = await session.get(Tenant, tenant_id)
-    if tenant is None or tenant.is_test:
+    if tenant is None or is_billing_excluded(tenant.id):
         return 0
     ent = await resolve_entitlement(session, tenant_id)
     if await secretaria_access(session, tenant_id, ent):

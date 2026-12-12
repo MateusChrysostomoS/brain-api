@@ -15,6 +15,7 @@ from uuid import UUID
 from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from brain_api.core.billing_exclusion import is_billing_excluded
 from brain_api.core.logging import get_logger
 from brain_api.models import Entitlement, Tenant
 from brain_api.services import billing, mailer
@@ -172,7 +173,7 @@ async def notify_managers(session: AsyncSession, tenant_id: UUID) -> None:
     Stripe webhook; never raises (the purchase is already recorded)."""
     try:
         tenant = await session.get(Tenant, tenant_id)
-        if tenant is None or tenant.is_test:
+        if tenant is None or is_billing_excluded(tenant.id):
             return
         payment = await read_pending_payment(await session.get(Entitlement, tenant_id))
         if payment is None:

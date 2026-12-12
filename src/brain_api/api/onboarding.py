@@ -44,6 +44,7 @@ from brain_api.api.deps import (
     require_team_manager,
 )
 from brain_api.config import get_settings
+from brain_api.core.billing_exclusion import is_billing_excluded
 from brain_api.core.database import get_session
 from brain_api.core.logging import get_logger
 from brain_api.core.security import hash_password, hash_refresh_token
@@ -772,7 +773,7 @@ async def get_test_window(
             and still_open
             and not tenant.test_window_restart_used
             and is_billing_manager(principal)
-            and not tenant.is_test
+            and not is_billing_excluded(tenant.id)
         ),
     )
 

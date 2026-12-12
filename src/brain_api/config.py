@@ -76,6 +76,10 @@ class Settings(BaseSettings):
     # never read. An empty list uses the direct peer. Configure the actual trusted
     # ingress and any forwarding frontend in deployments that use a reverse proxy.
     TRUSTED_PROXY_CIDRS: str = ""
+    # TASK-118: clinics that never pay (no Stripe action, webhook ignored, no meter, no
+    # payment e-mails). Same variable and value as on the secretarIA worker. JSON list or
+    # comma-separated UUIDs; parsed by `core/billing_exclusion.py`.
+    APPOINTMENT_BILLING_EXCLUDED_TENANT_IDS: str = ""
     # Lifetime of the tenant-scoped secretarIA HUB token minted by
     # POST /doctor/secretaria/hub-token (scope="secretaria_hub"; NOT a user JWT).
     # secretarIA introspects it against /internal/secretaria/hub-token/verify.

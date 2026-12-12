@@ -17,6 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from brain_api.config import get_settings
+from brain_api.core.billing_exclusion import is_billing_excluded
 from brain_api.core.logging import get_logger
 from brain_api.core.security import create_access_token, hash_password
 from brain_api.models import (
@@ -127,7 +128,7 @@ async def list_tenants(
             precheck_enabled=ents[t.id].precheck_enabled if t.id in ents else False,
             secretaria_enabled=ents[t.id].secretaria_enabled if t.id in ents else False,
             users_count=counts.get(t.id, 0),
-            is_test=t.is_test,
+            billing_excluded=is_billing_excluded(t.id),
         )
         for t in tenants
     ]
@@ -152,7 +153,7 @@ async def get_tenant_detail(session: AsyncSession, tenant_id: UUID) -> AdminTena
         created_at=tenant.created_at,
         updated_at=tenant.updated_at,
         users_count=users_count,
-        is_test=tenant.is_test,
+        billing_excluded=is_billing_excluded(tenant.id),
         entitlements=_entitlement_out(tenant_id, ent),
     )
 
@@ -291,12 +292,11 @@ _TEST_TENANT_PLANS: dict[tuple[bool, bool], str] = {
 async def create_tenant(
     session: AsyncSession, payload: AdminTenantCreateIn
 ) -> AdminTenantCreateOut:
-    """Create a test clinic outside Stripe: tenant + active entitlement + owner, atomically.
+    """Create a clinic outside Stripe: tenant + active entitlement + owner, atomically.
 
     No Stripe link, ever: this path never writes `stripe_customer_id`/
-    `stripe_subscription_id`, and the tenant is born `is_test=True`, which makes every
-    tenant-initiated Stripe action refuse it (`api/billing.py::require_billable_tenant`)
-    and the webhook ignore any event naming it (`billing._entitlement_for_event`).
+    `stripe_subscription_id`, and (TASK-118) it stays out of every payment path only once the
+    admin adds its id to `APPOINTMENT_BILLING_EXCLUDED_TENANT_IDS` (`core/billing_exclusion.py`).
 
     The entitlement is materialized from a real catalog plan picked by the product set
     (`_TEST_TENANT_PLANS`), so addons/limits/tier are coherent with a paying clinic on the
@@ -313,7 +313,7 @@ async def create_tenant(
     if await email_registered(session, email):
         raise HTTPException(status.HTTP_409_CONFLICT, "Email already registered")
 
-    tenant = Tenant(clinic_name=payload.clinic_name, is_test=True)
+    tenant = Tenant(clinic_name=payload.clinic_name)
     session.add(tenant)
     await session.flush()  # assign tenant.id
 
@@ -353,7 +353,7 @@ async def create_tenant(
     out = AdminTenantCreateOut(
         tenant_id=tenant.id,
         clinic_name=tenant.clinic_name,
-        is_test=tenant.is_test,
+        billing_excluded=is_billing_excluded(tenant.id),
         entitlements=EntitlementAdminOut.model_validate(ent),
         owner=AdminUserOut(
             id=user.id,

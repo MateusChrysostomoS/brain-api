@@ -48,6 +48,9 @@ def fake_settings(**overrides) -> SimpleNamespace:
         STRIPE_TRIAL_PERIOD_DAYS=0,
         PRECHECK_TOPUP_MIN_QUANTITY=5,
         PRECHECK_TOPUP_MAX_QUANTITY=1000,
+        PRECHECK_TOPUP_UNIT_AMOUNT_CENTS=300,
+        PRECHECK_TOPUP_SUCCESS_URL="http://localhost:3000/app/billing/?recarga=ok",
+        PRECHECK_TOPUP_CANCEL_URL="http://localhost:3000/app/billing/?recarga=cancelada",
         BILLING_ADD_SECRETARIA_ENABLED=True,
     )
     base.update(overrides)

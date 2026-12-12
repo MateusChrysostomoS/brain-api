@@ -7,7 +7,12 @@ metered — a top-up is a one-off `mode=payment` Stripe Checkout Session
 and this table is the LOCAL ledger of what was actually paid for and granted (our ledger,
 not Stripe, answers "how many credits does this tenant have" —
 services/precheck_billing.py::usage_summary). One row per purchase; a tenant may hold
-several unexpired rows at once.
+several rows at once.
+
+TASK-119 (owner, 2026-12-12): a purchased credit NEVER expires. The plan's monthly quota is
+spent first; only a consultation beyond it takes one credit (`consumed`, oldest purchase
+first — services/precheck_billing.py::consume_topup_credits), and what is left carries
+over to every following month until used.
 """
 
 import uuid
@@ -48,9 +53,13 @@ class PrecheckTopupCredit(Base):
         String(255), unique=True, nullable=False
     )
     granted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    # Credits expire at the END of the quota window they were purchased in
-    # (services/precheck_billing.py::quota_window) — never carried over past a billing
-    # cycle / calendar month, so a tenant cannot stockpile credits indefinitely.
-    expires_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, index=True
+    # How many of `amount` were already spent by consultations beyond the monthly quota
+    # (services/precheck_billing.py::consume_topup_credits). `amount - consumed` is what
+    # the clinic still holds from this purchase.
+    consumed: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # NULL = never expires (every purchase since TASK-119). A date here is a credit sold
+    # under the old rule (it ended with the billing cycle it was bought in) that had
+    # already ended when migration 0048 ran; such a row no longer counts.
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
     )

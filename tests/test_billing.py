@@ -151,6 +151,9 @@ def _install_fake_stripe_httpx(
         STRIPE_TRIAL_PERIOD_DAYS=trial_period_days,
         PRECHECK_TOPUP_MIN_QUANTITY=precheck_topup_min_quantity,
         PRECHECK_TOPUP_MAX_QUANTITY=precheck_topup_max_quantity,
+        PRECHECK_TOPUP_UNIT_AMOUNT_CENTS=300,
+        PRECHECK_TOPUP_SUCCESS_URL="http://localhost:3000/app/billing/?recarga=ok",
+        PRECHECK_TOPUP_CANCEL_URL="http://localhost:3000/app/billing/?recarga=cancelada",
     )
     monkeypatch.setattr(billing_service, "get_settings", lambda: fake_settings)
     monkeypatch.setattr(billing_service.httpx, "AsyncClient", _FakeClient)

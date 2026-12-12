@@ -1491,14 +1491,17 @@ async def create_checkout_session(
         raise HTTPException(status.HTTP_409_CONFLICT, "payment_pending")
 
     pending_signup = await session.scalar(
-        select(SignupIntent).where(
+        select(SignupIntent)
+        .where(
             SignupIntent.tenant_id == tenant_id,
             or_(
                 SignupIntent.status == "pending_payment",
-                SignupIntent.owner_account_id.is_not(None)
-                & (SignupIntent.status != "completed"),
+                SignupIntent.owner_account_id.is_not(None) & (SignupIntent.status != "completed"),
             ),
-        ).limit(1).with_for_update().execution_options(populate_existing=True)
+        )
+        .limit(1)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if pending_signup is not None:
         if pending_signup.owner_account_id is not None:
@@ -1636,6 +1639,11 @@ async def create_portal_session(session: AsyncSession, tenant_id: UUID) -> str:
 # --- PreCheck billing: one-off top-up + tier upgrade (precheck-billing round) -------
 
 
+#: Currency and Checkout line name of one avulso PreCheck consultation.
+PRECHECK_TOPUP_CURRENCY = "brl"
+PRECHECK_TOPUP_PRODUCT_NAME = "Pré-consulta avulsa PreCheck"
+
+
 async def create_precheck_topup_checkout_session(
     session: AsyncSession, tenant_id: UUID, quantity: int
 ) -> str:
@@ -1647,11 +1655,13 @@ async def create_precheck_topup_checkout_session(
     (services/signup.py). Avulso top-ups are a one-time purchase, never a recurring
     price, so a plain payment session is the correct shape.
 
-    The Stripe Price behind `PRECHECK_TOPUP_PRICE_KEY` is PER UNIT (one consultation,
-    standard pricing — deliberately NOT Stripe "package pricing"), so the line item's
-    QUANTITY is what the doctor is buying and Stripe charges `quantity x unit price`.
-    The quantity is chosen in the BRAIN UI and passed here; Checkout is created WITHOUT
-    `adjustable_quantity`, so Stripe's hosted page never re-asks for it.
+    The price is PER UNIT (one consultation) and is declared HERE, inline (`price_data`),
+    from `Settings.PRECHECK_TOPUP_UNIT_AMOUNT_CENTS` (R$ 3,00 — owner, TASK-119): no Stripe
+    Price has to exist or be kept in step, and `GET /billing/precheck/usage` shows the very
+    same number the clinic is charged. The line item's QUANTITY is what the doctor is
+    buying and Stripe charges `quantity x unit amount`. The quantity is chosen in the BRAIN
+    UI and passed here; Checkout is created WITHOUT `adjustable_quantity`, so Stripe's
+    hosted page never re-asks for it. The credits granted never expire.
 
     Checks, in order: 409 `not_precheck_plan` unless the tenant's CURRENT resolved plan
     is PreCheck-enabled (`catalog.get_plan(ent.plan).precheck`) — a tenant with no
@@ -1676,22 +1686,19 @@ async def create_precheck_topup_checkout_session(
     if quantity > settings.PRECHECK_TOPUP_MAX_QUANTITY:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "quantity_above_maximum")
 
-    price_id = price_id_for(catalog.PRECHECK_TOPUP_PRICE_KEY)
-    if price_id is None:
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE,
-            f"price_not_configured:{catalog.PRECHECK_TOPUP_PRICE_KEY}",
-        )
-
+    unit_amount = settings.PRECHECK_TOPUP_UNIT_AMOUNT_CENTS
     data: dict[str, str] = {
         "mode": "payment",
-        "success_url": settings.STRIPE_CHECKOUT_SUCCESS_URL,
-        "cancel_url": settings.STRIPE_CHECKOUT_CANCEL_URL,
+        "success_url": settings.PRECHECK_TOPUP_SUCCESS_URL,
+        "cancel_url": settings.PRECHECK_TOPUP_CANCEL_URL,
         "client_reference_id": str(tenant_id),
         "metadata[kind]": "precheck_topup",
         "metadata[tenant_id]": str(tenant_id),
         "metadata[quantity]": str(quantity),
-        "line_items[0][price]": price_id,
+        "metadata[unit_amount]": str(unit_amount),
+        "line_items[0][price_data][currency]": PRECHECK_TOPUP_CURRENCY,
+        "line_items[0][price_data][unit_amount]": str(unit_amount),
+        "line_items[0][price_data][product_data][name]": PRECHECK_TOPUP_PRODUCT_NAME,
         "line_items[0][quantity]": str(quantity),
     }
     if ent is not None and ent.stripe_customer_id:
@@ -2167,10 +2174,7 @@ def apply_subscription_state(
             sub_status == "trialing"
             or (
                 sub_status == "past_due"
-                and (
-                    not ent.precheck_enabled
-                    or catalog.FAMILY_PRECHECK in manual_prev
-                )
+                and (not ent.precheck_enabled or catalog.FAMILY_PRECHECK in manual_prev)
             )
         )
     )
@@ -2469,7 +2473,9 @@ async def _apply_signup_intent_checkout(
         return None
 
     intent = await session.scalar(
-        select(SignupIntent).where(SignupIntent.id == intent_id).with_for_update()
+        select(SignupIntent)
+        .where(SignupIntent.id == intent_id)
+        .with_for_update()
         .execution_options(populate_existing=True)
     )
     if intent is None:
@@ -2605,9 +2611,9 @@ async def _apply_precheck_topup_checkout(
     re-read from live settings, so a later `PRECHECK_TOPUP_MIN_QUANTITY`/`MAX_QUANTITY`
     change can't retroactively change what an already-paid purchase grants (and the grant
     is always exactly what was charged, since Stripe billed that same line-item
-    quantity). `expires_at` is the END of the entitlement's CURRENT
-    quota window (`services.precheck_billing.quota_window`) — a top-up never outlives the
-    billing cycle (or calendar month) it was bought in.
+    quantity). The credit NEVER expires (`expires_at=None`, TASK-119): it is spent only by
+    consultations beyond the monthly quota (`precheck_billing.consume_topup_credits`) and
+    what is left carries over month after month.
 
     Idempotency: `processed_stripe_events` (this event's own dedup row, inserted by
     `apply_stripe_event` in the SAME transaction) is the PRIMARY guard — a redelivery of
@@ -2632,14 +2638,13 @@ async def _apply_precheck_topup_checkout(
         )
         return
 
-    _, window_end = precheck_billing.quota_window(ent, datetime.now(UTC))
     credit = PrecheckTopupCredit(
         tenant_id=ent.tenant_id,
         amount=quantity,
         amount_total_cents=obj.get("amount_total"),
         currency=obj.get("currency"),
         stripe_checkout_session_id=str(session_id),
-        expires_at=window_end,
+        expires_at=None,
     )
     try:
         async with session.begin_nested():

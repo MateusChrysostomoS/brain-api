@@ -35,14 +35,23 @@ from brain_api.schemas.billing import (
     CheckoutSessionOut,
     PendingPaymentInfo,
     PendingPaymentOut,
+    PortalNoticesOut,
     PortalSessionOut,
     PrecheckSpendOut,
     PrecheckTopupIn,
     PrecheckUpgradeIn,
     PrecheckUsageOut,
     PrivacyAcceptanceIn,
+    SecretariaUsageOut,
 )
-from brain_api.services import billing, inbound_leads, pending_payment, precheck_billing
+from brain_api.services import (
+    billing,
+    inbound_leads,
+    pending_payment,
+    portal_notices,
+    precheck_billing,
+    secretaria_billing,
+)
 from brain_api.services.entitlements import resolve_entitlement
 
 logger = get_logger(__name__)
@@ -99,7 +108,12 @@ def _precheck_usage_out(summary: precheck_billing.PrecheckUsageSummary) -> Prech
     `services.billing._apply_precheck_topup_checkout` — so the current window's end is
     the correct "use them or lose them" date to surface); `None` when there is nothing
     to expire.
+
+    TASK-119: purchased credits never expire, so `topup_expires_at` is always `None` (the
+    paragraph above is the rule it replaced); the unit price and purchase bounds are the
+    ones `POST /billing/precheck/topup` enforces.
     """
+    settings = get_settings()
     return PrecheckUsageOut(
         plan=summary.plan,
         plan_name=summary.plan_name,
@@ -107,9 +121,14 @@ def _precheck_usage_out(summary: precheck_billing.PrecheckUsageSummary) -> Prech
         enforced=summary.enforced,
         quota=summary.quota,
         used=summary.used,
+        plan_remaining=summary.plan_remaining,
         remaining=summary.remaining,
         topup_credits=summary.topup_credits,
-        topup_expires_at=summary.window_end if summary.topup_credits > 0 else None,
+        topup_expires_at=None,
+        topup_unit_amount_cents=settings.PRECHECK_TOPUP_UNIT_AMOUNT_CENTS,
+        topup_currency=billing.PRECHECK_TOPUP_CURRENCY,
+        topup_min_quantity=settings.PRECHECK_TOPUP_MIN_QUANTITY,
+        topup_max_quantity=settings.PRECHECK_TOPUP_MAX_QUANTITY,
         window_start=summary.window_start,
         window_end=summary.window_end,
         spend=PrecheckSpendOut(
@@ -308,6 +327,56 @@ async def precheck_usage(
     ent = await session.get(Entitlement, principal.tenant_id)
     summary = await precheck_billing.usage_summary(session, ent, datetime.now(UTC))
     return _precheck_usage_out(summary)
+
+
+@router.get(
+    "/billing/secretaria/usage",
+    response_model=SecretariaUsageOut,
+    summary="Appointments booked by the secretarIA that count for the next invoice",
+    responses={
+        401: {"description": "Missing/invalid token."},
+        409: {"description": "Token has no tenant."},
+    },
+)
+async def secretaria_usage(
+    principal: Principal = Depends(require_tenant),
+    session: AsyncSession = Depends(get_session),
+) -> SecretariaUsageOut:
+    """Always 200 — zeros/false for a clinic without the secretarIA. Local ledger only."""
+    ent = await session.get(Entitlement, principal.tenant_id)
+    summary = await secretaria_billing.usage_summary(session, ent, datetime.now(UTC))
+    return SecretariaUsageOut(
+        secretaria_enabled=summary.secretaria_enabled,
+        billed=summary.billed,
+        period_start=summary.period_start,
+        period_end=summary.period_end,
+        unit_amount_cents=summary.unit_amount_cents,
+        counted=summary.counted,
+        waiting_delivery=summary.waiting_delivery,
+        not_billed=summary.not_billed,
+        estimated_amount_cents=summary.estimated_amount_cents,
+    )
+
+
+@router.get(
+    "/notices",
+    response_model=PortalNoticesOut,
+    summary="Notices for every screen of the clinic's portals",
+    responses={
+        401: {"description": "Missing/invalid token."},
+        409: {"description": "Token has no tenant."},
+    },
+)
+async def portal_notices_route(
+    principal: Principal = Depends(require_tenant),
+    session: AsyncSession = Depends(get_session),
+) -> PortalNoticesOut:
+    """What every screen should warn this clinic about right now (`services/
+    portal_notices.py`). Always 200; an empty list is the normal answer."""
+    ent = await session.get(Entitlement, principal.tenant_id)
+    return PortalNoticesOut(
+        notices=await portal_notices.notices_for(session, ent, datetime.now(UTC))
+    )
 
 
 @router.post(

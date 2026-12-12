@@ -131,12 +131,67 @@ class PrecheckUsageOut(BaseModel):
     enforced: bool
     quota: int
     used: int
+    # What is left of the monthly quota (renews every window), and the total the clinic can
+    # still use: `plan_remaining + topup_credits`.
+    plan_remaining: int = 0
     remaining: int
+    # Purchased credits still held. They never expire (TASK-119): `topup_expires_at` is
+    # kept on the wire for older clients and is always null.
     topup_credits: int
     topup_expires_at: datetime | None = None
     window_start: datetime
     window_end: datetime
     spend: PrecheckSpendOut
+    # What one avulso consultation costs and how many one purchase may hold — the very
+    # numbers `POST /billing/precheck/topup` enforces, so the page never invents them.
+    topup_unit_amount_cents: int = 0
+    topup_currency: str = "brl"
+    topup_min_quantity: int = 1
+    topup_max_quantity: int = 1
+
+
+class SecretariaUsageOut(BaseModel):
+    """`GET /billing/secretaria/usage` — appointments the secretarIA booked that count for
+    the NEXT invoice (TASK-118 plan, phase 1; local ledger only, no Stripe read).
+
+    Always 200: zeros and `secretaria_enabled=false` for a clinic without the product.
+    An appointment counts only after its time has passed and it was not cancelled
+    (secretarIA decides that before reporting it).
+    """
+
+    secretaria_enabled: bool
+    # false for a clinic that never pays (`APPOINTMENT_BILLING_EXCLUDED_TENANT_IDS`).
+    billed: bool
+    period_start: datetime
+    period_end: datetime
+    unit_amount_cents: int
+    currency: str = "brl"
+    # Appointments of this period that go on the next invoice (already sent to Stripe or
+    # about to be).
+    counted: int
+    # Of `counted`, how many are still on their way to Stripe.
+    waiting_delivery: int
+    # Recorded but never charged (e.g. a clinic that does not pay).
+    not_billed: int
+    estimated_amount_cents: int
+
+
+class PortalNoticeOut(BaseModel):
+    """One notice for every screen of the clinic's portals (`GET /notices`).
+
+    `code` names WHAT happened; the screens own the words for the codes they know.
+    `title`/`body` come filled only for an operator message (`code="operator_message"`).
+    """
+
+    code: str
+    level: Literal["urgent", "info"]
+    params: dict[str, int | str | None] = Field(default_factory=dict)
+    title: str | None = None
+    body: str | None = None
+
+
+class PortalNoticesOut(BaseModel):
+    notices: list[PortalNoticeOut]
 
 
 # --- Add the OTHER product to the existing subscription (TASK C) -------------------------

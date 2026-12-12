@@ -85,7 +85,7 @@ async def test_topup_accepts_a_dual_clinic_and_refuses_secretaria_only(db_sessio
         db_session, dual.tenant_id, 10
     )
     assert url == "https://checkout.stripe.test/topup"
-    assert captured["data"]["line_items[0][price]"] == "price_topup"
+    assert captured["data"]["line_items[0][price_data][unit_amount]"] == "300"
 
     only_secretaria = await _clinic(db_session, catalog.PLAN_SECRETARIA_BASICO, None)
     with pytest.raises(HTTPException) as exc:

@@ -292,18 +292,29 @@ class Settings(BaseSettings):
     PRECHECK_START_CONSULTATIONS_PER_MONTH: int = 50
     PRECHECK_BASIC_CONSULTATIONS_PER_MONTH: int = 100
     PRECHECK_ADVANCED_CONSULTATIONS_PER_MONTH: int = 300
-    # Bounds on ONE avulso purchase of PreCheck consultations (POST /billing/precheck/topup,
-    # a one-off mode=payment Checkout Session — services/billing.py::
-    # create_precheck_topup_checkout_session). The top-up Price is per-UNIT (one
-    # consultation), so the doctor names the quantity in the BRAIN UI and we bill
-    # `quantity x unit price` — there is no fixed pack size. The minimum makes a purchase
-    # worth processing; the maximum is only a typo/abuse guard, not a business rule.
-    # Both are enforced server-side regardless of what the frontend sends, and the
-    # RESULTING quantity is stamped into the Checkout Session's `metadata.quantity` AT
-    # PURCHASE TIME — the webhook grant reads it back from the event's own metadata, never
-    # from live settings, so retuning these can never alter a purchase already paid for.
-    PRECHECK_TOPUP_MIN_QUANTITY: int = 5
+    # One avulso PreCheck consultation (POST /billing/precheck/topup, a one-off
+    # mode=payment Checkout Session — services/billing.py::
+    # create_precheck_topup_checkout_session). The price is per UNIT and is sent to Stripe
+    # inline from PRECHECK_TOPUP_UNIT_AMOUNT_CENTS (R$ 3,00 — owner, TASK-119), so no Stripe
+    # Price needs to exist for it. The doctor names the quantity in the BRAIN UI and we bill
+    # `quantity x unit amount`; the credits bought never expire. The minimum is one
+    # consultation (R$ 3,00 is above Stripe's smallest BRL charge); the maximum is only a
+    # typo/abuse guard. Both are enforced server-side regardless of what the frontend
+    # sends, and the RESULTING quantity is stamped into the Checkout Session's
+    # `metadata.quantity` AT PURCHASE TIME — the webhook grant reads it back from the
+    # event's own metadata, never from live settings, so retuning these can never alter a
+    # purchase already paid for.
+    PRECHECK_TOPUP_UNIT_AMOUNT_CENTS: int = 300
+    PRECHECK_TOPUP_MIN_QUANTITY: int = 1
     PRECHECK_TOPUP_MAX_QUANTITY: int = 1000
+    # What one appointment booked by the secretarIA costs, as SHOWN on the billing page
+    # (GET /billing/secretaria/usage). Display only: the charge itself is the metered Stripe
+    # Price behind `booked_appointments`; keep the two equal.
+    SECRETARIA_APPOINTMENT_FEE_CENTS: int = 500
+    # An urgent message the operator shows on every screen of every clinic (GET /notices,
+    # services/portal_notices.py), e.g. an outage. Both empty = no message.
+    PORTAL_EMERGENCY_NOTICE_TITLE: str = ""
+    PORTAL_EMERGENCY_NOTICE_BODY: str = ""
     # Shared secret PAIR for PreCheck's OWN inbound `/internal/precheck/*` surface
     # (api/internal_precheck.py: X-Internal-Api-Key, secrets.compare_digest, fail CLOSED
     # when unset). A SEPARATE service identity from SECRETARIA_API_KEY above — PreCheck
@@ -344,7 +355,9 @@ class Settings(BaseSettings):
     # Public origin of the unified portal: staff /login and patient /clinicas/.
     # Never inferred from a browser-supplied Origin. Empty disables invite links.
     # Defaults to the deployed Brain-Message frontend; override with the env var for a custom domain.
-    BRAIN_MESSAGE_PUBLIC_URL: str = "https://precheckv2-brain-message-frontend.cpux9k.easypanel.host"
+    BRAIN_MESSAGE_PUBLIC_URL: str = (
+        "https://precheckv2-brain-message-frontend.cpux9k.easypanel.host"
+    )
     # Fallback for the ativo transition when secretaria's Coexistence "mode resolved"
     # signal (history/smb_app_state_sync webhook fields, secretaria-side) never arrives:
     # a tenant whose WhatsApp `connected_at` is older than this many hours is treated as
@@ -565,6 +578,15 @@ class Settings(BaseSettings):
     @property
     def STRIPE_CHECKOUT_CANCEL_URL(self) -> str:
         return f"{self.FRONTEND_BASE_URL.strip().rstrip('/')}/app?checkout=cancelled"
+
+    # A PreCheck top-up returns straight to the billing page, which says what happened.
+    @property
+    def PRECHECK_TOPUP_SUCCESS_URL(self) -> str:
+        return f"{self.FRONTEND_BASE_URL.strip().rstrip('/')}/app/billing/?recarga=ok"
+
+    @property
+    def PRECHECK_TOPUP_CANCEL_URL(self) -> str:
+        return f"{self.FRONTEND_BASE_URL.strip().rstrip('/')}/app/billing/?recarga=cancelada"
 
     @property
     def STRIPE_SIGNUP_CHECKOUT_SUCCESS_URL(self) -> str:

@@ -126,7 +126,9 @@ def test_migration_chain_head():
     assert module.revision == "0046_usage_meter_delivery"
     assert len(module.revision) <= 32  # alembic_version.version_num is VARCHAR(32)
     script = _script()
-    assert script.get_heads() == [module.revision]
+    # Later tasks added migrations on top; the head itself is asserted in
+    # tests/test_migration_0041_pending_merge_acks.py.
+    assert script.get_revision(module.revision) is not None
     previous = [p for p in (ROOT / "migrations" / "versions").glob("0045_*.py")]
     assert len(previous) == 1
     prev_revision = script.get_revision(module.down_revision)

@@ -23,7 +23,7 @@ from brain_api.config import get_settings
 from brain_api.core.logging import get_logger
 from brain_api.models import Entitlement, Tenant, UsageEvent
 from brain_api.schemas.internal import UsageEventIn
-from brain_api.services import billing, catalog, meter_delivery
+from brain_api.services import billing, catalog, meter_delivery, precheck_billing
 
 logger = get_logger(__name__)
 
@@ -73,6 +73,13 @@ async def record_usage(session: AsyncSession, payload: UsageEventIn) -> bool:
     # Read BEFORE adding anything: a query autoflushes pending rows, which would raise a
     # duplicate-key error here instead of at the guarded commit below.
     ent = await session.get(Entitlement, payload.tenant_id)
+
+    if payload.feature == catalog.LIMIT_PRECHECK_CONSULTATIONS and ent is not None:
+        # A consultation beyond the monthly quota spends purchased credits (TASK-119), in
+        # this same transaction and BEFORE the ledger row exists in the session.
+        await precheck_billing.consume_topup_credits(
+            session, ent, payload.amount, datetime.now(UTC)
+        )
 
     event = UsageEvent(
         id=payload.event_id,

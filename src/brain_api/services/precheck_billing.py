@@ -14,8 +14,13 @@ usage, upgrade confirmation — api/billing.py) need:
 - `quota_window`: which `[start, end)` window does "this period's" usage count against,
   for a given entitlement, right now?
 - `usage_summary`: given that window, how many consultations has the tenant used, how
-  many are they entitled to (plan quota + unexpired top-up credits), and are they still
-  allowed to have another one?
+  many are left (what remains of the plan's monthly quota + the purchased credits it still
+  holds), and are they still allowed to have another one?
+
+Purchased credits are PERMANENT (TASK-119): the monthly quota is spent first and renews
+every window; a consultation beyond it takes one credit (`consume_topup_credits`, called
+by `services/usage.py::record_usage` in the same transaction as the ledger row), and the
+credits left carry over until used.
 
 Recording a `precheck_consultations` usage event rides the SAME `services/usage.py::
 record_usage` ledger every other feature uses. It deliberately does NOT fire a Stripe
@@ -28,7 +33,7 @@ never billed by usage.
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from brain_api.models import Entitlement, PrecheckTopupCredit, UsageEvent
@@ -69,6 +74,99 @@ def quota_window(ent: Entitlement, now: datetime) -> tuple[datetime, datetime]:
     return _calendar_month_window(now)
 
 
+def _plan_and_quota(ent: Entitlement) -> tuple[catalog.PlanDef | None, int]:
+    """The row's PreCheck plan (None when it has none) and its monthly consultation quota.
+
+    The plan is wherever it lives (`precheck_plan` on a dual row, else `plan` — `ent.plan`
+    alone is the secretarIA plan once a clinic has both products). The quota is the SAME
+    plan-base + addon-grants + admin-override merge `services.entitlements.
+    resolve_entitlement` performs, so an admin's manual `limits` override wins here too; a
+    dual row's quota is the TIER's, not the anchor's.
+    """
+    plan = catalog.precheck_plan_of(ent)
+    addons = {**catalog.default_addons(ent.plan), **(ent.addons or {})}
+    base_limits = catalog.compute_limits(ent.plan, addons)
+    if ent.precheck_plan and plan is not None:
+        base_limits[catalog.LIMIT_PRECHECK_CONSULTATIONS] = plan.base_limits.get(
+            catalog.LIMIT_PRECHECK_CONSULTATIONS, 0
+        )
+    limits = {**base_limits, **(ent.limits or {})}
+    return plan, limits.get(catalog.LIMIT_PRECHECK_CONSULTATIONS, 0)
+
+
+async def _used_in_window(
+    session: AsyncSession, ent: Entitlement, start: datetime, end: datetime
+) -> int:
+    return (
+        await session.scalar(
+            select(func.coalesce(func.sum(UsageEvent.amount), 0)).where(
+                UsageEvent.tenant_id == ent.tenant_id,
+                UsageEvent.feature == catalog.LIMIT_PRECHECK_CONSULTATIONS,
+                UsageEvent.created_at >= start,
+                UsageEvent.created_at < end,
+            )
+        )
+        or 0
+    )
+
+
+def _credit_is_valid(now: datetime):
+    """A purchase still counts: no end date (every purchase since TASK-119), or an old
+    end date that has not passed."""
+    return or_(PrecheckTopupCredit.expires_at.is_(None), PrecheckTopupCredit.expires_at > now)
+
+
+async def consume_topup_credits(
+    session: AsyncSession, ent: Entitlement, amount: int, now: datetime
+) -> int:
+    """Spend purchased credits for the part of `amount` NEW consultations that goes beyond
+    the monthly quota; returns how many credits were spent.
+
+    Call it BEFORE the consultation's own `usage_events` row is added to the session (it
+    reads the window's usage so far) and commit both together: the ledger row and the
+    credits it spent can then never drift apart, and a replayed event (rolled back by the
+    caller) spends nothing. The quota is spent first; credits oldest purchase first. A
+    consultation beyond quota AND credits still records (the caller's ledger is
+    unconditional) and simply spends nothing here.
+
+    The entitlement row is locked first, so two consultations of one clinic arriving
+    together are counted one after the other (Postgres; SQLite ignores the lock).
+    """
+    plan, quota = _plan_and_quota(ent)
+    if plan is None or quota <= 0 or amount <= 0:
+        return 0
+    await session.execute(
+        select(Entitlement.tenant_id)
+        .where(Entitlement.tenant_id == ent.tenant_id)
+        .with_for_update()
+    )
+    start, end = quota_window(ent, now)
+    used_before = await _used_in_window(session, ent, start, end)
+    beyond_quota = max(0, used_before + amount - quota) - max(0, used_before - quota)
+    if beyond_quota <= 0:
+        return 0
+    credits = (
+        await session.scalars(
+            select(PrecheckTopupCredit)
+            .where(
+                PrecheckTopupCredit.tenant_id == ent.tenant_id,
+                PrecheckTopupCredit.consumed < PrecheckTopupCredit.amount,
+                _credit_is_valid(now),
+            )
+            .order_by(PrecheckTopupCredit.granted_at, PrecheckTopupCredit.id)
+            .with_for_update()
+        )
+    ).all()
+    spent = 0
+    for credit in credits:
+        if spent >= beyond_quota:
+            break
+        take = min(credit.amount - credit.consumed, beyond_quota - spent)
+        credit.consumed += take
+        spent += take
+    return spent
+
+
 @dataclass(frozen=True)
 class PrecheckUsageSummary:
     """Everything both the internal quota endpoint and the tenant-facing usage route
@@ -80,7 +178,11 @@ class PrecheckUsageSummary:
     enforced: bool
     quota: int
     used: int
+    # What is left of the plan's monthly quota in this window (never negative).
+    plan_remaining: int
+    # Purchased credits the clinic still holds (they never expire).
     topup_credits: int
+    # plan_remaining + topup_credits.
     remaining: int
     allowed: bool
     window_start: datetime
@@ -111,6 +213,7 @@ async def usage_summary(
             enforced=False,
             quota=0,
             used=0,
+            plan_remaining=0,
             topup_credits=0,
             remaining=0,
             allowed=True,
@@ -121,46 +224,23 @@ async def usage_summary(
             spend_currency=None,
         )
 
-    # The PreCheck plan of the row, wherever it lives (`precheck_plan` on a dual row, else
-    # `plan`) — `ent.plan` alone is the secretarIA plan once a clinic has both products.
-    plan = catalog.precheck_plan_of(ent)
+    plan, quota = _plan_and_quota(ent)
     canonical_plan_id = plan.id if plan is not None else ent.plan
     plan_name = plan.name if plan is not None else ent.plan
     precheck_enabled = plan is not None
-
-    # Effective limits: the SAME plan-base + addon-grants + admin-override merge
-    # services.entitlements.resolve_entitlement performs, so an admin's manual `limits`
-    # override wins here too. A dual row's PreCheck quota is the TIER's, not the anchor's.
-    addons = {**catalog.default_addons(ent.plan), **(ent.addons or {})}
-    base_limits = catalog.compute_limits(ent.plan, addons)
-    if ent.precheck_plan and plan is not None:
-        base_limits[catalog.LIMIT_PRECHECK_CONSULTATIONS] = plan.base_limits.get(
-            catalog.LIMIT_PRECHECK_CONSULTATIONS, 0
-        )
-    limits = {**base_limits, **(ent.limits or {})}
-    quota = limits.get(catalog.LIMIT_PRECHECK_CONSULTATIONS, 0)
     enforced = precheck_enabled and quota > 0
 
     start, end = quota_window(ent, now)
 
-    used = (
-        await session.scalar(
-            select(func.coalesce(func.sum(UsageEvent.amount), 0)).where(
-                UsageEvent.tenant_id == ent.tenant_id,
-                UsageEvent.feature == catalog.LIMIT_PRECHECK_CONSULTATIONS,
-                UsageEvent.created_at >= start,
-                UsageEvent.created_at < end,
-            )
-        )
-        or 0
-    )
+    used = await _used_in_window(session, ent, start, end)
 
     topup_credits = (
         await session.scalar(
-            select(func.coalesce(func.sum(PrecheckTopupCredit.amount), 0)).where(
-                PrecheckTopupCredit.tenant_id == ent.tenant_id,
-                PrecheckTopupCredit.expires_at > now,
-            )
+            select(
+                func.coalesce(
+                    func.sum(PrecheckTopupCredit.amount - PrecheckTopupCredit.consumed), 0
+                )
+            ).where(PrecheckTopupCredit.tenant_id == ent.tenant_id, _credit_is_valid(now))
         )
         or 0
     )
@@ -179,7 +259,8 @@ async def usage_summary(
         )
     ).one()
 
-    remaining = max(0, quota + topup_credits - used)
+    plan_remaining = max(0, quota - used)
+    remaining = plan_remaining + topup_credits
     allowed = (not enforced) or remaining > 0
 
     return PrecheckUsageSummary(
@@ -189,6 +270,7 @@ async def usage_summary(
         enforced=enforced,
         quota=quota,
         used=used,
+        plan_remaining=plan_remaining,
         topup_credits=topup_credits,
         remaining=remaining,
         allowed=allowed,

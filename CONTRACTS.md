@@ -2403,3 +2403,22 @@ id in the path). Storage sits behind `services/avatar_store.py::AvatarStore`
 that implementation. No log line carries image bytes or paths. Front end shrinks the photo
 to ≤ 256 px before upload. Migration `0035_user_avatar` (additive, single head); deploy
 migration → API. Not deployed.
+
+## TASK-119 — avulso credits, secretarIA counter, portal notices (local, not deployed)
+
+All three are Bearer + tenant-scoped (`require_tenant`) and always answer 200.
+
+- `GET /billing/precheck/usage` — additive fields: `plan_remaining` (int, what is left of the
+  monthly quota), `topup_unit_amount_cents` (int, 300), `topup_currency` ("brl"),
+  `topup_min_quantity` (1), `topup_max_quantity` (1000). `remaining = plan_remaining + topup_credits`.
+  `topup_expires_at` is always `null`: purchased credits never expire and are consumed only by usage
+  beyond the monthly quota, oldest first.
+- `POST /billing/precheck/topup` — same body/answers; the price is sent inline to Stripe
+  (`price_data`, `PRECHECK_TOPUP_UNIT_AMOUNT_CENTS`), so `503 price_not_configured` no longer exists.
+  Checkout returns to `/app/billing/?recarga=ok|cancelada`.
+- `GET /billing/secretaria/usage` -> `{secretaria_enabled, billed, period_start, period_end,
+  unit_amount_cents, currency, counted, waiting_delivery, not_billed, estimated_amount_cents}`.
+  `counted` = `booked_appointments` ledger events in the period, minus the skipped ones.
+- `GET /notices` -> `{notices: [{code, level: "urgent"|"info", params, title, body}]}`. Codes:
+  `precheck_credits_exhausted` (`params.quota`, `params.renews_at`), `operator_message` (carries its
+  own `title`/`body`). Clients MUST ignore codes they do not know.

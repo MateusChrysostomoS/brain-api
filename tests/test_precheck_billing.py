@@ -424,7 +424,11 @@ async def test_precheck_topup_checkout_happy_path(client, monkeypatch):
 
     data = captured["data"]
     assert data["mode"] == "payment"
-    assert data["line_items[0][price]"] == "price_precheck_topup"
+    # TASK-119: the unit price travels inline (R$ 3,00), no Stripe Price involved.
+    assert "line_items[0][price]" not in data
+    assert data["line_items[0][price_data][unit_amount]"] == "300"
+    assert data["line_items[0][price_data][currency]"] == "brl"
+    assert data["success_url"].endswith("/app/billing/?recarga=ok")
     assert data["line_items[0][quantity]"] == "12"
     assert data["metadata[kind]"] == "precheck_topup"
     assert data["metadata[tenant_id]"] == tenant_a_id
@@ -522,7 +526,8 @@ async def test_webhook_precheck_topup_grants_credit_and_replay_is_noop(db_sessio
     assert credit.amount_total_cents == 1200
     assert credit.currency == "brl"
     assert credit.stripe_checkout_session_id == "cs_topup_1"
-    assert credit.expires_at is not None
+    assert credit.expires_at is None  # TASK-119: a purchased credit never expires
+    assert credit.consumed == 0
 
     # Replay of the SAME event id -- processed_stripe_events dedup makes it a pure no-op
     # (apply_stripe_event returns False, nothing re-applied).

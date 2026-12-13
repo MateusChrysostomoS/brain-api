@@ -27,6 +27,10 @@ from brain_api.models import (
 )
 from brain_api.services import staff_accounts, staff_rate_limits
 from brain_api.services.auth import issue_refresh_token, rotate_refresh_token
+from brain_api.services.staff_account_email import (
+    confirm_email_change,
+    request_email_change,
+)
 from brain_api.services.staff_account_recovery import find_account, issue_code, verify_code
 from brain_api.services.staff_invitations import accept_invitation
 
@@ -647,3 +651,28 @@ async def test_postgres_unlinked_null_and_expired_refresh_do_not_kill_versioned_
         await session.commit()
         assert await rotate_refresh_token(session, rotated.new_refresh_token) is None
         assert await rotate_refresh_token(session, newer.new_refresh_token) is not None
+
+
+async def test_email_change_passes_identity_guard_trigger(pg):
+    """TASK-121: the account row moves first, then every membership — the order the 0032
+    trigger demands. A membership moved on its own is refused, which proves the trigger is
+    live and that the service's order is what satisfies it."""
+    aid, uaid, ubid = await seed_memberships(pg)
+    async with pg() as session:
+        account = await session.get(StaffAccount, aid)
+        address, code = await request_email_change(
+            session, account, "New.Person@Example.com", "Password123"
+        )
+        assert address == "new.person@example.com"
+        result = await confirm_email_change(session, aid, address, code)
+        assert result.old_email == "person@example.com"
+    async with pg() as session:
+        assert (await session.get(StaffAccount, aid)).email == "new.person@example.com"
+        emails = set(await session.scalars(select(User.email).where(User.id.in_([uaid, ubid]))))
+        assert emails == {"new.person@example.com"}
+    async with pg() as session:
+        with pytest.raises(IntegrityError):
+            await session.execute(
+                text("UPDATE users SET email = 'outra@example.com' WHERE id = :id"),
+                {"id": uaid},
+            )

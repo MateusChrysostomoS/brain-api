@@ -180,3 +180,39 @@ PreCheck recebe opcional `brain_user_id` clínico C no provision interno somente
 consumidor com migração 0017/guardas nativos deve preceder o emissor. Código antigo não é rollback
 seguro após criar esses dados; downgrades recusam população pessoal/mesh. Detalhes, provas e ordem
 futura em [checkpoint TASK-062](CHECKPOINT_criar_clinica_conta_existente.md).
+
+## Extensão TASK-121 — a própria pessoa troca o e-mail de acesso (2026-12-13, local)
+
+Só a dona da conta pessoal troca o próprio e-mail; ninguém troca o de outra pessoa (nem gestor,
+nem admin). Duas rotas, ambas com bearer **pessoal** (`account_token`, via `current_account`):
+token clínico recebe 401. Corpos `extra="forbid"` (campo a mais → 422), `Cache-Control: no-store`
+e o mesmo limite por IP das demais rotas de autenticação (`_check_auth_rate_limit`).
+
+| Método e caminho | Corpo | Resultado |
+|---|---|---|
+| `POST /auth/account/email/request-code` | `{new_email, current_password}` | 200 `MessageOut` "Enviamos um código para esse e-mail." — **igual** para endereço livre ou já usado por outra conta (não revela quem existe). Envia em segundo plano `staff_email_change_code` ao endereço novo (código de 6 dígitos, `PASSWORD_RESET_CODE_EXPIRE_MINUTES`). Um pedido novo substitui o anterior |
+| `PATCH /auth/account/email` | `{new_email, code}` (`code` = 6 dígitos) | 200 `AccountEmailOut {email}`. Troca o login da conta e de **todos** os vínculos (`staff_accounts.email` e cada `users.email`, mesma transação, conta primeiro — gatilho `guard_staff_identity_email`), anula códigos/tokens de recuperação de senha pendentes e envia em segundo plano `staff_email_changed_notice` ao endereço **antigo**, com o novo mascarado |
+
+Erros (`detail` é o código):
+
+- `email_unchanged` 422 — o endereço novo é o atual (sem diferenciar maiúsculas).
+- `invalid_password` **400** (não 401: o cliente não pode tratar como sessão vencida) — senha atual
+  errada; cada tentativa conta: 5 por conta a cada 15 min, depois `too_many_attempts` 429.
+- `too_many_attempts` 429 — também quando o teto de emissões por hora
+  (`PASSWORD_RESET_CODE_MAX_PER_HOUR`) é atingido.
+- `invalid_code` 400 — código errado, vencido, já usado, pedido para outro endereço, inexistente ou
+  com as tentativas esgotadas (`PASSWORD_RESET_CODE_MAX_ATTEMPTS`, gastas por UPDATE condicional).
+- `email_in_use` 409 — só no passo 2, com código certo: o endereço pertence a outra conta, a um
+  usuário legado ou a um admin. Nada muda.
+
+Efeito e o que **não** muda: o endereço antigo deixa de existir no sistema (não entra mais nem pede
+recuperação). As sessões abertas, `credential_version`, papéis, vínculos e preferências continuam —
+a pessoa segue logada. Repetir o PATCH depois do sucesso (mesmo endereço e código) responde 200 sem
+novo aviso. Tabela `staff_account_email_changes` (migração 0049): uma linha por conta, só o hash do
+código. Logs (`staff_account_email_change_requested`, `staff_account_email_changed`) não levam
+e-mail, senha nem código.
+
+Cópias antigas que ficam e **não** abrem login: `users.email`/`provision_requests.doctor_email` do
+PreCheck (o PreCheck recusa login/recuperação de quem veio do Brain; o SSO usa o número da pessoa),
+o e-mail do cliente no Stripe e `SignupIntent.email`. Fase 2 leva o bloco a secretárias e gestores
+que não atendem. Detalhes em [checkpoint Meu Perfil](CHECKPOINT_meu_perfil.md).

@@ -71,6 +71,26 @@ changed NOTHING server-side), no-auth `401`, admin-token `403`, and tenant isola
   per-field optionality. If a second editable field is added later, this may need to move
   to that optional-fields shape instead.
 
+## TASK-121 — a própria pessoa troca o e-mail de acesso (2026-12-13, LOCAL, sem deploy)
+
+`PATCH /doctor/me` continua sem e-mail (só `name`). O e-mail de login agora se troca pela **conta
+pessoal**: `POST /auth/account/email/request-code` (senha atual → código no endereço novo) e
+`PATCH /auth/account/email` (código → troca). Contrato, erros e limites em
+[STAFF_ACCOUNT_CONTRACT.md](STAFF_ACCOUNT_CONTRACT.md) §"Extensão TASK-121"; serviço
+`services/staff_account_email.py`; migração 0049 (`staff_account_email_changes`). No Portal, o
+bloco "E-mail de acesso" fica só no próprio cartão do Contexto ("Sobre você" e a própria linha
+da lista de profissionais).
+
+- **O endereço antigo deixa de existir:** a conta e todos os vínculos passam ao novo na mesma
+  transação; recuperação de senha pendente é anulada; a sessão aberta continua.
+- **Cópias antigas que ficam, sem abrir login:** `users.email` e `provision_requests.doctor_email`
+  do PreCheck (o login e a recuperação do próprio PreCheck recusam quem veio do Brain; o SSO usa o
+  número da pessoa), o e-mail do cliente no Stripe e `SignupIntent.email`. Nenhuma foi tocada.
+- **Fase 2:** secretárias e gestores que não atendem ganham um cartão em "Equipe e acessos" só com
+  esse bloco (decisão do dono, 2026-12-13).
+- **Ordem de deploy:** migração 0049 → brain-api → Portal (o Portal sem o servidor novo mostraria um
+  botão que falha).
+
 ## Pendências
 
 - **Second profile block ("Configuração da secretaria")** on the same frontend page is

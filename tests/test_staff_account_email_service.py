@@ -27,6 +27,7 @@ from brain_api.services.staff_account_email import (
     confirm_email_change,
     request_email_change,
 )
+from brain_api.services.staff_account_recovery import change_password
 
 PASSWORD = "Password123"
 
@@ -335,3 +336,44 @@ async def test_confirm_keeps_sessions_and_credential_version(db_session):
     assert account.credential_version == version
     live = await db_session.get(StaffAccountSession, row.id, populate_existing=True)
     assert live.revoked_at is None
+
+
+# Review R1 — the proof is re-checked under the account lock: a session that died between
+# the route's check and the lock (sign-out, a password reset) moves nothing.
+
+
+async def test_request_refuses_a_session_that_died_meanwhile(db_session):
+    account = await _person(db_session)
+    proof = await _proof(db_session, account)
+    proof[1].revoked_at = datetime.now(UTC)
+    await db_session.commit()
+    with pytest.raises(HTTPException) as exc:
+        await request_email_change(db_session, proof, "nova@example.test", PASSWORD)
+    assert exc.value.status_code == 401
+    assert await db_session.get(StaffAccountEmailChange, account.id) is None
+
+
+async def test_confirm_refuses_a_session_that_died_meanwhile(db_session):
+    account = await _person(db_session)
+    proof = await _proof(db_session, account)
+    _, code = await request_email_change(db_session, proof, "nova@example.test", PASSWORD)
+    proof[1].revoked_at = datetime.now(UTC)
+    await db_session.commit()
+    with pytest.raises(HTTPException) as exc:
+        await confirm_email_change(db_session, proof, "nova@example.test", code)
+    assert exc.value.status_code == 401
+    await db_session.refresh(account)
+    assert account.email == "pessoa@example.test"
+
+
+async def test_confirm_refuses_a_proof_older_than_a_password_reset(db_session):
+    account = await _person(db_session)
+    proof = await _proof(db_session, account)
+    _, code = await request_email_change(db_session, proof, "nova@example.test", PASSWORD)
+    await change_password(db_session, account, "OutraSenha123")
+    await db_session.commit()
+    with pytest.raises(HTTPException) as exc:
+        await confirm_email_change(db_session, proof, "nova@example.test", code)
+    assert exc.value.status_code == 401
+    await db_session.refresh(account)
+    assert account.email == "pessoa@example.test"

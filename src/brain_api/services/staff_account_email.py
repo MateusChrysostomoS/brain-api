@@ -84,13 +84,17 @@ async def request_email_change(
     await session.commit()
     if not allowed:
         raise HTTPException(429, TOO_MANY_ATTEMPTS)
+    # Under the account lock, from here to the commit: the session must still be alive (a
+    # sign-out or a password reset may have landed since the route's check), the password
+    # is checked against the live hash, and a concurrent request or confirmation waits.
+    account, _ = await _lock(session, proof)
     if not verify_password(current_password, account.password_hash):
-        raise HTTPException(400, INVALID_PASSWORD)
+        raise await _refuse(session, 400, INVALID_PASSWORD)
     now, settings = datetime.now(UTC), get_settings()
     row = await session.get(StaffAccountEmailChange, account.id, populate_existing=True)
     if row and aware(row.window_started_at) > now - timedelta(hours=1):
         if row.issued_in_window >= settings.PASSWORD_RESET_CODE_MAX_PER_HOUR:
-            raise HTTPException(429, TOO_MANY_ATTEMPTS)
+            raise await _refuse(session, 429, TOO_MANY_ATTEMPTS)
         window, count = row.window_started_at, row.issued_in_window + 1
     else:
         window, count = now, 1
@@ -113,6 +117,15 @@ async def request_email_change(
     return address, code
 
 
+async def _lock(session: AsyncSession, proof: Proof) -> Proof:
+    """Lock the account row and re-check the personal session under that lock (review R1):
+    a session revoked, expired or outlived by a password reset since the route's check is
+    a 401, exactly as the route itself would have answered."""
+    from brain_api.services.account_clinics import lock_proof
+
+    return await lock_proof(session, proof)
+
+
 async def _refuse(session: AsyncSession, status: int, detail: str) -> HTTPException:
     # Commit what was spent (an attempt) and release the account lock before answering.
     await session.commit()
@@ -122,17 +135,9 @@ async def _refuse(session: AsyncSession, status: int, detail: str) -> HTTPExcept
 async def confirm_email_change(
     session: AsyncSession, proof: Proof, new_email: str, code: str
 ) -> EmailChangeResult:
-    account_id = proof[0].id
     address = normalized_email(new_email)
     now, settings = datetime.now(UTC), get_settings()
-    account = await session.scalar(
-        select(StaffAccount)
-        .where(StaffAccount.id == account_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if account is None or account.disabled_at:
-        raise await _refuse(session, 400, INVALID_CODE)
+    account, _ = await _lock(session, proof)
     row = await session.get(StaffAccountEmailChange, account.id, populate_existing=True)
     if account.email == address:
         # The same code again after the change went through: the answer was lost.

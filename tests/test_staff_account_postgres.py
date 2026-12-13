@@ -660,11 +660,12 @@ async def test_email_change_passes_identity_guard_trigger(pg):
     aid, uaid, ubid = await seed_memberships(pg)
     async with pg() as session:
         account = await session.get(StaffAccount, aid)
+        proof = (account, (await staff_accounts.open_account_session(session, account))[0])
         address, code = await request_email_change(
-            session, account, "New.Person@Example.com", "Password123"
+            session, proof, "New.Person@Example.com", "Password123"
         )
         assert address == "new.person@example.com"
-        result = await confirm_email_change(session, aid, address, code)
+        result = await confirm_email_change(session, proof, address, code)
         assert result.old_email == "person@example.com"
     async with pg() as session:
         assert (await session.get(StaffAccount, aid)).email == "new.person@example.com"

@@ -21,7 +21,6 @@ import hmac
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
 
 from fastapi import HTTPException
 from sqlalchemy import delete, select, update
@@ -29,7 +28,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from brain_api.config import get_settings
 from brain_api.core.security import verify_password
-from brain_api.models import StaffAccount, StaffAccountEmailChange, StaffAccountResetCode, User
+from brain_api.models import (
+    StaffAccount,
+    StaffAccountEmailChange,
+    StaffAccountResetCode,
+    StaffAccountSession,
+    User,
+)
 from brain_api.models.staff_password_reset_code import StaffPasswordResetCode
 from brain_api.services.staff_accounts import aware, email_registered, normalized_email
 from brain_api.services.staff_rate_limits import consume
@@ -59,10 +64,14 @@ def _hash(code: str) -> str:
     return _hash_reset_code(code)
 
 
+Proof = tuple[StaffAccount, StaffAccountSession]
+
+
 async def request_email_change(
-    session: AsyncSession, account: StaffAccount, new_email: str, current_password: str
+    session: AsyncSession, proof: Proof, new_email: str, current_password: str
 ) -> tuple[str, str]:
     """Mint the code for `new_email`; return `(normalized address, code)` for the mailer."""
+    account = proof[0]
     address = normalized_email(new_email)
     if address == account.email:
         raise HTTPException(422, EMAIL_UNCHANGED)
@@ -111,8 +120,9 @@ async def _refuse(session: AsyncSession, status: int, detail: str) -> HTTPExcept
 
 
 async def confirm_email_change(
-    session: AsyncSession, account_id: UUID, new_email: str, code: str
+    session: AsyncSession, proof: Proof, new_email: str, code: str
 ) -> EmailChangeResult:
+    account_id = proof[0].id
     address = normalized_email(new_email)
     now, settings = datetime.now(UTC), get_settings()
     account = await session.scalar(

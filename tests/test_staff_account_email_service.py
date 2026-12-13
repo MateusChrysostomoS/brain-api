@@ -62,6 +62,12 @@ async def _person(db, *, clinics: int = 1) -> StaffAccount:
     return account
 
 
+async def _proof(db, account: StaffAccount) -> tuple[StaffAccount, StaffAccountSession]:
+    """A live personal session for `account` — what `current_account` hands the routes."""
+    row, _ = await staff_accounts.open_account_session(db, account)
+    return account, row
+
+
 async def _other_owner(db, kind: str, email: str = "outra@example.test") -> None:
     """Someone else holding `email`: a personal account, a legacy row, or an admin."""
     tenant = None
@@ -92,7 +98,9 @@ def _status(exc: pytest.ExceptionInfo) -> tuple[int, str]:
 
 async def test_request_returns_code_bound_to_normalized_address(db_session):
     account = await _person(db_session)
-    address, code = await request_email_change(db_session, account, " Nova@Example.TEST ", PASSWORD)
+    address, code = await request_email_change(
+        db_session, await _proof(db_session, account), " Nova@Example.TEST ", PASSWORD
+    )
     assert address == "nova@example.test"
     assert len(code) == 6 and code.isdigit()
     row = await db_session.get(StaffAccountEmailChange, account.id, populate_existing=True)
@@ -106,17 +114,23 @@ async def test_request_wrong_password_is_400_and_charged(db_session):
     account = await _person(db_session)
     for _ in range(5):
         with pytest.raises(HTTPException) as exc:
-            await request_email_change(db_session, account, "nova@example.test", "errada")
+            await request_email_change(
+                db_session, await _proof(db_session, account), "nova@example.test", "errada"
+            )
         assert _status(exc) == (400, "invalid_password")
     with pytest.raises(HTTPException) as exc:
-        await request_email_change(db_session, account, "nova@example.test", PASSWORD)
+        await request_email_change(
+            db_session, await _proof(db_session, account), "nova@example.test", PASSWORD
+        )
     assert _status(exc) == (429, "too_many_attempts")
 
 
 async def test_request_same_address_ignoring_case_is_unchanged(db_session):
     account = await _person(db_session)
     with pytest.raises(HTTPException) as exc:
-        await request_email_change(db_session, account, " PESSOA@example.test ", PASSWORD)
+        await request_email_change(
+            db_session, await _proof(db_session, account), " PESSOA@example.test ", PASSWORD
+        )
     assert _status(exc) == (422, "email_unchanged")
     assert await db_session.get(StaffAccountEmailChange, account.id) is None
 
@@ -124,7 +138,9 @@ async def test_request_same_address_ignoring_case_is_unchanged(db_session):
 async def test_request_address_in_use_still_issues_code(db_session):
     account = await _person(db_session)
     await _other_owner(db_session, "account")
-    address, code = await request_email_change(db_session, account, "outra@example.test", PASSWORD)
+    address, code = await request_email_change(
+        db_session, await _proof(db_session, account), "outra@example.test", PASSWORD
+    )
     assert address == "outra@example.test"
     assert len(code) == 6
     assert await db_session.get(StaffAccountEmailChange, account.id) is not None
@@ -133,9 +149,13 @@ async def test_request_address_in_use_still_issues_code(db_session):
 async def test_request_issue_ceiling_is_429(db_session):
     account = await _person(db_session)
     for i in range(5):
-        await request_email_change(db_session, account, f"n{i}@example.test", PASSWORD)
+        await request_email_change(
+            db_session, await _proof(db_session, account), f"n{i}@example.test", PASSWORD
+        )
     with pytest.raises(HTTPException) as exc:
-        await request_email_change(db_session, account, "n9@example.test", PASSWORD)
+        await request_email_change(
+            db_session, await _proof(db_session, account), "n9@example.test", PASSWORD
+        )
     assert _status(exc) == (429, "too_many_attempts")
 
 
@@ -144,8 +164,12 @@ async def test_request_issue_ceiling_is_429(db_session):
 
 async def test_confirm_moves_account_and_every_membership(db_session):
     account = await _person(db_session, clinics=2)
-    _, code = await request_email_change(db_session, account, "nova@example.test", PASSWORD)
-    result = await confirm_email_change(db_session, account.id, "nova@example.test", code)
+    _, code = await request_email_change(
+        db_session, await _proof(db_session, account), "nova@example.test", PASSWORD
+    )
+    result = await confirm_email_change(
+        db_session, await _proof(db_session, account), "nova@example.test", code
+    )
     assert result == EmailChangeResult(
         old_email="pessoa@example.test", new_email="nova@example.test", name="Pessoa"
     )
@@ -168,18 +192,26 @@ async def test_confirm_moves_account_and_every_membership(db_session):
 
 async def test_confirm_wrong_code_spends_attempt(db_session):
     account = await _person(db_session)
-    _, code = await request_email_change(db_session, account, "nova@example.test", PASSWORD)
+    _, code = await request_email_change(
+        db_session, await _proof(db_session, account), "nova@example.test", PASSWORD
+    )
     wrong = "000000" if code != "000000" else "111111"
     with pytest.raises(HTTPException) as exc:
-        await confirm_email_change(db_session, account.id, "nova@example.test", wrong)
+        await confirm_email_change(
+            db_session, await _proof(db_session, account), "nova@example.test", wrong
+        )
     assert _status(exc) == (400, "invalid_code")
     row = await db_session.get(StaffAccountEmailChange, account.id, populate_existing=True)
     assert row.attempts == 1
     for _ in range(4):
         with pytest.raises(HTTPException):
-            await confirm_email_change(db_session, account.id, "nova@example.test", wrong)
+            await confirm_email_change(
+                db_session, await _proof(db_session, account), "nova@example.test", wrong
+            )
     with pytest.raises(HTTPException) as exc:
-        await confirm_email_change(db_session, account.id, "nova@example.test", code)
+        await confirm_email_change(
+            db_session, await _proof(db_session, account), "nova@example.test", code
+        )
     assert _status(exc) == (400, "invalid_code")
     await db_session.refresh(account)
     assert account.email == "pessoa@example.test"
@@ -187,12 +219,16 @@ async def test_confirm_wrong_code_spends_attempt(db_session):
 
 async def test_confirm_expired_code_is_invalid(db_session):
     account = await _person(db_session)
-    _, code = await request_email_change(db_session, account, "nova@example.test", PASSWORD)
+    _, code = await request_email_change(
+        db_session, await _proof(db_session, account), "nova@example.test", PASSWORD
+    )
     row = await db_session.get(StaffAccountEmailChange, account.id, populate_existing=True)
     row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
     await db_session.commit()
     with pytest.raises(HTTPException) as exc:
-        await confirm_email_change(db_session, account.id, "nova@example.test", code)
+        await confirm_email_change(
+            db_session, await _proof(db_session, account), "nova@example.test", code
+        )
     assert _status(exc) == (400, "invalid_code")
     await db_session.refresh(account)
     assert account.email == "pessoa@example.test"
@@ -200,20 +236,32 @@ async def test_confirm_expired_code_is_invalid(db_session):
 
 async def test_confirm_address_must_match_request(db_session):
     account = await _person(db_session)
-    _, code = await request_email_change(db_session, account, "a@example.test", PASSWORD)
+    _, code = await request_email_change(
+        db_session, await _proof(db_session, account), "a@example.test", PASSWORD
+    )
     with pytest.raises(HTTPException) as exc:
-        await confirm_email_change(db_session, account.id, "b@example.test", code)
+        await confirm_email_change(
+            db_session, await _proof(db_session, account), "b@example.test", code
+        )
     assert _status(exc) == (400, "invalid_code")
 
 
 async def test_second_request_replaces_first(db_session):
     account = await _person(db_session)
-    _, code_a = await request_email_change(db_session, account, "a@example.test", PASSWORD)
-    _, code_b = await request_email_change(db_session, account, "b@example.test", PASSWORD)
+    _, code_a = await request_email_change(
+        db_session, await _proof(db_session, account), "a@example.test", PASSWORD
+    )
+    _, code_b = await request_email_change(
+        db_session, await _proof(db_session, account), "b@example.test", PASSWORD
+    )
     with pytest.raises(HTTPException) as exc:
-        await confirm_email_change(db_session, account.id, "a@example.test", code_a)
+        await confirm_email_change(
+            db_session, await _proof(db_session, account), "a@example.test", code_a
+        )
     assert _status(exc) == (400, "invalid_code")
-    result = await confirm_email_change(db_session, account.id, "b@example.test", code_b)
+    result = await confirm_email_change(
+        db_session, await _proof(db_session, account), "b@example.test", code_b
+    )
     assert result.new_email == "b@example.test"
 
 
@@ -221,9 +269,13 @@ async def test_second_request_replaces_first(db_session):
 async def test_confirm_in_use_is_409_and_changes_nothing(db_session, owner):
     account = await _person(db_session)
     await _other_owner(db_session, owner)
-    _, code = await request_email_change(db_session, account, "outra@example.test", PASSWORD)
+    _, code = await request_email_change(
+        db_session, await _proof(db_session, account), "outra@example.test", PASSWORD
+    )
     with pytest.raises(HTTPException) as exc:
-        await confirm_email_change(db_session, account.id, "outra@example.test", code)
+        await confirm_email_change(
+            db_session, await _proof(db_session, account), "outra@example.test", code
+        )
     assert _status(exc) == (409, "email_in_use")
     await db_session.refresh(account)
     assert account.email == "pessoa@example.test"
@@ -235,9 +287,15 @@ async def test_confirm_in_use_is_409_and_changes_nothing(db_session, owner):
 
 async def test_confirm_retry_after_success_is_success(db_session):
     account = await _person(db_session)
-    _, code = await request_email_change(db_session, account, "nova@example.test", PASSWORD)
-    await confirm_email_change(db_session, account.id, "nova@example.test", code)
-    again = await confirm_email_change(db_session, account.id, "nova@example.test", code)
+    _, code = await request_email_change(
+        db_session, await _proof(db_session, account), "nova@example.test", PASSWORD
+    )
+    await confirm_email_change(
+        db_session, await _proof(db_session, account), "nova@example.test", code
+    )
+    again = await confirm_email_change(
+        db_session, await _proof(db_session, account), "nova@example.test", code
+    )
     assert again == EmailChangeResult(old_email=None, new_email="nova@example.test", name="Pessoa")
 
 
@@ -246,8 +304,12 @@ async def test_confirm_kills_pending_password_recovery(db_session):
     issued = await issue_password_reset_code(db_session, "pessoa@example.test")
     assert issued is not None
     recovery_code = issued[1]
-    _, code = await request_email_change(db_session, account, "nova@example.test", PASSWORD)
-    await confirm_email_change(db_session, account.id, "nova@example.test", code)
+    _, code = await request_email_change(
+        db_session, await _proof(db_session, account), "nova@example.test", PASSWORD
+    )
+    await confirm_email_change(
+        db_session, await _proof(db_session, account), "nova@example.test", code
+    )
     assert (
         await verify_password_reset_code(db_session, "pessoa@example.test", recovery_code) is None
     )
@@ -263,8 +325,12 @@ async def test_confirm_keeps_sessions_and_credential_version(db_session):
     row, _ = await staff_accounts.open_account_session(db_session, account)
     await db_session.commit()
     version = account.credential_version
-    _, code = await request_email_change(db_session, account, "nova@example.test", PASSWORD)
-    await confirm_email_change(db_session, account.id, "nova@example.test", code)
+    _, code = await request_email_change(
+        db_session, await _proof(db_session, account), "nova@example.test", PASSWORD
+    )
+    await confirm_email_change(
+        db_session, await _proof(db_session, account), "nova@example.test", code
+    )
     await db_session.refresh(account)
     assert account.credential_version == version
     live = await db_session.get(StaffAccountSession, row.id, populate_existing=True)

@@ -214,7 +214,7 @@ async def request_email_code(
     await _check_auth_rate_limit(request)
     account = proof[0]
     address, code = await email_change.request_email_change(
-        session, account, payload.new_email, payload.current_password
+        session, proof, payload.new_email, payload.current_password
     )
     # AFTER the response (TASK-056): the SMTP round-trip must not time the answer.
     background.add_task(
@@ -247,7 +247,7 @@ async def change_email(
     response.headers["Cache-Control"] = "no-store"
     await _check_auth_rate_limit(request)
     result = await email_change.confirm_email_change(
-        session, proof[0].id, payload.new_email, payload.code
+        session, proof, payload.new_email, payload.code
     )
     if result.old_email is not None:
         background.add_task(

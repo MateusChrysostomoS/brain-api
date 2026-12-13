@@ -5,8 +5,10 @@ dizendo que há desconto e de quanto.
 
 ## Estado
 
-LOCAL, branch `task/TASK-120-admin-pagantes` (brain-api e brain-frontend), base `origin/main`. Sem push, sem deploy,
-sem migração.
+Mesclado no `main` do brain-api e do brain-frontend em 2026-12-13, a pedido do dono, sem conflito com os commits
+que o `main` recebeu depois da base (brain-api `4911243`; brain-frontend `e736579` e `66b0598`, este último também
+mexe em `admin/tenants/page.tsx`, juntado sem conflito). Sem migração, sem variável nova. Publicação no EasyPanel
+pela ordem abaixo.
 
 ## Contrato (`GET /admin/tenants`, cada item — aditivo)
 

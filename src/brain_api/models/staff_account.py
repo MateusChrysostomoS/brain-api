@@ -66,6 +66,27 @@ class StaffAccountResetCode(Base):
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class StaffAccountEmailChange(Base):
+    """The one pending change of a person's OWN login e-mail (TASK-121).
+
+    Same code mechanics as `StaffAccountResetCode`, but bound to the address it was mailed
+    to: a code only ever moves the account to `new_email`. A new request replaces the row.
+    """
+
+    __tablename__ = "staff_account_email_changes"
+
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("staff_accounts.id", ondelete="CASCADE"), primary_key=True
+    )
+    new_email: Mapped[str] = mapped_column(String(320))
+    code_hash: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    window_started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    issued_in_window: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class StaffRateBucket(Base):
     """Shared, expiring counters for staff login attempts and invitation delivery."""
 

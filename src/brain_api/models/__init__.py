@@ -32,6 +32,7 @@ from brain_api.models.signup_security import (
 )
 from brain_api.models.staff_account import (
     StaffAccount,
+    StaffAccountEmailChange,
     StaffAccountResetCode,
     StaffAccountSession,
     StaffMembershipInvite,
@@ -68,6 +69,7 @@ __all__ = [
     "StaffPasswordResetCode",
     "StaffPatientRegistration",
     "StaffAccount",
+    "StaffAccountEmailChange",
     "StaffAccountResetCode",
     "StaffAccountSession",
     "StaffMembershipInvite",

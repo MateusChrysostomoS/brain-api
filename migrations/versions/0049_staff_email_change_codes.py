@@ -1,8 +1,9 @@
 """Pending change of a person's own login e-mail (TASK-121).
 
 One row per personal account: the 6-digit code (keyed hash) mailed to the NEW address,
-bound to that address, with the same expiry/attempt/hourly-issue bookkeeping as
-`staff_account_reset_codes`. A new request replaces the row.
+bound to that address and to the account's `credential_version` at the time the password
+was proven (a password reset voids it), with the same expiry/attempt/hourly-issue
+bookkeeping as `staff_account_reset_codes`. A new request replaces the row.
 
 Deploy order: this migration FIRST (new table, nothing reads it yet), then the brain-api
 code that serves `/auth/account/email/*`.
@@ -38,6 +39,7 @@ def upgrade() -> None:
         sa.Column("window_started_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("issued_in_window", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("consumed_at", sa.DateTime(timezone=True)),
+        sa.Column("credential_version", sa.Integer(), nullable=False),
     )
 
 

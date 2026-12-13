@@ -107,6 +107,7 @@ async def request_email_change(
         window_started_at=window,
         issued_in_window=count,
         consumed_at=None,
+        credential_version=account.credential_version,
     )
     if row is None:
         session.add(StaffAccountEmailChange(account_id=account.id, **values))
@@ -155,6 +156,8 @@ async def confirm_email_change(
         or row.consumed_at is not None
         or row.new_email != address
         or aware(row.expires_at) <= now
+        # Minted under a password the account no longer has (review R1).
+        or row.credential_version != account.credential_version
     ):
         raise await _refuse(session, 400, INVALID_CODE)
     expected = row.code_hash

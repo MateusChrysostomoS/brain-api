@@ -377,3 +377,20 @@ async def test_confirm_refuses_a_proof_older_than_a_password_reset(db_session):
     assert exc.value.status_code == 401
     await db_session.refresh(account)
     assert account.email == "pessoa@example.test"
+
+
+async def test_code_minted_before_a_password_reset_is_dead_in_a_new_session(db_session):
+    """The code carries the credential its password proof was made under: after a reset,
+    whoever kept it cannot spend it through the next sign-in (a shared computer)."""
+    account = await _person(db_session)
+    _, code = await request_email_change(
+        db_session, await _proof(db_session, account), "nova@example.test", PASSWORD
+    )
+    await change_password(db_session, account, "OutraSenha123")
+    await db_session.commit()
+    fresh = await _proof(db_session, account)
+    with pytest.raises(HTTPException) as exc:
+        await confirm_email_change(db_session, fresh, "nova@example.test", code)
+    assert _status(exc) == (400, "invalid_code")
+    await db_session.refresh(account)
+    assert account.email == "pessoa@example.test"

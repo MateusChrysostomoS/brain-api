@@ -71,6 +71,8 @@ class StaffAccountEmailChange(Base):
 
     Same code mechanics as `StaffAccountResetCode`, but bound to the address it was mailed
     to: a code only ever moves the account to `new_email`. A new request replaces the row.
+    Also bound to the `credential_version` its password proof was made under: a password
+    reset leaves the code unusable.
     """
 
     __tablename__ = "staff_account_email_changes"
@@ -85,6 +87,7 @@ class StaffAccountEmailChange(Base):
     window_started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     issued_in_window: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    credential_version: Mapped[int] = mapped_column(Integer)
 
 
 class StaffRateBucket(Base):

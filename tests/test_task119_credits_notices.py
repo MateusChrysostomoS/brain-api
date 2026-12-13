@@ -385,3 +385,82 @@ async def test_credit_rows_table_has_the_new_columns(db_session):
     row = (await db_session.scalars(select(PrecheckTopupCredit))).one()
     assert row.consumed == 0
     assert row.expires_at is None
+
+
+# --- buying with a customer id Stripe no longer knows ----------------------------------------
+
+
+async def test_topup_goes_through_when_stripe_no_longer_knows_the_customer(db_session, monkeypatch):
+    """Production, 2026-12-13: a clinic whose stored customer id belongs to another Stripe
+    account got 502 on every purchase. The purchase is retried without the customer."""
+    import httpx
+
+    from brain_api.services import billing
+
+    ent = await _clinic(db_session, stripe_customer_id="cus_gone")
+    real = get_settings().model_copy(update={"STRIPE_SECRET_KEY": "sk_test_x"})
+    monkeypatch.setattr(billing, "get_settings", lambda: real)
+    bodies: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = request.content.decode()
+        bodies.append(body)
+        if "customer=cus_gone" in body:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "code": "resource_missing",
+                        "type": "invalid_request_error",
+                        "param": "customer",
+                        "message": "No such customer: 'cus_gone'",
+                    }
+                },
+            )
+        return httpx.Response(200, json={"url": "https://checkout.stripe.test/ok"})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        billing.httpx,
+        "AsyncClient",
+        lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),
+    )
+
+    url = await billing.create_precheck_topup_checkout_session(db_session, ent.tenant_id, 2)
+
+    assert url == "https://checkout.stripe.test/ok"
+    assert len(bodies) == 2
+    assert "customer=" not in bodies[1].replace("customer_", "")
+    assert f"metadata%5Btenant_id%5D={ent.tenant_id}" in bodies[1]
+    await db_session.refresh(ent)
+    assert ent.stripe_customer_id == "cus_gone"  # left for the subscription flows
+
+
+async def test_topup_other_stripe_refusals_stay_a_502(db_session, monkeypatch):
+    import httpx
+    import pytest
+    from fastapi import HTTPException
+
+    from brain_api.services import billing
+
+    ent = await _clinic(db_session, stripe_customer_id="cus_ok")
+    real = get_settings().model_copy(update={"STRIPE_SECRET_KEY": "sk_test_x"})
+    monkeypatch.setattr(billing, "get_settings", lambda: real)
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.content.decode())
+        error = {"code": "parameter_unknown", "message": "Received unknown parameter"}
+        return httpx.Response(400, json={"error": error})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        billing.httpx,
+        "AsyncClient",
+        lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),
+    )
+
+    with pytest.raises(HTTPException) as caught:
+        await billing.create_precheck_topup_checkout_session(db_session, ent.tenant_id, 1)
+    assert caught.value.status_code == 502
+    assert len(calls) == 1

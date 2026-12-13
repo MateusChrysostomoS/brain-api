@@ -1713,12 +1713,30 @@ async def create_precheck_topup_checkout_session(
         .where(PrecheckTopupCredit.tenant_id == tenant_id)
     )
     hour = int(datetime.now(UTC).timestamp()) // 3600
-    data_hash = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
-    payload = await _stripe_post(
-        "/v1/checkout/sessions",
-        data,
-        idempotency_key=f"precheck-topup-{tenant_id}-{purchases}-{hour}-{data_hash}",
-    )
+
+    def _key(form: dict[str, str]) -> str:
+        form_hash = hashlib.sha256(json.dumps(form, sort_keys=True).encode()).hexdigest()
+        return f"precheck-topup-{tenant_id}-{purchases}-{hour}-{form_hash}"
+
+    try:
+        payload = await _stripe_post_or_raise(
+            "/v1/checkout/sessions", data, idempotency_key=_key(data)
+        )
+    except StripeApiError as exc:
+        # A customer id Stripe no longer knows (a clinic linked to another Stripe account or
+        # to test mode long ago): the purchase does not need it — the webhook finds the
+        # clinic by `metadata.tenant_id` — so it goes through without one. The stored id is
+        # left alone (the subscription flows own it). Any other refusal stays a 502.
+        stale_customer = (
+            "customer" in data
+            and exc.code == "resource_missing"
+            and "no such customer" in (exc.message or "").lower()
+        )
+        if not stale_customer:
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "stripe_error") from exc
+        logger.warning("precheck_topup_stale_customer_dropped", tenant_id=str(tenant_id))
+        data.pop("customer")
+        payload = await _stripe_post("/v1/checkout/sessions", data, idempotency_key=_key(data))
     logger.info("precheck_topup_checkout_created", tenant_id=str(tenant_id), quantity=quantity)
     return payload["url"]
 

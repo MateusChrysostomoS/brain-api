@@ -32,6 +32,9 @@ CALLER_VARIABLES = {
     "patient_access_otp": {"code": "654321", "ttl_minutes": 10},
     # TASK-113 — api/portal/patient_access.py: the patient moves the account to a new address.
     "patient_email_change_code": {"code": "654321", "ttl_minutes": 10},
+    # TASK-121 — api/staff_account.py: a staff member moves their OWN login to a new address.
+    "staff_email_change_code": {"name": "Ana", "code": "654321", "ttl_minutes": 10},
+    "staff_email_changed_notice": {"name": "Ana", "masked_new_email": "n***@a.com"},
     "signup_email_code": {"code": "87654321", "ttl_minutes": 10},
     # TASK-112 — services/portal/staff_patients.py: the clinic registers a patient.
     "staff_patient_registration": {

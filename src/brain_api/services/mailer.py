@@ -121,6 +121,35 @@ TEMPLATES: dict[str, EmailTemplate] = {
             "— Equipe Brain"
         ),
     ),
+    # A staff member moves their OWN login to a new address (TASK-121,
+    # api/staff_account.py::request_email_code). Sent to the new address only.
+    "staff_email_change_code": EmailTemplate(
+        subject="Confirme seu novo e-mail de acesso — Brain",
+        body=(
+            "Olá, {name}!\n\n"
+            "Recebemos um pedido para usar este e-mail como o seu acesso ao Portal Brain.\n\n"
+            "Seu código de confirmação é:\n\n"
+            "{code}\n\n"
+            "Ele expira em {ttl_minutes} minutos e só pode ser usado uma vez. "
+            "Não compartilhe este código com ninguém.\n\n"
+            "Se você não pediu essa troca, ignore este e-mail — nada muda sem o código.\n\n"
+            "— Equipe Brain"
+        ),
+    ),
+    # Sent to the OLD address once the change went through (TASK-121,
+    # api/staff_account.py::change_email). The new address appears masked only.
+    "staff_email_changed_notice": EmailTemplate(
+        subject="Seu e-mail de acesso foi trocado — Brain",
+        body=(
+            "Olá, {name}!\n\n"
+            "O e-mail de acesso da sua conta no Portal Brain foi trocado para "
+            "{masked_new_email}. A partir de agora, este endereço não entra mais no Portal.\n\n"
+            "Se foi você, não precisa fazer nada.\n\n"
+            "Se não foi você, fale com o gestor da sua clínica ou com o suporte da Brain "
+            "o quanto antes.\n\n"
+            "— Equipe Brain"
+        ),
+    ),
     # The clinic is registering this patient — services/portal/staff_patients.py (TASK-112).
     # Unlike the login code, the patient is EXPECTED to tell this one to the clinic, so the
     # message says who asked and that silence is the right answer to an unknown request.

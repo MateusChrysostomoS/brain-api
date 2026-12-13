@@ -2,7 +2,15 @@
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    Header,
+    HTTPException,
+    Request,
+    Response,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from brain_api.config import get_settings
@@ -15,20 +23,31 @@ from brain_api.core.cookies import (
     set_staff_account_cookie,
 )
 from brain_api.core.database import get_session
+from brain_api.core.email_mask import mask_email
+from brain_api.core.logging import get_logger
 from brain_api.models import StaffAccountSession
-from brain_api.schemas.auth import LoginRequest, SetPasswordIn, TokenResponse
+from brain_api.schemas.auth import LoginRequest, MessageOut, SetPasswordIn, TokenResponse
 from brain_api.schemas.signup import AccountClinicCreate, AccountClinicOut, CheckoutSessionOut
 from brain_api.schemas.staff_account import (
     AcceptInviteIn,
+    AccountEmailOut,
     AccountResponse,
+    EmailChangeConfirmIn,
+    EmailChangeRequestIn,
     MembershipOut,
     PreferenceIn,
     SelectMembershipIn,
 )
-from brain_api.services import staff_accounts as service
+from brain_api.services import (
+    mailer,
+    staff_account_email as email_change,
+    staff_accounts as service,
+)
 
 router = APIRouter(prefix="/auth/account", tags=["auth"])
 COOKIE = STAFF_ACCOUNT_COOKIE_NAME
+logger = get_logger(__name__)
+EMAIL_CODE_SENT = "Enviamos um código para esse e-mail."
 
 
 def clinic_body(registration, row):
@@ -176,6 +195,69 @@ async def login(
     set_cookie(response, raw)
     response.headers["Cache-Control"] = "no-store"
     return await response_body(session, account, row)
+
+
+@router.post("/email/request-code", response_model=MessageOut)
+async def request_email_code(
+    payload: EmailChangeRequestIn,
+    request: Request,
+    response: Response,
+    background: BackgroundTasks,
+    proof=Depends(current_account),
+    session: AsyncSession = Depends(get_session),
+):
+    """Step 1 of changing your OWN login e-mail (TASK-121). Same answer whether or not the
+    address is taken: only the code's holder learns that, at step 2."""
+    from brain_api.api.auth import _check_auth_rate_limit
+
+    response.headers["Cache-Control"] = "no-store"
+    await _check_auth_rate_limit(request)
+    account = proof[0]
+    address, code = await email_change.request_email_change(
+        session, account, payload.new_email, payload.current_password
+    )
+    # AFTER the response (TASK-056): the SMTP round-trip must not time the answer.
+    background.add_task(
+        mailer.send_email,
+        address,
+        "staff_email_change_code",
+        {
+            "name": account.name,
+            "code": code,
+            "ttl_minutes": get_settings().PASSWORD_RESET_CODE_EXPIRE_MINUTES,
+        },
+    )
+    logger.info("staff_account_email_change_requested")
+    return MessageOut(detail=EMAIL_CODE_SENT)
+
+
+@router.patch("/email", response_model=AccountEmailOut)
+async def change_email(
+    payload: EmailChangeConfirmIn,
+    request: Request,
+    response: Response,
+    background: BackgroundTasks,
+    proof=Depends(current_account),
+    session: AsyncSession = Depends(get_session),
+):
+    """Step 2: the code moves the login and every clinic membership to the new address.
+    The session stays open; the old address is told, without the new one in full."""
+    from brain_api.api.auth import _check_auth_rate_limit
+
+    response.headers["Cache-Control"] = "no-store"
+    await _check_auth_rate_limit(request)
+    result = await email_change.confirm_email_change(
+        session, proof[0].id, payload.new_email, payload.code
+    )
+    if result.old_email is not None:
+        background.add_task(
+            mailer.send_email,
+            result.old_email,
+            "staff_email_changed_notice",
+            {"name": result.name, "masked_new_email": mask_email(result.new_email)},
+        )
+        logger.info("staff_account_email_changed")
+    return AccountEmailOut(email=result.new_email)
 
 
 @router.get("/memberships", response_model=list[MembershipOut])

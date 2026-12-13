@@ -53,6 +53,23 @@ class AdminTenantOut(BaseModel):
     users_count: int
     # TASK-118: id is in APPOINTMENT_BILLING_EXCLUDED_TENANT_IDS (never pays).
     billing_excluded: bool = False
+    # TASK-120: pays for real — a Stripe subscription linked, status active/trialing, and
+    # not in the never-pays list. Courtesy / admin-enabled clinics (no subscription) are false.
+    paying: bool = False
+    # TASK-120: coupons on that subscription, read live from Stripe (cached). Empty when
+    # there is none, when the clinic is not paying, or when Stripe could not be read.
+    discounts: list["AdminDiscountOut"] = Field(default_factory=list)
+
+
+class AdminDiscountOut(BaseModel):
+    """One coupon on a paying clinic's subscription. Exactly one of `amount_off` (smallest
+    currency unit: 4999 = R$ 49,99) and `percent_off` is set. `duration` is Stripe's
+    `once | repeating | forever`."""
+
+    amount_off: int | None = None
+    percent_off: float | None = None
+    currency: str | None = None
+    duration: str | None = None
 
 
 class EntitlementAdminOut(BaseModel):

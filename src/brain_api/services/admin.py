@@ -8,6 +8,7 @@ Nothing here returns a `password_hash` or any secret — callers serialize throu
 whitelisted `*Out` schemas in `schemas/admin.py`.
 """
 
+import asyncio
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -42,6 +43,7 @@ from brain_api.models.user import (
 from brain_api.schemas.admin import (
     AdminContactEmailOut,
     AdminDemoRequestOut,
+    AdminDiscountOut,
     AdminTenantCreateIn,
     AdminTenantCreateOut,
     AdminTenantDetailOut,
@@ -53,6 +55,8 @@ from brain_api.schemas.admin import (
     ImpersonationTokenOut,
 )
 from brain_api.services import catalog, secretaria_client, secretaria_provisioning
+from brain_api.services.entitlements import ACTIVE_STATUSES
+from brain_api.services.subscription_discounts import DiscountInfo, subscription_discounts
 
 logger = get_logger(__name__)
 
@@ -118,6 +122,13 @@ async def list_tenants(
         ).all()
     }
 
+    paying_subs = {
+        t.id: str(ents[t.id].stripe_subscription_id)
+        for t in tenants
+        if t.id in ents and is_paying(ents[t.id])
+    }
+    discounts = await _discounts_for(paying_subs)
+
     items = [
         AdminTenantOut(
             id=t.id,
@@ -129,10 +140,55 @@ async def list_tenants(
             secretaria_enabled=ents[t.id].secretaria_enabled if t.id in ents else False,
             users_count=counts.get(t.id, 0),
             billing_excluded=is_billing_excluded(t.id),
+            paying=t.id in paying_subs,
+            discounts=discounts.get(t.id, []),
         )
         for t in tenants
     ]
     return items, total
+
+
+def is_paying(ent: Entitlement) -> bool:
+    """TASK-120: the clinic pays for real — a Stripe subscription is linked, its status is
+    active/trialing, and the clinic is not in the never-pays list. A clinic switched on by
+    hand (courtesy or admin, `manual_products`, no subscription) is not paying."""
+    return (
+        bool(ent.stripe_subscription_id)
+        and ent.status in ACTIVE_STATUSES
+        and not is_billing_excluded(ent.tenant_id)
+    )
+
+
+#: At most this many Stripe reads in flight for one admin page.
+_DISCOUNT_READ_CONCURRENCY = 5
+
+
+async def _discounts_for(paying_subs: dict[UUID, str]) -> dict[UUID, list[AdminDiscountOut]]:
+    """Coupons per paying clinic (TASK-120), read from Stripe through
+    `subscription_discounts` (cached, fail-soft: an unreadable one is just left out)."""
+    if not paying_subs:
+        return {}
+    gate = asyncio.Semaphore(_DISCOUNT_READ_CONCURRENCY)
+
+    async def one(sub_id: str) -> tuple[DiscountInfo, ...] | None:
+        async with gate:
+            return await subscription_discounts(sub_id)
+
+    keys = list(paying_subs)
+    results = await asyncio.gather(*(one(paying_subs[tid]) for tid in keys))
+    return {
+        tid: [
+            AdminDiscountOut(
+                amount_off=d.amount_off,
+                percent_off=d.percent_off,
+                currency=d.currency,
+                duration=d.duration,
+            )
+            for d in found
+        ]
+        for tid, found in zip(keys, results, strict=True)
+        if found
+    }
 
 
 async def get_tenant_detail(session: AsyncSession, tenant_id: UUID) -> AdminTenantDetailOut:

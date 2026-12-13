@@ -27,7 +27,7 @@ from brain_api.models import (
     Tenant,
     User,
 )
-from brain_api.services import staff_accounts, staff_rate_limits
+from brain_api.services import staff_account_email, staff_accounts, staff_rate_limits
 from brain_api.services.auth import issue_refresh_token, rotate_refresh_token
 from brain_api.services.staff_account_email import (
     confirm_email_change,
@@ -772,3 +772,39 @@ async def test_email_change_request_crossing_a_confirmation_mints_a_live_code(pg
         proof = await _email_change_proof(session, aid)
         result = await confirm_email_change(session, proof, "b@example.com", code_b)
     assert result.new_email == "b@example.com"
+
+
+async def test_email_change_losing_the_address_to_the_identity_guard_is_409(pg, monkeypatch):
+    """Review R3: a legacy clinic login takes the address after the availability check;
+    the 0032 trigger refuses the move and the answer is the check's own 409 — no 500, and
+    no database error (it carries the address) chained to what the route raises."""
+    aid, _, _ = await seed_memberships(pg)
+    async with pg() as session:
+        proof = await _email_change_proof(session, aid)
+        _, code = await request_email_change(session, proof, "taken@example.com", "Password123")
+        tenant = Tenant(clinic_name="Elsewhere")
+        session.add(tenant)
+        await session.flush()
+        session.add(
+            User(
+                tenant_id=tenant.id,
+                email="taken@example.com",
+                name="Legacy",
+                password_hash=hash_password("Legacy-Password123"),
+                role="doctor",
+            )
+        )
+        await session.commit()
+
+    async def free(session, address):
+        return False
+
+    monkeypatch.setattr(staff_account_email, "email_registered", free)
+    async with pg() as session:
+        proof = await _email_change_proof(session, aid)
+        with pytest.raises(HTTPException) as exc:
+            await confirm_email_change(session, proof, "taken@example.com", code)
+    assert (exc.value.status_code, exc.value.detail) == (409, "email_in_use")
+    assert exc.value.__cause__ is None and exc.value.__suppress_context__
+    async with pg() as session:
+        assert (await session.get(StaffAccount, aid)).email == "person@example.com"

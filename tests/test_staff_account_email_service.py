@@ -20,7 +20,7 @@ from brain_api.models import (
     Tenant,
     User,
 )
-from brain_api.services import staff_accounts
+from brain_api.services import staff_account_email, staff_accounts
 from brain_api.services.auth import issue_password_reset_code, verify_password_reset_code
 from brain_api.services.staff_account_email import (
     EmailChangeResult,
@@ -394,3 +394,29 @@ async def test_code_minted_before_a_password_reset_is_dead_in_a_new_session(db_s
     assert _status(exc) == (400, "invalid_code")
     await db_session.refresh(account)
     assert account.email == "pessoa@example.test"
+
+
+# Review R3 — the address taken by someone else between the availability check and the
+# write: the database refuses it, and the answer is the same 409 as the check's.
+
+
+async def test_confirm_losing_the_address_to_a_concurrent_claim_is_409(db_session, monkeypatch):
+    account = await _person(db_session)
+    _, code = await request_email_change(
+        db_session, await _proof(db_session, account), "outra@example.test", PASSWORD
+    )
+    await _other_owner(db_session, "account")
+
+    async def free(session, address):  # the check ran just before the other claim landed
+        return False
+
+    monkeypatch.setattr(staff_account_email, "email_registered", free)
+    with pytest.raises(HTTPException) as exc:
+        await confirm_email_change(
+            db_session, await _proof(db_session, account), "outra@example.test", code
+        )
+    assert _status(exc) == (409, "email_in_use")
+    await db_session.refresh(account)
+    assert account.email == "pessoa@example.test"
+    emails = set(await db_session.scalars(select(User.email).where(User.account_id == account.id)))
+    assert emails == {"pessoa@example.test"}

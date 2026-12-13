@@ -24,6 +24,7 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException
 from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from brain_api.config import get_settings
@@ -195,15 +196,22 @@ async def confirm_email_change(
     account.email = address
     account.reset_token_hash = None
     account.reset_token_expires_at = None
-    # The account row goes first: the 0032 trigger compares every membership to it.
-    await session.flush()
     members = select(User.id).where(User.account_id == account.id)
-    await session.execute(
-        update(User)
-        .where(User.account_id == account.id)
-        .values(email=address, reset_token_hash=None, reset_token_expires_at=None)
-        .execution_options(synchronize_session=False)
-    )
+    try:
+        # The account row goes first: the 0032 trigger compares every membership to it.
+        await session.flush()
+        await session.execute(
+            update(User)
+            .where(User.account_id == account.id)
+            .values(email=address, reset_token_hash=None, reset_token_expires_at=None)
+            .execution_options(synchronize_session=False)
+        )
+    except IntegrityError:
+        # Someone else claimed the address between the check above and this write (the
+        # 0032 trigger or a unique index refused it; review R3). Same answer as the check,
+        # nothing moves — and `from None`: the database error carries the address.
+        await session.rollback()
+        raise HTTPException(409, EMAIL_IN_USE) from None
     # No recovery code minted for the old address may still open the account.
     await session.execute(
         update(StaffAccountResetCode)

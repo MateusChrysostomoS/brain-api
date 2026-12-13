@@ -1,6 +1,7 @@
 """Real PostgreSQL, distinct connections. Opt-in and restricted to a disposable local DB."""
 
 import asyncio
+import contextlib
 import os
 import subprocess
 import sys
@@ -14,12 +15,13 @@ from fastapi import HTTPException
 from sqlalchemy import select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from brain_api.config import get_settings
 from brain_api.core.security import hash_password, hash_refresh_token, verify_password
 from brain_api.models import (
     StaffAccount,
+    StaffAccountEmailChange,
     StaffAccountResetCode,
     StaffMembershipInvite,
     Tenant,
@@ -677,3 +679,96 @@ async def test_email_change_passes_identity_guard_trigger(pg):
                 text("UPDATE users SET email = 'outra@example.com' WHERE id = :id"),
                 {"id": uaid},
             )
+
+
+# Review R2 — issuing an e-mail change code waits on the same account lock as confirming,
+# so two requests (a double click) or a request crossing a confirmation never break.
+
+
+async def _email_change_proof(session, aid):
+    account = await session.get(StaffAccount, aid)
+    row, _ = await staff_accounts.open_account_session(session, account)
+    return account, row
+
+
+def _pause_after_reading_the_challenge(
+    monkeypatch, until, *, only=None, read: asyncio.Event | None = None, timeout=2.0
+):
+    """Hold a session right after it reads its pending e-mail change (announcing it on
+    `read`), until `until()` returns or `timeout` passes — the window an unlocked reader
+    would leave open."""
+    real_get = AsyncSession.get
+
+    async def get(self, entity, *args, **kwargs):
+        found = await real_get(self, entity, *args, **kwargs)
+        if entity is StaffAccountEmailChange and (only is None or self is only()):
+            if read is not None:
+                read.set()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(until(), timeout)
+        return found
+
+    monkeypatch.setattr(AsyncSession, "get", get)
+
+
+async def test_two_first_email_change_requests_at_once_both_answer(pg, monkeypatch):
+    aid, _, _ = await seed_memberships(pg)
+    arrived, both = [], asyncio.Event()
+
+    async def meet():
+        arrived.append(1)
+        if len(arrived) >= 2:
+            both.set()
+        await both.wait()
+
+    _pause_after_reading_the_challenge(monkeypatch, meet)
+
+    async def ask(address):
+        async with pg() as session:
+            proof = await _email_change_proof(session, aid)
+            return await request_email_change(session, proof, address, "Password123")
+
+    answers = await asyncio.gather(ask("a@example.com"), ask("b@example.com"))
+    async with pg() as session:
+        row = await session.get(StaffAccountEmailChange, aid)
+        assert row.issued_in_window == 2
+        last = dict(answers)[row.new_email]
+        proof = await _email_change_proof(session, aid)
+        result = await confirm_email_change(session, proof, row.new_email, last)
+        assert result.new_email == row.new_email
+
+
+async def test_email_change_request_crossing_a_confirmation_mints_a_live_code(pg, monkeypatch):
+    aid, _, _ = await seed_memberships(pg)
+    async with pg() as session:
+        proof = await _email_change_proof(session, aid)
+        _, code_a = await request_email_change(session, proof, "a@example.com", "Password123")
+    confirmed, issuer_read = asyncio.Event(), asyncio.Event()
+    issuer = {}
+    _pause_after_reading_the_challenge(
+        monkeypatch, confirmed.wait, only=lambda: issuer.get("session"), read=issuer_read
+    )
+
+    async def confirm_a():
+        # Start only once the request has read the still-pending code for A.
+        await asyncio.wait_for(issuer_read.wait(), 10)
+        try:
+            async with pg() as session:
+                proof = await _email_change_proof(session, aid)
+                await confirm_email_change(session, proof, "a@example.com", code_a)
+        except HTTPException as exc:
+            assert exc.status_code == 400
+        finally:
+            confirmed.set()
+
+    async def ask_b():
+        async with pg() as session:
+            issuer["session"] = session
+            proof = await _email_change_proof(session, aid)
+            return await request_email_change(session, proof, "b@example.com", "Password123")
+
+    _, (_, code_b) = await asyncio.gather(confirm_a(), ask_b())
+    async with pg() as session:
+        proof = await _email_change_proof(session, aid)
+        result = await confirm_email_change(session, proof, "b@example.com", code_b)
+    assert result.new_email == "b@example.com"

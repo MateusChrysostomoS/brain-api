@@ -200,10 +200,18 @@ Erros (`detail` é o código):
   errada; cada tentativa conta: 5 por conta a cada 15 min, depois `too_many_attempts` 429.
 - `too_many_attempts` 429 — também quando o teto de emissões por hora
   (`PASSWORD_RESET_CODE_MAX_PER_HOUR`) é atingido.
-- `invalid_code` 400 — código errado, vencido, já usado, pedido para outro endereço, inexistente ou
-  com as tentativas esgotadas (`PASSWORD_RESET_CODE_MAX_ATTEMPTS`, gastas por UPDATE condicional).
+- `invalid_code` 400 — código errado, vencido, já usado, pedido para outro endereço, inexistente,
+  com as tentativas esgotadas (`PASSWORD_RESET_CODE_MAX_ATTEMPTS`, gastas por UPDATE condicional) ou
+  pedido antes de uma troca de senha (o desafio guarda a `credential_version` em que a senha foi
+  provada).
 - `email_in_use` 409 — só no passo 2, com código certo: o endereço pertence a outra conta, a um
-  usuário legado ou a um admin. Nada muda.
+  usuário legado ou a um admin — inclusive quando outro login o toma no meio da troca (o gatilho
+  0032 ou um índice único recusa; a exceção do banco, que traz o endereço, não sobe). Nada muda.
+- 401 — a sessão pessoal morreu entre a checagem da rota e a trava da conta (saída, troca de senha):
+  os dois passos revalidam a sessão sob a trava (`account_clinics.lock_proof`). Nada muda.
+
+Os dois passos rodam sob a trava da conta (`SELECT … FOR UPDATE`), a mesma da recuperação de senha:
+dois pedidos simultâneos, ou um pedido cruzando uma confirmação, se enfileiram.
 
 Efeito e o que **não** muda: o endereço antigo deixa de existir no sistema (não entra mais nem pede
 recuperação). As sessões abertas, `credential_version`, papéis, vínculos e preferências continuam —

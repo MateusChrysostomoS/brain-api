@@ -219,6 +219,84 @@ async def create_professional(
     return resp.json()
 
 
+#: `set_professional_active()` outcomes. Business outcomes, not raw HTTP codes: the caller fails
+#: CLOSED on `UNAVAILABLE` (nothing may change while the doctor could still be shown to patients),
+#: reads `REFUSED` as the plan saying no, and treats `NOT_FOUND` as "nothing to hide".
+ACTIVE_OK = "ok"
+ACTIVE_REFUSED = "refused"
+ACTIVE_NOT_FOUND = "not_found"
+ACTIVE_UNAVAILABLE = "unavailable"
+
+_PROFESSIONAL_PLAN_REFUSALS = ("multi_professional_not_entitled", "professional_limit_reached")
+
+
+@dataclass(frozen=True)
+class ProfessionalActiveResult:
+    """Tagged outcome of `set_professional_active`. `refusal` is set only for `REFUSED`; the three
+    flags only for `OK` (what the agenda record was and became, and whether this call moved it)."""
+
+    outcome: str
+    refusal: str | None = None
+    was_active: bool = False
+    is_active: bool = False
+    changed: bool = False
+
+
+async def set_professional_active(
+    tenant_id: UUID,
+    professional_id: UUID,
+    *,
+    active: bool,
+    only_if_unconfigured_invitee: bool = False,
+) -> ProfessionalActiveResult:
+    """`PUT /internal/tenants/{id}/professionals/{id}/active` (TASK-124): switch one doctor's agenda
+    record off (hidden from every list a patient chooses from) or back on (takes a plan seat again).
+
+    Unlike this module's fail-soft callers, the answer must tell "secretarIA could not be reached"
+    from "the plan refused": a revoke/remove that cannot hide the doctor must change NOTHING. So
+    an unconfigured mesh, a network error, a key mismatch, any 5xx (the plan gate's 503 included),
+    an unknown refusal and a 200 whose body cannot be read are all `ACTIVE_UNAVAILABLE`. Only the
+    two plan codes are `ACTIVE_REFUSED` (an `active=True` call); 404 is `ACTIVE_NOT_FOUND`. The
+    response body is never logged: ids and the status only."""
+    path = f"/internal/tenants/{tenant_id}/professionals/{professional_id}/active"
+    resp = await _request(
+        "PUT",
+        path,
+        json={"active": active, "only_if_unconfigured_invitee": only_if_unconfigured_invitee},
+        preserve_professional_refusals=True,
+    )
+    if resp is None:
+        return ProfessionalActiveResult(ACTIVE_UNAVAILABLE)
+    status = resp.status_code
+    if status == 404:
+        return ProfessionalActiveResult(ACTIVE_NOT_FOUND)
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    detail = body.get("detail") if isinstance(body, dict) else None
+    if status in (403, 409) and detail in _PROFESSIONAL_PLAN_REFUSALS:
+        return ProfessionalActiveResult(ACTIVE_REFUSED, refusal=detail)
+    if (
+        status == 200
+        and isinstance(body, dict)
+        and all(isinstance(body.get(key), bool) for key in ("was_active", "is_active", "changed"))
+    ):
+        return ProfessionalActiveResult(
+            ACTIVE_OK,
+            was_active=body["was_active"],
+            is_active=body["is_active"],
+            changed=body["changed"],
+        )
+    logger.warning(
+        "secretaria_set_professional_active_failed",
+        tenant_id=str(tenant_id),
+        professional_id=str(professional_id),
+        upstream_status=status,
+    )
+    return ProfessionalActiveResult(ACTIVE_UNAVAILABLE)
+
+
 @dataclass(frozen=True)
 class ContactEmailResult:
     """Tagged outcome of a contact-email call; `contact_email` is set only for `OK`.

@@ -115,6 +115,7 @@ os.environ.setdefault(
 import pytest  # noqa: E402
 
 from brain_api.core.database import Base  # noqa: E402
+from tests.agenda_spy import AgendaSpy  # noqa: E402
 from tests.mail_spy import MailSpy  # noqa: E402
 from tests.test_patient_access import pclient  # noqa: E402, F401
 from tests.test_rbac import client  # noqa: E402, F401
@@ -147,6 +148,20 @@ def mail_spy(monkeypatch):
 
     spy = MailSpy()
     monkeypatch.setattr(mailer, "send_email", spy)
+    return spy
+
+
+@pytest.fixture(autouse=True)
+def agenda_visibility(monkeypatch):
+    """Replace secretarIA's "switch this doctor's agenda record on/off" call for every test.
+
+    Revoking or removing a doctor fails closed when secretarIA cannot be reached, and the mesh is
+    unconfigured here (see tests/agenda_spy.py): the spy answers instead, and records the calls.
+    """
+    from brain_api.services import secretaria_provisioning
+
+    spy = AgendaSpy()
+    monkeypatch.setattr(secretaria_provisioning, "set_professional_active", spy)
     return spy
 
 

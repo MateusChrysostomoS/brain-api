@@ -113,6 +113,16 @@ async def test_an_unknown_professional_is_not_found(monkeypatch):
     assert (await _call()).outcome == ACTIVE_NOT_FOUND
 
 
+@pytest.mark.parametrize("body", [{"detail": "Not Found"}, {"detail": "Unknown tenant"}, {}, None])
+async def test_a_404_that_is_not_the_unknown_professional_answer_is_an_outage(monkeypatch, body):
+    """A secretarIA that does not have the route yet (brain-api deployed first, or secretarIA rolled
+    back) answers FastAPI's `Not Found`. That is NOT "this record is not the clinic's": reading it
+    so would let a revoke or a removal through while the doctor can still be booked."""
+    _install_fake_provisioning_httpx(monkeypatch, response=_FakeResponse(404, body))
+
+    assert (await _call()).outcome == ACTIVE_UNAVAILABLE
+
+
 @pytest.mark.parametrize(
     ("status", "code"),
     [(403, "multi_professional_not_entitled"), (409, "professional_limit_reached")],

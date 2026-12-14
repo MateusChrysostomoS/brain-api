@@ -229,6 +229,10 @@ ACTIVE_UNAVAILABLE = "unavailable"
 
 _PROFESSIONAL_PLAN_REFUSALS = ("multi_professional_not_entitled", "professional_limit_reached")
 
+#: secretarIA's own 404 on that route: the agenda record is not this clinic's. A 404 with any other
+#: detail (FastAPI's `Not Found` of a route that does not exist yet) is an outage, not this answer.
+_UNKNOWN_PROFESSIONAL = "Unknown professional"
+
 
 @dataclass(frozen=True)
 class ProfessionalActiveResult:
@@ -256,8 +260,11 @@ async def set_professional_active(
     from "the plan refused": a revoke/remove that cannot hide the doctor must change NOTHING. So
     an unconfigured mesh, a network error, a key mismatch, any 5xx (the plan gate's 503 included),
     an unknown refusal and a 200 whose body cannot be read are all `ACTIVE_UNAVAILABLE`. Only the
-    two plan codes are `ACTIVE_REFUSED` (an `active=True` call); 404 is `ACTIVE_NOT_FOUND`. The
-    response body is never logged: ids and the status only."""
+    two plan codes are `ACTIVE_REFUSED` (an `active=True` call). `ACTIVE_NOT_FOUND` is only
+    secretarIA's own 404 (`Unknown professional`): any other 404 - the route is missing on a
+    secretarIA that is older than this brain-api - is an outage too, so a revoke or a removal
+    never goes through without the doctor having been hidden. The response body is never logged:
+    ids and the status only."""
     path = f"/internal/tenants/{tenant_id}/professionals/{professional_id}/active"
     resp = await _request(
         "PUT",
@@ -268,13 +275,13 @@ async def set_professional_active(
     if resp is None:
         return ProfessionalActiveResult(ACTIVE_UNAVAILABLE)
     status = resp.status_code
-    if status == 404:
-        return ProfessionalActiveResult(ACTIVE_NOT_FOUND)
     try:
         body = resp.json()
     except ValueError:
         body = None
     detail = body.get("detail") if isinstance(body, dict) else None
+    if status == 404 and detail == _UNKNOWN_PROFESSIONAL:
+        return ProfessionalActiveResult(ACTIVE_NOT_FOUND)
     if status in (403, 409) and detail in _PROFESSIONAL_PLAN_REFUSALS:
         return ProfessionalActiveResult(ACTIVE_REFUSED, refusal=detail)
     if (

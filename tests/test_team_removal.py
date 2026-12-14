@@ -22,6 +22,13 @@ from sqlalchemy import select
 from brain_api.core.security import hash_password
 from brain_api.models import StaffAccount, Tenant, User
 from brain_api.services import secretaria_provisioning
+from brain_api.services.secretaria_provisioning import (
+    ACTIVE_NOT_FOUND,
+    ACTIVE_OK,
+    ACTIVE_REFUSED,
+    ACTIVE_UNAVAILABLE,
+    ProfessionalActiveResult,
+)
 from brain_api.services.team import removed_email
 
 pytest_plugins = ["tests.test_team"]
@@ -47,8 +54,11 @@ async def add_member(db, owner, *, password="PersonalTest9", **values):
     return user
 
 
-async def add_tombstone(db, owner, **values):
-    """A removed person's row the way `remove_member` leaves it, written straight to the DB."""
+async def add_tombstone(db, owner, *, revoked=True, **values):
+    """A removed person's row the way `remove_member` leaves it, written straight to the DB.
+
+    `revoked=False` makes the row artificially "live-looking" (removed, but not revoked): the
+    lookups that must ignore a removed row on their own, not thanks to the revocation."""
     user_id = uuid4()
     now = datetime.now(UTC)
     user = User(
@@ -60,7 +70,7 @@ async def add_tombstone(db, owner, **values):
         role=values.pop("role", "doctor"),
         professional_id=values.pop("professional_id", uuid4()),
         removed_at=now,
-        access_revoked_at=now,
+        access_revoked_at=now if revoked else None,
         credential_version=values.pop("credential_version", 3),
         **values,
     )
@@ -551,3 +561,292 @@ async def test_invite_to_a_never_activated_account_with_another_clinic_uses_the_
     assert emails[-1]["template"] == "staff_membership_invite"
     row = await fresh(db, invited.json()["member"]["user_id"])
     assert row.membership_pending is True
+
+
+# --- B2.5: revoking hides the doctor from patients, giving access back shows them again -------
+
+
+def agenda(outcome, **flags):
+    return ProfessionalActiveResult(outcome, **flags)
+
+
+async def two_clinic_person(db, owner, **values):
+    """One personal account with a row in the owner's clinic (A) and one in another clinic (B)."""
+    from brain_api.services.staff_accounts import adopt_user
+
+    user = await add_member(db, owner, **values)
+    account = await adopt_user(db, user)
+    other_clinic = Tenant(clinic_name="Fictional B")
+    db.add(other_clinic)
+    await db.flush()
+    other = User(
+        tenant_id=other_clinic.id,
+        account_id=account.id,
+        email=user.email,
+        name=user.name,
+        password_hash="!account-managed",
+        role="doctor",
+        professional_id=uuid4(),
+    )
+    db.add(other)
+    await db.commit()
+    return user, other, account
+
+
+async def account_login_and_select(c, email, *rows, password="PersonalTest9"):
+    login = await c.post("/auth/account/login", json={"email": email, "password": password})
+    assert login.status_code == 200, login.text
+    proof = {"Authorization": f"Bearer {login.json()['account_token']}"}
+    picks = [
+        await c.post("/auth/account/select", headers=proof, json={"user_id": str(row.id)})
+        for row in rows
+    ]
+    return login, picks
+
+
+async def test_revoke_hides_the_agenda_record_before_revoking_and_records_it(
+    team_client, agenda_visibility
+):
+    c, owner, db, headers, _ = team_client
+    doctor = await add_member(db, owner)
+
+    response = await c.post(f"/doctor/team/{doctor.id}/revoke", headers=headers)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["access_status"] == "revoked"
+    assert agenda_visibility.calls == [
+        {
+            "tenant_id": owner.tenant_id,
+            "professional_id": doctor.professional_id,
+            "active": False,
+            "only_if_unconfigured_invitee": False,
+        }
+    ]
+    assert (await fresh(db, doctor.id)).professional_hidden_at is not None
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [agenda(ACTIVE_UNAVAILABLE), agenda(ACTIVE_REFUSED, refusal="professional_limit_reached")],
+)
+async def test_revoke_fails_closed_when_secretaria_is_unreachable(
+    team_client, agenda_visibility, outcome
+):
+    c, owner, db, headers, _ = team_client
+    doctor = await add_member(db, owner)
+    token = (
+        await c.post("/auth/token", json={"email": doctor.email, "password": "PersonalTest9"})
+    ).json()["access_token"]
+    version = doctor.credential_version
+    agenda_visibility.result = outcome
+
+    response = await c.post(f"/doctor/team/{doctor.id}/revoke", headers=headers)
+
+    assert response.status_code == 502, response.text
+    assert response.json() == {"detail": "secretaria_unavailable"}
+    row = await fresh(db, doctor.id)
+    assert row.access_revoked_at is None
+    assert row.credential_version == version
+    assert row.professional_hidden_at is None
+    # Nothing changed: the doctor's own session is still good (and still visible to patients).
+    assert (
+        await c.get("/auth/me", headers={"Authorization": f"Bearer {token}"})
+    ).status_code == 200
+
+
+async def test_revoke_of_an_already_inactive_record_leaves_no_mark(team_client, agenda_visibility):
+    c, owner, db, headers, _ = team_client
+    doctor = await add_member(db, owner)
+    agenda_visibility.result = agenda(ACTIVE_OK, was_active=False, is_active=False, changed=False)
+
+    response = await c.post(f"/doctor/team/{doctor.id}/revoke", headers=headers)
+
+    assert response.status_code == 200, response.text
+    row = await fresh(db, doctor.id)
+    assert row.access_revoked_at is not None
+    assert row.professional_hidden_at is None
+
+
+async def test_revoke_goes_on_when_the_record_is_not_the_clinics_any_more(
+    team_client, agenda_visibility
+):
+    c, owner, db, headers, _ = team_client
+    doctor = await add_member(db, owner)
+    agenda_visibility.result = agenda(ACTIVE_NOT_FOUND)
+
+    response = await c.post(f"/doctor/team/{doctor.id}/revoke", headers=headers)
+
+    assert response.status_code == 200, response.text
+    row = await fresh(db, doctor.id)
+    assert row.access_revoked_at is not None
+    assert row.professional_hidden_at is None
+
+
+async def test_revoke_without_an_agenda_record_does_not_call_secretaria(
+    team_client, agenda_visibility
+):
+    c, owner, db, headers, _ = team_client
+    desk = await add_member(db, owner, password=None, role="secretary", professional_id=None)
+
+    response = await c.post(f"/doctor/team/{desk.id}/revoke", headers=headers)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["access_status"] == "revoked"
+    assert agenda_visibility.calls == []
+
+
+async def test_revoking_twice_calls_secretaria_once(team_client, agenda_visibility):
+    c, owner, db, headers, _ = team_client
+    doctor = await add_member(db, owner)
+
+    first = await c.post(f"/doctor/team/{doctor.id}/revoke", headers=headers)
+    second = await c.post(f"/doctor/team/{doctor.id}/revoke", headers=headers)
+
+    assert first.status_code == second.status_code == 200
+    assert second.json()["access_status"] == "revoked"
+    assert len(agenda_visibility.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("created", "shell_only_per_call"),
+    [(True, [False]), (False, []), (None, [True])],
+)
+async def test_revoking_an_invitee_follows_what_the_invitation_did_to_the_agenda(
+    team_client, agenda_visibility, created, shell_only_per_call
+):
+    """Never entered: a record the invitation CREATED is hidden; one that already existed is not
+    touched; an invitation older than the memory of it hides only an unconfigured shell."""
+    c, owner, db, headers, _ = team_client
+    invitee = await add_member(
+        db,
+        owner,
+        password=None,
+        requires_password_change=True,
+        professional_created_by_invite=created,
+    )
+
+    response = await c.post(f"/doctor/team/{invitee.id}/revoke", headers=headers)
+
+    assert response.status_code == 200, response.text
+    assert [c["only_if_unconfigured_invitee"] for c in agenda_visibility.calls] == (
+        shell_only_per_call
+    )
+
+
+async def test_restore_reactivates_only_what_the_revoke_hid(team_client, agenda_visibility):
+    c, owner, db, headers, _ = team_client
+    doctor = await add_member(db, owner)
+    revoked = (await c.post(f"/doctor/team/{doctor.id}/revoke", headers=headers)).json()
+
+    restored = await c.post(
+        f"/doctor/team/{doctor.id}/restore",
+        headers=headers,
+        json={"expected_version": revoked["access_version"]},
+    )
+
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["access_status"] == "active"
+    assert restored.json()["professional_reactivation"] is None
+    assert [call["active"] for call in agenda_visibility.calls] == [False, True]
+    assert agenda_visibility.calls[1]["professional_id"] == doctor.professional_id
+    assert (await fresh(db, doctor.id)).professional_hidden_at is None
+
+
+async def test_restore_leaves_a_record_the_clinic_had_already_turned_off(
+    team_client, agenda_visibility
+):
+    c, owner, db, headers, _ = team_client
+    doctor = await add_member(db, owner)
+    agenda_visibility.result = agenda(ACTIVE_OK, was_active=False, is_active=False, changed=False)
+    revoked = (await c.post(f"/doctor/team/{doctor.id}/revoke", headers=headers)).json()
+
+    restored = await c.post(
+        f"/doctor/team/{doctor.id}/restore",
+        headers=headers,
+        json={"expected_version": revoked["access_version"]},
+    )
+
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["access_status"] == "active"
+    assert [call["active"] for call in agenda_visibility.calls] == [False]
+
+
+async def test_restore_gives_access_back_even_when_the_plan_refuses(team_client, agenda_visibility):
+    c, owner, db, headers, _ = team_client
+    doctor = await add_member(db, owner)
+    revoked = (await c.post(f"/doctor/team/{doctor.id}/revoke", headers=headers)).json()
+    agenda_visibility.queue = [agenda(ACTIVE_REFUSED, refusal="professional_limit_reached")]
+
+    restored = await c.post(
+        f"/doctor/team/{doctor.id}/restore",
+        headers=headers,
+        json={"expected_version": revoked["access_version"]},
+    )
+
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["access_status"] == "active"
+    assert restored.json()["professional_reactivation"] == "refused"
+    assert (await fresh(db, doctor.id)).professional_hidden_at is None
+    entered = await c.post("/auth/token", json={"email": doctor.email, "password": "PersonalTest9"})
+    assert entered.status_code == 200
+
+
+async def test_restore_reports_unavailable_and_keeps_the_mark(team_client, agenda_visibility):
+    c, owner, db, headers, _ = team_client
+    doctor = await add_member(db, owner)
+    revoked = (await c.post(f"/doctor/team/{doctor.id}/revoke", headers=headers)).json()
+    agenda_visibility.queue = [agenda(ACTIVE_UNAVAILABLE)]
+    body = {"expected_version": revoked["access_version"]}
+
+    restored = await c.post(f"/doctor/team/{doctor.id}/restore", headers=headers, json=body)
+
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["access_status"] == "active"
+    assert restored.json()["professional_reactivation"] == "unavailable"
+    assert (await fresh(db, doctor.id)).professional_hidden_at is not None
+    # Asking again (the same click, once secretarIA is back) finishes the job.
+    again = await c.post(f"/doctor/team/{doctor.id}/restore", headers=headers, json=body)
+    assert again.status_code == 200, again.text
+    assert again.json()["professional_reactivation"] is None
+    assert [call["active"] for call in agenda_visibility.calls] == [False, True, True]
+    assert (await fresh(db, doctor.id)).professional_hidden_at is None
+
+
+async def test_revoke_in_one_clinic_leaves_the_other_untouched(
+    team_client, staff_accounts_enabled, agenda_visibility
+):
+    c, owner, db, headers, _ = team_client
+    user, other, account = await two_clinic_person(db, owner)
+    _, before = await account_login_and_select(c, user.email, user, other)
+    assert [r.status_code for r in before] == [200, 200]
+    b_token = before[1].json()["access_token"]
+    snapshot = (
+        account.password_hash,
+        account.credential_version,
+        other.credential_version,
+        other.professional_id,
+    )
+
+    response = await c.post(f"/doctor/team/{user.id}/revoke", headers=headers)
+
+    assert response.status_code == 200, response.text
+    assert [call["professional_id"] for call in agenda_visibility.calls] == [user.professional_id]
+    other_row, account_row = (
+        await fresh(db, other.id),
+        await db.get(StaffAccount, account.id, populate_existing=True),
+    )
+    assert other_row.access_revoked_at is None
+    assert other_row.professional_hidden_at is None
+    assert (
+        account_row.password_hash,
+        account_row.credential_version,
+        other_row.credential_version,
+        other_row.professional_id,
+    ) == snapshot
+    assert (
+        await c.get("/auth/me", headers={"Authorization": f"Bearer {b_token}"})
+    ).status_code == 200
+    _, after = await account_login_and_select(c, user.email, user, other)
+    assert after[0].status_code == 403
+    assert after[0].json()["detail"] == "membership_revoked"
+    assert after[1].status_code == 200

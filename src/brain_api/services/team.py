@@ -1,6 +1,7 @@
 """Tenant-locked team mutations; no platform-wide admin surface or shared passwords."""
 
 import secrets
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -23,6 +24,11 @@ from brain_api.models import (
 )
 from brain_api.schemas.team import TeamInviteInput, TeamInviteResult, TeamMember
 from brain_api.services import mailer, onboarding_sync, secretaria_provisioning, staff_rate_limits
+from brain_api.services.secretaria_provisioning import (
+    ACTIVE_OK,
+    ACTIVE_REFUSED,
+    ACTIVE_UNAVAILABLE,
+)
 from brain_api.services.staff_first_access import generate_temporary_password
 
 MAX_PENDING_INVITES = 50
@@ -49,6 +55,31 @@ def removed_email(user_id: UUID) -> str:
     (so `uq_users_tenant_email` and `uq_users_unlinked_email` keep holding). The real address is
     free for a new invitation the moment the row is removed."""
     return f"removed-{user_id}@example.com"
+
+
+@dataclass(frozen=True)
+class AgendaPlan:
+    """What taking this person out of the picture means for their agenda record (TASK-124)."""
+
+    call: bool  # ask secretarIA to switch the record off for patients
+    shell_only: bool = False  # ... and only if it is an invitee shell nobody set up
+    detach: bool = False  # (removal only) leave the record alone and drop the link to it
+
+
+def agenda_plan(user: User) -> AgendaPlan:
+    """SPEC 8.2. Nobody to hide without an agenda record. Someone who entered the Portal owns the
+    record: it is switched off. Someone who never entered owns it only if THIS invitation created
+    it; an older invitation (no memory of it) switches off only an unconfigured shell, and a
+    record that already existed is not theirs to take away: it is left alone, unlinked."""
+    if user.professional_id is None:
+        return AgendaPlan(False)
+    if has_entered(user):
+        return AgendaPlan(True)
+    if user.professional_created_by_invite is True:
+        return AgendaPlan(True)
+    if user.professional_created_by_invite is False:
+        return AgendaPlan(False, detach=True)
+    return AgendaPlan(True, shell_only=True)
 
 
 def member_out(user: User, *, reveal_contact: bool = True) -> TeamMember:
@@ -491,6 +522,22 @@ async def revoke_member_access(
     user = await target_member(session, tenant.id, user_id)
     await require_remaining_manager(session, tenant.id, user)
     if user.access_revoked_at is None:
+        # TASK-124: a revoked doctor must also disappear from what patients can book. That is
+        # asked of secretarIA BEFORE anything is written here: if it cannot be done, nothing
+        # changes (fail closed) - a doctor who looks revoked but is still bookable is worse.
+        plan = agenda_plan(user)
+        hidden = False
+        if plan.call:
+            result = await secretaria_provisioning.set_professional_active(
+                tenant.id,
+                user.professional_id,
+                active=False,
+                only_if_unconfigured_invitee=plan.shell_only,
+            )
+            if result.outcome in (ACTIVE_UNAVAILABLE, ACTIVE_REFUSED):
+                raise HTTPException(502, "secretaria_unavailable")
+            # Only a record THIS call switched off is ours to switch on again at restore.
+            hidden = result.outcome == ACTIVE_OK and result.was_active and not result.is_active
         # An unconsumed legacy invite is an obligation, not an active membership.
         if user.invite_token_hash:
             user.requires_password_change = True
@@ -498,16 +545,73 @@ async def revoke_member_access(
         user.credential_version += 1
         user.invite_token_hash = None
         user.invite_token_expires_at = None
+        if hidden:
+            user.professional_hidden_at = user.access_revoked_at
         await session.execute(
             update(RefreshToken)
             .where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))
             .values(revoked_at=datetime.now(UTC))
         )
         await session.commit()
+        if plan.call:
+            onboarding_sync.invalidate_config_status(tenant.id)
     return member_out(user)
 
 
 async def restore_member_access(
+    session: AsyncSession, principal: Principal, user_id: UUID, expected_version: int
+) -> TeamMember:
+    """Give the access back, then (TASK-124) show the doctor to patients again if - and only if -
+    the revocation was what hid them. The access is back whatever the second step says."""
+    member = await _restore_access(session, principal, user_id, expected_version)
+    return await reactivate_hidden_professional(session, principal.tenant_id, member)
+
+
+async def reactivate_hidden_professional(
+    session: AsyncSession, tenant_id: UUID, member: TeamMember
+) -> TeamMember:
+    """Switch the agenda record back on when the revocation switched it off.
+
+    The mark is `professional_hidden_at`. This never undoes the restore: a plan with no seat left
+    (`refused`) or a secretarIA out of reach (`unavailable`) is only REPORTED on the member
+    (`professional_reactivation`). With `refused` the mark is cleared (asking again would get the
+    same answer until the clinic changes plan); with `unavailable` it is kept, so restoring again
+    - or any later attempt - tries once more. No mark: nothing to do, and secretarIA is not
+    called (a record the clinic had already turned off by choice stays off)."""
+    # Only this row is locked: re-read now that the restore committed, so a revoke that slipped in
+    # between is seen (and wins), and one that comes next waits for this call to finish.
+    user = await session.scalar(
+        select(User)
+        .where(User.id == member.user_id, User.tenant_id == tenant_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if (
+        user is None
+        or user.removed_at is not None
+        or user.access_revoked_at is not None
+        or user.professional_hidden_at is None
+        or user.professional_id is None
+    ):
+        await session.commit()
+        return member
+    result = await secretaria_provisioning.set_professional_active(
+        tenant_id, user.professional_id, active=True
+    )
+    reactivation = None
+    if result.outcome == ACTIVE_UNAVAILABLE:
+        reactivation = "unavailable"
+    else:
+        user.professional_hidden_at = None
+        if result.outcome == ACTIVE_REFUSED:
+            reactivation = "refused"
+    await session.commit()
+    if result.outcome != ACTIVE_UNAVAILABLE:
+        onboarding_sync.invalidate_config_status(tenant_id)
+    return member.model_copy(update={"professional_reactivation": reactivation})
+
+
+async def _restore_access(
     session: AsyncSession, principal: Principal, user_id: UUID, expected_version: int
 ) -> TeamMember:
     # Match setup/reset/invitation lock order: account before clinic and membership.
@@ -527,7 +631,7 @@ async def restore_member_access(
     user = await target_member(session, tenant.id, user_id)
     if user.account_id != account_id:
         await session.commit()
-        return await restore_member_access(session, principal, user_id, expected_version)
+        return await _restore_access(session, principal, user_id, expected_version)
     if user.is_owner:
         raise HTTPException(409, "clinic_owner_protected")
     if user.access_revoked_at is None:

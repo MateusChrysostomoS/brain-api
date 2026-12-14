@@ -2,7 +2,7 @@
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -81,3 +81,24 @@ async def restore(
     session: AsyncSession = Depends(get_session),
 ):
     return await team.restore_member_access(session, principal, user_id, payload.expected_version)
+
+
+@router.delete(
+    "/{user_id}",
+    status_code=204,
+    responses={
+        404: {"description": "Not a member of this clinic."},
+        409: {
+            "description": "clinic_owner_protected, cannot_remove_self or last_manager_protected."
+        },
+        502: {"description": "secretaria_unavailable: nothing changed."},
+    },
+)
+async def remove(
+    user_id: UUID,
+    principal: Principal = Depends(require_team_manager),
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    """Remove a person from the clinic - or cancel an invitation they never answered."""
+    await team.remove_member(session, principal, user_id)
+    return Response(status_code=204)

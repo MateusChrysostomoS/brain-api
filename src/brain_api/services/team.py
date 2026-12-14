@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -556,6 +556,115 @@ async def revoke_member_access(
         if plan.call:
             onboarding_sync.invalidate_config_status(tenant.id)
     return member_out(user)
+
+
+async def remove_member(session: AsyncSession, principal: Principal, user_id: UUID) -> None:
+    """Take a person off THIS clinic's team (TASK-124); also how a pending invitation is cancelled.
+
+    The row stays as a tombstone: who they were, their role and the link to their agenda record
+    are kept for the history, while the identity is freed - the e-mail (so the address can be
+    invited again), the personal-account link, the credentials, the photo and every pending
+    invite or token - and every list, count and lookup of the clinic ignores it. Nothing of the
+    person's OTHER clinics is touched: the personal account (password, sessions) is left alone,
+    except that a temporary password nobody ever used dies with its only invitation.
+
+    The agenda record goes first, and fails closed: if secretarIA cannot switch it off, nothing
+    here changes. Removing someone already removed is a no-op (idempotent)."""
+    # Match restore's lock order: personal account, then the clinic, then the row.
+    before = await session.scalar(
+        select(User).where(User.id == user_id, User.tenant_id == principal.tenant_id)
+    )
+    account_id = before.account_id if before else None
+    account = None
+    if account_id:
+        account = await session.scalar(
+            select(StaffAccount)
+            .where(StaffAccount.id == account_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    tenant = await lock_clinic(session, principal)
+    user = await target_member(session, tenant.id, user_id, include_removed=True)
+    if user.account_id != account_id:
+        # Adoption crossed the initial read; restart before writing with account -> user locks.
+        await session.commit()
+        return await remove_member(session, principal, user_id)
+    if user.removed_at is not None:
+        return None
+    if user.is_owner:
+        raise HTTPException(409, "clinic_owner_protected")
+    if str(user.id) == principal.user_id:
+        raise HTTPException(409, "cannot_remove_self")
+    await require_remaining_manager(session, tenant.id, user)
+    plan = agenda_plan(user)
+    result = None
+    if plan.call:
+        result = await secretaria_provisioning.set_professional_active(
+            tenant.id,
+            user.professional_id,
+            active=False,
+            only_if_unconfigured_invitee=plan.shell_only,
+        )
+        if result.outcome in (ACTIVE_UNAVAILABLE, ACTIVE_REFUSED):
+            raise HTTPException(502, "secretaria_unavailable")
+    # An old invitation asked secretarIA to switch off only a shell nobody set up; if the record
+    # answered "still active" it was somebody's, so the tombstone must not point at it either.
+    detach = plan.detach or bool(
+        plan.shell_only and result is not None and result.outcome == ACTIVE_OK and result.is_active
+    )
+    now = datetime.now(UTC)
+    old_account_id = user.account_id
+    user.removed_at = now
+    if user.access_revoked_at is None:
+        user.access_revoked_at = now
+    user.credential_version += 1
+    user.email = removed_email(user.id)
+    user.account_id = None
+    user.password_hash = "!removed"
+    user.avatar_image = None
+    user.avatar_mime = None
+    user.invite_token_hash = None
+    user.invite_token_expires_at = None
+    user.reset_token_hash = None
+    user.reset_token_expires_at = None
+    user.professional_hidden_at = None
+    if detach:
+        user.professional_id = None
+    await session.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+    # Open AND accepted invitations of this row: the (account, clinic) pair is unique, and the
+    # same person must be invitable again.
+    invites = StaffMembershipInvite.user_id == user.id
+    if old_account_id:
+        invites = or_(
+            invites,
+            and_(
+                StaffMembershipInvite.account_id == old_account_id,
+                StaffMembershipInvite.tenant_id == tenant.id,
+            ),
+        )
+    await session.execute(delete(StaffMembershipInvite).where(invites))
+    if account is not None:
+        if account.preferred_user_id == user.id:
+            account.preferred_user_id = None
+        # A temporary password nobody ever used belonged to this invitation only.
+        if (
+            account.requires_password_change
+            and await session.scalar(
+                select(User.id).where(User.account_id == account.id, User.id != user.id).limit(1)
+            )
+            is None
+        ):
+            account.password_hash = hash_password(secrets.token_urlsafe(32))
+            account.temporary_password_expires_at = now
+            account.credential_version += 1
+    await session.commit()
+    if plan.call:
+        onboarding_sync.invalidate_config_status(tenant.id)
+    return None
 
 
 async def restore_member_access(

@@ -178,7 +178,8 @@ class SecretaryOut(BaseModel):
 
     user_id: UUID
     name: str
-    email: str
+    # null for a secretary caller: she never sees a colleague's login e-mail (TASK-123).
+    email: str | None
     # True while the single-use invite token is still unredeemed (mirrors
     # `ProfessionalOut.invite_pending`): the person was invited but has never logged in.
     invite_pending: bool = False

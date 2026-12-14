@@ -225,6 +225,46 @@ async def test_manager_still_reads_every_login_email(team_client):
     assert by_email["colleague@example.com"]["delivery_status"] == "sent"
 
 
+async def _add_desk(db, owner):
+    desk = User(
+        tenant_id=owner.tenant_id,
+        name="Desk",
+        email="desk@example.com",
+        password_hash=owner.password_hash,
+        role="secretary",
+    )
+    db.add(desk)
+    await db.commit()
+    return desk
+
+
+async def test_secretary_reads_the_secretaries_list_without_login_emails(team_client):
+    """TASK-123 review C1: the older roster route (`GET /doctor/secretaries`) gives her the same
+    reduced view as `/doctor/team` - names and invite state, never a login e-mail."""
+    c, owner, db, headers, _ = team_client
+    await _add_desk(db, owner)
+    await _make_plain_secretary(db, owner)
+
+    response = await c.get("/doctor/secretaries", headers=headers)
+
+    assert response.status_code == 200, response.text
+    items = response.json()["items"]
+    assert {item["name"] for item in items} == {"Staff", "Desk"}
+    assert all(item["email"] is None for item in items)
+    assert "desk@example.com" not in response.text
+    assert "staff@example.com" not in response.text
+
+
+async def test_manager_still_reads_the_secretaries_login_emails(team_client):
+    c, owner, db, headers, _ = team_client
+    await _add_desk(db, owner)
+
+    response = await c.get("/doctor/secretaries", headers=headers)
+
+    assert response.status_code == 200, response.text
+    assert [item["email"] for item in response.json()["items"]] == ["desk@example.com"]
+
+
 async def test_secretary_cannot_change_any_access(team_client):
     c, owner, db, headers, emails = team_client
     colleague = await _add_colleague(db, owner)

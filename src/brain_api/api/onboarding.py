@@ -604,10 +604,13 @@ async def list_secretaries(
     no completeness state to report — the brain-api `users` table is the whole truth.
 
     Refused (403 `forbidden_role`) to a doctor who is not the clinic's manager: the list is
-    names + e-mails of the clinic's staff (TASK-091 review, owner decision 2026-11-23).
+    names + e-mails of the clinic's staff (TASK-091 review, owner decision 2026-11-23). The
+    secretary reads it without anyone's login e-mail (`email` null), like `GET /doctor/team`
+    (TASK-123, owner decision 2026-12-13: she never sees a colleague's login e-mail).
     """
     if _is_self_only(principal):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "forbidden_role")
+    reveal_contact = principal.role != ROLE_SECRETARY
     rows = (
         await session.scalars(
             select(User)
@@ -620,7 +623,7 @@ async def list_secretaries(
             SecretaryOut(
                 user_id=u.id,
                 name=u.name,
-                email=u.email,
+                email=u.email if reveal_contact else None,
                 invite_pending=u.invite_token_hash is not None,
                 created_at=u.created_at,
             )
@@ -651,9 +654,9 @@ async def invite_secretary(
     becomes bookable. That also means there is no 502 branch here — this endpoint touches
     no sibling service before committing.
 
-    Open to any portal user (doctor, manager, or another secretary): the router-level
-    `require_doctor` admits all three, matching the decision that a secretary has full
-    team management.
+    Only whoever manages the team (`require_team_manager`): never a secretary (TASK-123, owner
+    decision 2026-12-13 - she sees the team but does not manage access) nor a doctor who is
+    not the clinic's manager.
 
     The invite email REUSES secretaria's `professional_invite` template on purpose — its
     copy is already team-generic ("Você foi adicionado(a) à equipe da {clinic_name}...",

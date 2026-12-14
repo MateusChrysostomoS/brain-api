@@ -119,12 +119,17 @@ async def lock_clinic(
     return tenant
 
 
-async def target_member(session: AsyncSession, tenant_id: UUID, user_id: UUID) -> User:
+async def target_member(
+    session: AsyncSession, tenant_id: UUID, user_id: UUID, *, include_removed: bool = False
+) -> User:
+    """The clinic's row locked for update. A removed person (TASK-124 tombstone) does not exist
+    for every team action: 404 like any unknown id. Only the removal itself asks for them
+    (`include_removed=True`) so it can answer "already removed" instead of "not found"."""
+    conditions = [User.id == user_id, User.tenant_id == tenant_id]
+    if not include_removed:
+        conditions.append(User.removed_at.is_(None))
     user = await session.scalar(
-        select(User)
-        .where(User.id == user_id, User.tenant_id == tenant_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
+        select(User).where(*conditions).with_for_update().execution_options(populate_existing=True)
     )
     if user is None:
         raise HTTPException(404, "Team member not found")
@@ -147,6 +152,7 @@ async def authorize_invitation(
             select(func.count(User.id)).where(
                 User.tenant_id == tenant.id,
                 User.access_revoked_at.is_(None),
+                User.removed_at.is_(None),
                 or_(
                     User.requires_password_change.is_(True),
                     User.membership_pending.is_(True),
@@ -187,6 +193,7 @@ async def require_remaining_manager(session: AsyncSession, tenant_id: UUID, targ
             User.tenant_id == tenant_id,
             User.id != target.id,
             User.access_revoked_at.is_(None),
+            User.removed_at.is_(None),
             User.requires_password_change.is_(False),
             User.membership_pending.is_(False),
             or_(
@@ -274,7 +281,9 @@ async def invite_team_member(
         professional_id = UUID(str(remote["professional_id"]))
         if await session.scalar(
             select(User.id).where(
-                User.tenant_id == tenant.id, User.professional_id == professional_id
+                User.tenant_id == tenant.id,
+                User.professional_id == professional_id,
+                User.removed_at.is_(None),
             )
         ):
             raise HTTPException(409, "professional_already_linked")

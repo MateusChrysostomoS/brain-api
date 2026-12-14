@@ -28,7 +28,9 @@ async def list_team(
     session: AsyncSession = Depends(get_session),
 ):
     rows = await session.scalars(
-        select(User).where(User.tenant_id == principal.tenant_id).order_by(User.created_at, User.id)
+        select(User)
+        .where(User.tenant_id == principal.tenant_id, User.removed_at.is_(None))
+        .order_by(User.created_at, User.id)
     )
     reveal = principal.role != ROLE_SECRETARY
     return [team.member_out(user, reveal_contact=reveal) for user in rows]

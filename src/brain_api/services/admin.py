@@ -116,7 +116,7 @@ async def list_tenants(
         for tid, count in (
             await session.execute(
                 select(User.tenant_id, func.count(User.id))
-                .where(User.tenant_id.in_(ids))
+                .where(User.tenant_id.in_(ids), User.removed_at.is_(None))
                 .group_by(User.tenant_id)
             )
         ).all()
@@ -199,7 +199,9 @@ async def get_tenant_detail(session: AsyncSession, tenant_id: UUID) -> AdminTena
     ent = await session.get(Entitlement, tenant_id)
     users_count = (
         await session.scalar(
-            select(func.count()).select_from(User).where(User.tenant_id == tenant_id)
+            select(func.count())
+            .select_from(User)
+            .where(User.tenant_id == tenant_id, User.removed_at.is_(None))
         )
         or 0
     )
@@ -581,11 +583,18 @@ async def list_users(
     Left-joins the tenant so the table can show the clinic name (or "Platform Admin" for
     a null tenant). `password_hash` is never selected into the response shape.
     """
-    total = await session.scalar(select(func.count()).select_from(User)) or 0
+    # TASK-124: a person removed from a clinic (tombstone) is not a user of the platform any more.
+    total = (
+        await session.scalar(
+            select(func.count()).select_from(User).where(User.removed_at.is_(None))
+        )
+        or 0
+    )
     rows = (
         await session.execute(
             select(User, Tenant.clinic_name)
             .outerjoin(Tenant, User.tenant_id == Tenant.id)
+            .where(User.removed_at.is_(None))
             .order_by(User.created_at.desc())
             .offset(skip)
             .limit(limit)

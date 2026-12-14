@@ -399,10 +399,19 @@ async def list_professionals(
 
     linked_users = (
         await session.scalars(
-            select(User).where(User.tenant_id == tenant.id, User.professional_id.is_not(None))
+            select(User)
+            .where(User.tenant_id == tenant.id, User.professional_id.is_not(None))
+            .order_by(User.created_at, User.id)
         )
     ).all()
-    by_professional_id = {str(u.professional_id): u for u in linked_users}
+    # TASK-124: a removed person (tombstone) is no login of the clinic any more. The record they
+    # leave behind is switched off in secretarIA, so it drops out of this roster; a record that
+    # is somehow ON again is still listed (patients can book it) but without a login behind it.
+    live_professional_ids = {str(u.professional_id) for u in linked_users if u.removed_at is None}
+    removed_professional_ids = {
+        str(u.professional_id) for u in linked_users if u.removed_at is not None
+    } - live_professional_ids
+    by_professional_id = {str(u.professional_id): u for u in linked_users if u.removed_at is None}
     if _is_self_only(principal):
         # TASK-091 review (owner, 2026-11-23): a doctor who is not the manager never receives
         # a colleague's e-mail. His own row keeps it (and its invite state); the rest are names.
@@ -415,12 +424,15 @@ async def list_professionals(
 
     items: list[ProfessionalOut] = []
     for prof in remote_professionals:
+        is_active = bool(prof.get("is_active", True))
+        if not is_active and str(prof.get("id")) in removed_professional_ids:
+            continue
         linked = by_professional_id.get(str(prof.get("id")))
         items.append(
             ProfessionalOut(
                 id=str(prof.get("id")),
                 name=prof.get("name", ""),
-                is_active=bool(prof.get("is_active", True)),
+                is_active=is_active,
                 has_calendar=bool(prof.get("has_calendar", False)),
                 has_hours=bool(prof.get("has_hours", False)),
                 has_services=bool(prof.get("has_services", False)),
@@ -490,7 +502,9 @@ async def invite_professional(
     if professional is None or not professional.get("professional_id"):
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "secretaria_unavailable")
     professional_id = UUID(str(professional["professional_id"]))
-    if await session.scalar(select(User.id).where(User.professional_id == professional_id)):
+    if await session.scalar(
+        select(User.id).where(User.professional_id == professional_id, User.removed_at.is_(None))
+    ):
         raise HTTPException(409, "professional_already_linked")
 
     raw_token = secrets.token_urlsafe(32)
@@ -573,7 +587,11 @@ async def bind_self_professional(
         # written on either side yet (an attach is a pure lookup in secretarIA).
         raise HTTPException(status.HTTP_409_CONFLICT, "professional_name_in_use")
     if await session.scalar(
-        select(User.id).where(User.professional_id == professional_id, User.id != user.id)
+        select(User.id).where(
+            User.professional_id == professional_id,
+            User.id != user.id,
+            User.removed_at.is_(None),
+        )
     ):
         raise HTTPException(409, "professional_already_linked")
     user.professional_id = professional_id
@@ -614,7 +632,11 @@ async def list_secretaries(
     rows = (
         await session.scalars(
             select(User)
-            .where(User.tenant_id == principal.tenant_id, User.role == ROLE_SECRETARY)
+            .where(
+                User.tenant_id == principal.tenant_id,
+                User.role == ROLE_SECRETARY,
+                User.removed_at.is_(None),
+            )
             .order_by(User.created_at)
         )
     ).all()

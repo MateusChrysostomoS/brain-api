@@ -182,10 +182,27 @@ async def login(
         raise HTTPException(401, "Credenciais inválidas")
     await clear_login_failures(session, payload.email)
     if account.requires_password_change:
+        from sqlalchemy import select
+
         from brain_api.api.staff_first_access import setup_response
         from brain_api.models import User
 
         user = await session.get(User, account.id)
+        if user is None or user.account_id != account.id:
+            # TASK-124: the account's original row left its clinic (a removed row is no longer
+            # linked to the account) and the person was invited again: the first access is
+            # waiting on the new row, not on the one whose id the account carries.
+            user = await session.scalar(
+                select(User)
+                .where(
+                    User.account_id == account.id,
+                    User.requires_password_change.is_(True),
+                    User.access_revoked_at.is_(None),
+                    User.removed_at.is_(None),
+                )
+                .order_by(User.created_at, User.id)
+                .limit(1)
+            )
         if not user or user.access_revoked_at:
             raise HTTPException(401, "Credenciais inválidas")
         return setup_response(response, user)

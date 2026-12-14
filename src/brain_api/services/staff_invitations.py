@@ -20,6 +20,8 @@ async def invite_existing(
     payload: TeamInviteInput,
     professional_id,
     url: str,
+    *,
+    professional_created: bool | None = None,
 ) -> TeamInviteResult:
     if account.disabled_at:
         raise HTTPException(409, "email_already_registered")
@@ -32,6 +34,7 @@ async def invite_existing(
         is_manager=payload.is_manager,
         is_owner=False,
         professional_id=professional_id,
+        professional_created_by_invite=professional_created,
         password_hash="!account-managed",
         membership_pending=True,
     )

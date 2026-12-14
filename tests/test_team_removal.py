@@ -7,8 +7,8 @@ SQLite, no network); the secretarIA call that hides/shows an agenda record is th
 """
 
 import pathlib
-from datetime import UTC, datetime
-from uuid import uuid4
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
 
 import pytest
 import sqlalchemy as sa
@@ -17,9 +17,10 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from alembic.script import ScriptDirectory
 from pydantic import EmailStr, TypeAdapter
+from sqlalchemy import select
 
 from brain_api.core.security import hash_password
-from brain_api.models import User
+from brain_api.models import StaffAccount, Tenant, User
 from brain_api.services import secretaria_provisioning
 from brain_api.services.team import removed_email
 
@@ -337,3 +338,216 @@ async def test_a_removed_persons_agenda_record_does_not_block_a_new_invitation(
 
     assert response.status_code == 201, response.text
     assert response.json()["member"]["professional_id"] == str(gone.professional_id)
+
+
+# --- B2.4: the invitation remembers whether it created the agenda record ----------------------
+
+
+async def fresh(db, user_id) -> User:
+    """The row as the database has it now (the app and the test share one session)."""
+    return await db.scalar(
+        select(User).where(User.id == UUID(str(user_id))).execution_options(populate_existing=True)
+    )
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [({"created": True}, True), ({"created": False}, False), ({}, None)],
+)
+async def test_invite_stores_whether_it_created_the_agenda_record(
+    team_client, monkeypatch, answer, expected
+):
+    c, _, db, headers, _ = team_client
+
+    async def create(tenant_id, *, name, specialty, about, **kwargs):
+        return {"professional_id": str(uuid4()), **answer}
+
+    monkeypatch.setattr(secretaria_provisioning, "create_professional", create)
+
+    invited = await c.post(
+        "/doctor/team/invites",
+        headers=headers,
+        json={"name": "Dra. Nova", "email": "nova@example.com", "role": "doctor"},
+    )
+
+    assert invited.status_code == 201, invited.text
+    assert (
+        await fresh(db, invited.json()["member"]["user_id"])
+    ).professional_created_by_invite is (expected)
+
+
+async def test_a_secretary_invite_has_no_agenda_record_to_remember(team_client):
+    c, _, db, headers, _ = team_client
+
+    invited = await c.post(
+        "/doctor/team/invites",
+        headers=headers,
+        json={"name": "Desk", "email": "desk@example.com", "role": "secretary"},
+    )
+
+    row = await fresh(db, invited.json()["member"]["user_id"])
+    assert row.professional_id is None
+    assert row.professional_created_by_invite is None
+
+
+@pytest.mark.parametrize("created", [True, False])
+async def test_invite_of_an_existing_account_remembers_the_agenda_record_too(
+    team_client, monkeypatch, created
+):
+    from brain_api.services.staff_accounts import adopt_user
+
+    c, _, db, headers, _ = team_client
+    other = Tenant(clinic_name="Clinic B")
+    db.add(other)
+    await db.flush()
+    person = User(
+        tenant_id=other.id,
+        name="Person B",
+        email="personb@example.com",
+        role="doctor",
+        password_hash=hash_password("PersonalTest9"),
+    )
+    db.add(person)
+    await db.flush()
+    await adopt_user(db, person)
+    await db.commit()
+
+    async def create(tenant_id, *, name, specialty, about, **kwargs):
+        return {"professional_id": str(uuid4()), "created": created}
+
+    monkeypatch.setattr(secretaria_provisioning, "create_professional", create)
+
+    invited = await c.post(
+        "/doctor/team/invites",
+        headers=headers,
+        json={"name": "Person A", "email": person.email, "role": "doctor"},
+    )
+
+    assert invited.status_code == 201, invited.text
+    row = await fresh(db, invited.json()["member"]["user_id"])
+    assert row.membership_pending is True
+    assert row.professional_created_by_invite is created
+
+
+async def never_activated_account(db, *, email="never@example.com", with_clinic=None):
+    """A personal account that never got past its temporary password (what cancelling an
+    invitation leaves behind when the person had no other clinic: the account stays, linked to
+    nothing). `with_clinic` links it to a pending row of that clinic instead."""
+    account = StaffAccount(
+        email=email,
+        name="Never Activated",
+        password_hash=hash_password("OldTemporary1"),
+        requires_password_change=True,
+        temporary_password_expires_at=datetime.now(UTC) - timedelta(minutes=1),
+    )
+    db.add(account)
+    await db.flush()
+    if with_clinic is not None:
+        db.add(
+            User(
+                tenant_id=with_clinic.id,
+                account_id=account.id,
+                name="Never Activated",
+                email=email,
+                role="doctor",
+                password_hash=hash_password("OldTemporary1"),
+                requires_password_change=True,
+                temporary_password_expires_at=datetime.now(UTC) + timedelta(hours=1),
+            )
+        )
+    await db.commit()
+    return account
+
+
+async def test_invite_reuses_a_never_activated_account_instead_of_a_membership_invite(
+    team_client,
+):
+    c, owner, db, headers, emails = team_client
+    await never_activated_account(db)
+
+    invited = await c.post(
+        "/doctor/team/invites",
+        headers=headers,
+        json={"name": "Never", "email": "never@example.com", "role": "secretary"},
+    )
+
+    assert invited.status_code == 201, invited.text
+    member = invited.json()["member"]
+    assert member["access_status"] == "pending_first_access"
+    assert member["has_entered"] is False
+    assert emails[-1]["template"] == "staff_temporary_password"
+    assert emails[-1]["to"] == "never@example.com"
+    row = await fresh(db, member["user_id"])
+    assert row.requires_password_change is True
+    assert row.membership_pending is False
+    assert row.account_id is not None
+    # The OLD temporary password is dead; the NEW one lets the person in to choose a password.
+    credentials = {"email": "never@example.com"}
+    old = await c.post("/auth/account/login", json={**credentials, "password": "OldTemporary1"})
+    assert old.status_code == 401
+    temporary = emails[-1]["variables"]["temporary_password"]
+    login = await c.post("/auth/account/login", json={**credentials, "password": temporary})
+    assert login.status_code == 200, login.text
+    assert login.json()["requires_password_change"] is True
+    done = await c.post(
+        "/auth/first-access/complete",
+        headers={"Authorization": f"Bearer {login.json()['access_token']}"},
+        json={"new_password": "PersonalTest9"},
+    )
+    assert done.status_code == 200, done.text
+    final = await c.post("/auth/account/login", json={**credentials, "password": "PersonalTest9"})
+    assert final.status_code == 200, final.text
+    assert [m["tenant_id"] for m in final.json()["memberships"]] == [str(owner.tenant_id)]
+
+
+async def test_invite_to_an_activated_account_still_uses_the_membership_invite(team_client):
+    from brain_api.services.staff_accounts import adopt_user
+
+    c, _, db, headers, emails = team_client
+    other = Tenant(clinic_name="Clinic B")
+    db.add(other)
+    await db.flush()
+    person = User(
+        tenant_id=other.id,
+        name="Person B",
+        email="personb@example.com",
+        role="doctor",
+        password_hash=hash_password("PersonalTest9"),
+    )
+    db.add(person)
+    await db.flush()
+    await adopt_user(db, person)
+    await db.commit()
+
+    invited = await c.post(
+        "/doctor/team/invites",
+        headers=headers,
+        json={"name": "Person A", "email": person.email, "role": "secretary"},
+    )
+
+    assert invited.status_code == 201, invited.text
+    assert emails[-1]["template"] == "staff_membership_invite"
+    row = await fresh(db, invited.json()["member"]["user_id"])
+    assert row.membership_pending is True
+    assert row.requires_password_change is False
+
+
+async def test_invite_to_a_never_activated_account_with_another_clinic_uses_the_membership_invite(
+    team_client,
+):
+    c, _, db, headers, emails = team_client
+    other = Tenant(clinic_name="Clinic B")
+    db.add(other)
+    await db.flush()
+    account = await never_activated_account(db, with_clinic=other)
+
+    invited = await c.post(
+        "/doctor/team/invites",
+        headers=headers,
+        json={"name": "Never", "email": account.email, "role": "secretary"},
+    )
+
+    assert invited.status_code == 201, invited.text
+    assert emails[-1]["template"] == "staff_membership_invite"
+    row = await fresh(db, invited.json()["member"]["user_id"])
+    assert row.membership_pending is True

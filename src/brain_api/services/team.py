@@ -248,6 +248,62 @@ async def deliver_first_access(
     return TeamInviteResult(member=member_out(user), delivery_status=user.invite_delivery_status)
 
 
+async def _invite_never_activated_account(
+    session: AsyncSession,
+    account: StaffAccount,
+    tenant: Tenant,
+    payload: TeamInviteInput,
+    professional_id: UUID | None,
+    professional_created: bool | None,
+    url: str,
+) -> TeamInviteResult | None:
+    """First-access invitation of a personal account that never got past its temporary password
+    and is linked to no clinic (TASK-124): a new row of this clinic on that same account, a fresh
+    72 h temporary password (the old one stops working) and the usual first-access e-mail.
+
+    `None` when the account is not in that state (any more, once locked): the caller then
+    invites it the usual way. The caller holds the clinic lock; with no row on the account there
+    is no other lock holder to cross with."""
+    account = await session.scalar(
+        select(StaffAccount)
+        .where(StaffAccount.id == account.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if (
+        account is None
+        or account.disabled_at
+        or not account.requires_password_change
+        or await session.scalar(select(User.id).where(User.account_id == account.id).limit(1))
+    ):
+        return None
+    password = generate_temporary_password()
+    password_hash = hash_password(password)
+    expires_at = datetime.now(UTC) + timedelta(hours=72)
+    user = User(
+        tenant_id=tenant.id,
+        account_id=account.id,
+        name=payload.name,
+        email=account.email,
+        role=payload.role,
+        is_manager=payload.is_manager,
+        is_owner=False,
+        professional_id=professional_id,
+        professional_created_by_invite=professional_created,
+        password_hash=password_hash,
+        requires_password_change=True,
+        temporary_password_expires_at=expires_at,
+    )
+    session.add(user)
+    account.password_hash = password_hash
+    account.temporary_password_expires_at = expires_at
+    account.credential_version += 1
+    await session.commit()
+    await session.refresh(user)
+    onboarding_sync.invalidate_config_status(tenant.id)
+    return await deliver_first_access(session, user, tenant, password, url)
+
+
 async def invite_team_member(
     session: AsyncSession, principal: Principal, payload: TeamInviteInput
 ) -> TeamInviteResult:
@@ -272,6 +328,9 @@ async def invite_team_member(
     if existing and (not get_settings().STAFF_MULTI_CLINIC_ENABLED or account is None):
         raise HTTPException(409, "email_already_registered")
     professional_id = None
+    # TASK-124: did THIS invitation create the agenda record (secretarIA `created`)? Cancelling
+    # the invitation later switches off only a record that was created for it. None = unknown.
+    professional_created: bool | None = None
     if payload.role == "doctor":
         remote = await secretaria_provisioning.create_professional(
             tenant.id, name=payload.name, specialty=payload.specialty, about=None, interactive=True
@@ -279,6 +338,8 @@ async def invite_team_member(
         if not remote or not remote.get("professional_id"):
             raise HTTPException(502, "secretaria_unavailable")
         professional_id = UUID(str(remote["professional_id"]))
+        created = remote.get("created")
+        professional_created = created if isinstance(created, bool) else None
         if await session.scalar(
             select(User.id).where(
                 User.tenant_id == tenant.id,
@@ -293,7 +354,26 @@ async def invite_team_member(
         from brain_api.services.staff_invitations import invite_existing
 
         try:
-            return await invite_existing(session, account, tenant, payload, professional_id, url)
+            credentials_enabled = get_settings().STAFF_ACCOUNT_CREDENTIALS_ENABLED
+            if account.requires_password_change and credentials_enabled:
+                # TASK-124: an account that never got past its temporary password and has no
+                # clinic left (the invitation that created it was cancelled) cannot accept a
+                # membership invitation - it has no password of its own yet. Invite it the
+                # first-access way, on the same account.
+                first_access = await _invite_never_activated_account(
+                    session, account, tenant, payload, professional_id, professional_created, url
+                )
+                if first_access is not None:
+                    return first_access
+            return await invite_existing(
+                session,
+                account,
+                tenant,
+                payload,
+                professional_id,
+                url,
+                professional_created=professional_created,
+            )
         except IntegrityError:
             await session.rollback()
             raise HTTPException(409, "email_already_registered") from None
@@ -305,6 +385,7 @@ async def invite_team_member(
         role=payload.role,
         is_manager=payload.is_manager,
         professional_id=professional_id,
+        professional_created_by_invite=professional_created,
         password_hash=hash_password(password),
         requires_password_change=True,
         temporary_password_expires_at=datetime.now(UTC) + timedelta(hours=72),

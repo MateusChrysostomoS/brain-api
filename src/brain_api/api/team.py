@@ -6,9 +6,10 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from brain_api.api.deps import Principal, require_team_manager
+from brain_api.api.deps import Principal, require_team_manager, require_team_reader
 from brain_api.core.database import get_session
 from brain_api.models import User
+from brain_api.models.user import ROLE_SECRETARY
 from brain_api.schemas.team import (
     TeamInviteInput,
     TeamInviteResult,
@@ -23,13 +24,14 @@ router = APIRouter(prefix="/doctor/team", tags=["team"])
 
 @router.get("", response_model=list[TeamMember])
 async def list_team(
-    principal: Principal = Depends(require_team_manager),
+    principal: Principal = Depends(require_team_reader),
     session: AsyncSession = Depends(get_session),
 ):
     rows = await session.scalars(
         select(User).where(User.tenant_id == principal.tenant_id).order_by(User.created_at, User.id)
     )
-    return [team.member_out(user) for user in rows]
+    reveal = principal.role != ROLE_SECRETARY
+    return [team.member_out(user, reveal_contact=reveal) for user in rows]
 
 
 @router.post("/invites", response_model=TeamInviteResult, status_code=201)

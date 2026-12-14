@@ -34,7 +34,9 @@ def can_manage_team(user: User) -> bool:
     )
 
 
-def member_out(user: User) -> TeamMember:
+def member_out(user: User, *, reveal_contact: bool = True) -> TeamMember:
+    """`reveal_contact=False` (the secretary's read, TASK-123) hides the login e-mail and whether a
+    first-access mail went out; names, roles and the access state stay."""
     state = (
         "revoked"
         if user.access_revoked_at
@@ -47,13 +49,13 @@ def member_out(user: User) -> TeamMember:
     return TeamMember(
         user_id=user.id,
         name=user.name,
-        email=user.email,
+        email=user.email if reveal_contact else None,
         role=user.role,
         is_manager=user.is_manager,
         is_owner=user.is_owner,
         professional_id=user.professional_id,
         access_status=state,
-        delivery_status=user.invite_delivery_status,
+        delivery_status=user.invite_delivery_status if reveal_contact else "not_requested",
         access_version=user.credential_version,
     )
 

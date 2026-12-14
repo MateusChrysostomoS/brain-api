@@ -34,7 +34,8 @@ class TeamInviteInput(BaseModel):
 class TeamMember(BaseModel):
     user_id: UUID
     name: str
-    email: str
+    # None only in the secretary's read of the list (TASK-123): she never gets login e-mails.
+    email: str | None
     role: TeamRole
     is_manager: bool
     is_owner: bool

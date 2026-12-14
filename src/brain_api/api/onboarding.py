@@ -409,6 +409,9 @@ async def list_professionals(
         by_professional_id = {
             pid: u for pid, u in by_professional_id.items() if str(u.id) == principal.user_id
         }
+    # TASK-123 (owner, 2026-12-13): the secretary sees the roster like the manager but never a
+    # login e-mail — she cannot change anyone's access, so she has no use for them.
+    reveal_email = principal.role != "secretary"
 
     items: list[ProfessionalOut] = []
     for prof in remote_professionals:
@@ -422,7 +425,7 @@ async def list_professionals(
                 has_hours=bool(prof.get("has_hours", False)),
                 has_services=bool(prof.get("has_services", False)),
                 complete=bool(prof.get("complete", False)),
-                linked_user_email=linked.email if linked else None,
+                linked_user_email=linked.email if linked and reveal_email else None,
                 invite_pending=bool(linked and linked.invite_token_hash is not None),
             )
         )

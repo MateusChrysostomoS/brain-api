@@ -213,3 +213,72 @@ async def test_manager_who_also_attends_gets_his_agenda(client, monkeypatch):
 
     assert response.status_code == 200, response.text
     assert str(await _professional_of(OWNER_B_EMAIL)) == existing_own_row
+
+
+# --- TASK-123: the secretary reads the roster without anyone's login e-mail -----------------
+
+SECRETARY_EMAIL = "t123.secretary@a.com"
+
+
+async def _secretary_token(client) -> str:
+    admin_token = await _token(client, ADMIN_EMAIL, ADMIN_PASSWORD)
+    tenant_a_id = (await _tenant_ids(client, admin_token))[CLINIC_A]
+    response = await client.post(
+        "/admin/users",
+        headers=_bearer(admin_token),
+        json={
+            "email": SECRETARY_EMAIL,
+            "name": "Desk",
+            "password": "staffpass1",
+            "role": "secretary",
+            "tenant_id": tenant_a_id,
+        },
+    )
+    assert response.status_code == 201, response.text
+    return await _token(client, SECRETARY_EMAIL, "staffpass1")
+
+
+async def _mark_invite_pending(email: str) -> None:
+    from brain_api.models import User
+
+    gen = await _db_session()
+    db = await gen.__anext__()
+    user = await db.scalar(select(User).where(User.email == email))
+    user.invite_token_hash = "0" * 64
+    await db.commit()
+    await gen.aclose()
+
+
+@pytest.mark.usefixtures("secretaria_onboarding_client")
+async def test_secretary_gets_the_roster_without_login_emails(client, monkeypatch):
+    _roster(monkeypatch)
+    await _plain_doctor_token(client, linked=True)
+    await _mark_invite_pending(STAFF_EMAIL)
+    token = await _secretary_token(client)
+
+    response = await client.get("/doctor/professionals", headers=_bearer(token))
+
+    assert response.status_code == 200, response.text
+    by_id = {item["id"]: item for item in response.json()["items"]}
+    assert set(by_id) == {str(OWNER_A_PROFESSIONAL_ID), str(STAFF_PROFESSIONAL_ID)}
+    assert all(item["linked_user_email"] is None for item in by_id.values())
+    assert by_id[str(STAFF_PROFESSIONAL_ID)]["invite_pending"] is True
+    assert OWNER_A_EMAIL not in response.text
+    assert STAFF_EMAIL not in response.text
+
+
+@pytest.mark.usefixtures("secretaria_onboarding_client")
+async def test_secretary_never_gets_emails_in_the_inactive_roster_either(client, monkeypatch):
+    async def all_rows(tenant_id):
+        return [{"id": str(OWNER_A_PROFESSIONAL_ID), "name": "Owner A", "is_active": False}]
+
+    monkeypatch.setattr(secretaria_provisioning, "get_professionals", all_rows, raising=False)
+    token = await _secretary_token(client)
+
+    response = await client.get(
+        "/doctor/professionals?include_inactive=true", headers=_bearer(token)
+    )
+
+    assert response.status_code == 200, response.text
+    assert OWNER_A_EMAIL not in response.text
+

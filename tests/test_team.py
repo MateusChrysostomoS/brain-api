@@ -157,10 +157,99 @@ async def test_team_management_restricted_and_clinic_scoped(team_client):
 
 
 async def test_secretary_cannot_grant_access_even_with_inconsistent_owner_flag(team_client):
+    # TASK-123: she now READS the team (without anyone's login e-mail); granting stays refused.
     c, owner, db, headers, emails = team_client
     owner.role = "secretary"
     await db.commit()
-    assert (await c.get("/doctor/team", headers=headers)).status_code == 403
+    listed = await c.get("/doctor/team", headers=headers)
+    assert listed.status_code == 200
+    assert all(row["email"] is None for row in listed.json())
+    invited = await c.post(
+        "/doctor/team/invites",
+        headers=headers,
+        json={"name": "Desk", "email": "desk@example.com", "role": "secretary"},
+    )
+    assert invited.status_code == 403
+    assert invited.json()["detail"] == "team_manager_required"
+    assert not emails
+
+
+async def _add_colleague(db, owner, *, email="colleague@example.com", delivery="sent"):
+    colleague = User(
+        tenant_id=owner.tenant_id,
+        name="Colleague",
+        email=email,
+        password_hash=owner.password_hash,
+        role="doctor",
+    )
+    colleague.invite_delivery_status = delivery
+    db.add(colleague)
+    await db.commit()
+    return colleague
+
+
+async def _make_plain_secretary(db, owner):
+    owner.role = "secretary"
+    owner.is_owner = False
+    owner.is_manager = False
+    await db.commit()
+
+
+async def test_secretary_reads_the_team_without_login_emails(team_client):
+    """TASK-123: the secretary sees the Equipe like the manager — names, roles, access state —
+    but never a colleague's (or her own) login e-mail, nor whether a first-access mail went out."""
+    c, owner, db, headers, _ = team_client
+    await _add_colleague(db, owner)
+    await _make_plain_secretary(db, owner)
+
+    response = await c.get("/doctor/team", headers=headers)
+
+    assert response.status_code == 200, response.text
+    rows = response.json()
+    assert {row["name"] for row in rows} == {"Staff", "Colleague"}
+    assert all(row["email"] is None for row in rows)
+    assert all(row["delivery_status"] == "not_requested" for row in rows)
+    assert "colleague@example.com" not in response.text
+    assert "staff@example.com" not in response.text
+
+
+async def test_manager_still_reads_every_login_email(team_client):
+    c, owner, db, headers, _ = team_client
+    await _add_colleague(db, owner)
+
+    response = await c.get("/doctor/team", headers=headers)
+
+    assert response.status_code == 200, response.text
+    by_email = {row["email"]: row for row in response.json()}
+    assert set(by_email) == {"staff@example.com", "colleague@example.com"}
+    assert by_email["colleague@example.com"]["delivery_status"] == "sent"
+
+
+async def test_secretary_cannot_change_any_access(team_client):
+    c, owner, db, headers, emails = team_client
+    colleague = await _add_colleague(db, owner)
+    await _make_plain_secretary(db, owner)
+
+    attempts = [
+        c.post(
+            "/doctor/team/invites",
+            headers=headers,
+            json={"name": "Desk", "email": "desk@example.com", "role": "secretary"},
+        ),
+        c.patch(
+            f"/doctor/team/{colleague.id}/management", headers=headers, json={"is_manager": True}
+        ),
+        c.post(f"/doctor/team/{colleague.id}/revoke", headers=headers),
+        c.post(
+            f"/doctor/team/{colleague.id}/restore", headers=headers, json={"expected_version": 0}
+        ),
+        c.post(f"/doctor/team/{colleague.id}/first-access/resend", headers=headers),
+    ]
+    for attempt in attempts:
+        response = await attempt
+        assert response.status_code == 403, response.text
+        assert response.json()["detail"] == "team_manager_required"
+    assert not emails
 
 
 async def test_resend_changes_generation_and_old_password_is_invalid(team_client):

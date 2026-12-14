@@ -2259,7 +2259,7 @@ accepts owner OR secretary.
 
 | method | path | notes |
 |---|---|---|
-| `GET` | `/doctor/professionals` | Proxies secretaria's config-status `professionals[]` (§16.5), joined with the LOCAL `users.professional_id` linkage (email + whether an invite is still pending, i.e. `invite_token_hash is not null`). Runs `refresh_config_status` first. `200 {items: [{id, name, is_active, has_calendar, has_hours, has_services, complete, linked_user_email, invite_pending}]}` |
+| `GET` | `/doctor/professionals` | Proxies secretaria's config-status `professionals[]` (§16.5), joined with the LOCAL `users.professional_id` linkage (email + whether an invite is still pending, i.e. `invite_token_hash is not null`). Runs `refresh_config_status` first. A doctor who is not the manager gets `linked_user_email` only on his own row (TASK-091); the `secretary` gets it `null` on every row, `invite_pending` kept (TASK-123). `200 {items: [{id, name, is_active, has_calendar, has_hours, has_services, complete, linked_user_email, invite_pending}]}` |
 | `POST` | `/doctor/professionals/invites` | Body `{name, email, specialty?}`. `409 email_already_registered`. Creates-or-attaches the secretaria professional (`secretaria_provisioning.create_professional` — `None`/error ⇒ `502 secretaria_unavailable`, a foreground write the doctor is waiting on), then a local `doctor` `User` bound to it (`professional_id` set; `is_owner`/`is_manager` left at their `false` default — an invited professional is neither), mints a single-use invite token (`INVITE_TOKEN_EXPIRE_HOURS`, §7), sends the fail-soft `professional_invite` email. `201 {professional_id, user_id, invite_link}` — `invite_link` is ALWAYS present (even if the email failed) so the caller can share it manually |
 | `POST` | `/doctor/professionals/self` | Body `{name?, specialty?}` (`name` defaults to the caller's own user name, then the clinic name). `409 already_bound` if the caller already has a `professional_id`. `403 secretary_cannot_be_professional` for a `secretary` — the only route that WRITES `professional_id`, so it is the one that would make a receptionist bookable. Same secretaria create-or-attach as above (`502` on failure); sets `professional_id` on the CALLER'S OWN user row (owner or staff). `200 {professional_id, created}` |
 | `GET` | `/doctor/secretaries` | The tenant's `secretary` users. Purely LOCAL — a secretary has no row in secretaria's `professionals`, so there is no config-status join and no completeness state. `200 {items: [{user_id, name, email, invite_pending, created_at}]}` |
@@ -2367,8 +2367,11 @@ the normal session. Personal password must differ from temporary and fit bcrypt'
 72-byte ceiling. Temporary passwords expire in 72 hours. Existing accounts and
 already-issued legacy invite links are not forced into the new flow.
 
-`GET /doctor/team`, `POST /doctor/team/invites`, and per-user management/resend/revoke
-routes require live management of the caller's clinic. Inputs admit `doctor`,
+`POST /doctor/team/invites` and the per-user management/resend/revoke/restore routes
+require live management of the caller's clinic (`403 team_manager_required`).
+`GET /doctor/team` also admits the clinic's `secretary` (TASK-123, `require_team_reader`):
+she sees the same rows with `email: null` and `delivery_status: "not_requested"` on every
+row (her own included) — names, roles and access state only; every write still refuses her. Inputs admit `doctor`,
 `manager`, `secretary`; only doctors may optionally carry management. No ownership
 transfer, cross-clinic email association, or credential in a response. Owner/last
 active manager are protected. Revocation preserves appointments/professional data.

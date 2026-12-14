@@ -141,6 +141,15 @@ def require_team_manager(p: Principal = Depends(get_current_principal)) -> Princ
     return p
 
 
+def require_team_reader(p: Principal = Depends(get_current_principal)) -> Principal:
+    """Who may READ the clinic's team list (TASK-123): whoever manages the team, plus the secretary,
+    who sees the Equipe like the manager but changes no access. Every write stays on
+    `require_team_manager`."""
+    if p.role == ROLE_SECRETARY and p.tenant_id is not None:
+        return p
+    return require_team_manager(p)
+
+
 def require_role(*allowed: str):
     """Dependency factory: 403 unless the caller's role is allowed."""
 

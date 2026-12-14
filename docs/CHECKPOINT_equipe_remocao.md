@@ -88,12 +88,17 @@ Teste de auditoria: `test_removed_row_is_invisible_to_every_listing`.
 
 ## Limites conhecidos (não é defeito)
 
-- **Já revogados antes do deploy** (ex.: o Dr. Davi) não têm `professional_hidden_at` e **continuam oferecidos ao paciente** até serem removidos (remover sempre desliga quem já entrou) ou até "Devolver acesso" + revogar de novo.
+- **Já revogados antes do deploy** (ex.: o Dr. Davi) não têm `professional_hidden_at` e **continuam oferecidos ao paciente** até serem removidos (remover sempre desliga quem já entrou) ou desligados pela API do Hub da
+  secretarIA. O atalho "Devolver acesso" + revogar de novo também esconde, mas **reabre o acesso da pessoa por alguns segundos**: evitar.
 - O apagamento **e a exportação** por e-mail da LGPD (`services/privacy.py`) não acham lápides (o e-mail virou `removed-<id>@example.com`; o nome e a função ficam por decisão do desenho, como histórico).
   A lápide só é alcançável pelo id da linha (admin). Apagar o nome de quem saiu é outra tarefa.
 - Revogar e remover seguram a trava da clínica (e, ao remover, a da conta) durante a chamada à secretarIA (`SECRETARIA_TIMEOUT_SECONDS`, padrão 10 s); o religar do "Devolver acesso" segura só a trava da linha.
-  Não achamos ciclo de travas por leitura (conta → clínica → linha em remover/devolver/reenviar; clínica → conta só em convidar quem nunca entrou, onde a conta não tem linha). A repetição em Postgres de
-  verdade está em `tasks/TASK-124/results/postgres-rehearsal.md`; nenhuma das duas é prova formal.
+  Ordem de travas lida sem ciclo (conta → clínica → linha em remover/devolver/reenviar; clínica → linha em revogar; clínica → conta só em convidar quem nunca entrou, onde a conta não tem linha) e **medida em
+  Postgres de verdade** (banco descartável; `tests/test_team_removal_postgres.py`, 48 testes, opt-in por `STAFF_TEST_POSTGRES_URL`): ~180 operações simultâneas, **nenhum deadlock, nenhum erro de banco
+  inesperado, nenhum estado quebrado**; quem chega em segundo espera a vez ou recebe 404/409 limpo. O que isso custa, medido com a secretarIA falsa demorando 1,2 s: **toda a equipe da clínica** (convidar,
+  remover, revogar, devolver, reenviar) espera em fila atrás da chamada; a trava da **conta pessoal** liga clínicas (uma remoção lenta atrasa o convite do mesmo e-mail em outra clínica); um "Remover" que
+  chega durante a 2ª fase do "Devolver acesso" faz a fila da clínica andar atrás do Devolver. O teto por elo é `SECRETARIA_TIMEOUT_SECONDS` (10 s). Outras clínicas, com outras pessoas, não esperam.
+  Relatório: `tasks/TASK-124/results/postgres-rehearsal.md`.
 - `last_manager_protected` no `DELETE` não é alcançável por HTTP (quem pede já é um gestor funcionando); é defesa em profundidade e tem teste de serviço. Dono tentando se remover recebe
   `clinic_owner_protected` (a checagem do dono vem antes de `cannot_remove_self`); os dois são 409.
 - As consultas futuras de quem foi revogado/removido ficam na agenda (o desligamento não cancela nada). Quem já tem consulta marcada e quer remarcar sozinho pode precisar da equipe (ver
@@ -106,7 +111,13 @@ Teste de auditoria: `test_removed_row_is_invisible_to_every_listing`.
   que a outra clínica ainda espera deixa de abrir o login (`401`), porque o primeiro acesso é reconhecido só pela linha com `requires_password_change` (a da clínica que cancelou). Saída: "esqueci minha
   senha" e depois aceitar o convite. Já acontecia ao **revogar** e a remoção virou um segundo caminho. Corrigir mexe em como o núcleo de identidade reconhece o primeiro acesso (login, token de
   configuração, troca de senha): tarefa à parte, com revisão. Teste que prova o buraco: `tests/test_tester_team_journeys.py::test_j1_cancelling_one_of_two_pending_invitations_does_not_strand_the_other`
-  (`xfail(strict)`: fica vermelho no dia em que alguém corrigir, para tirar a marca).
+  (`xfail(strict)`: fica vermelho no dia em que alguém corrigir, para tirar a marca). Reproduzido também em Postgres de verdade, nos dois caminhos (cancelar e revogar): `tests/test_team_removal_postgres.py::
+  test_c_d1_...` (também `xfail(strict)`); a saída "esqueci minha senha" funciona no Postgres (2 testes verdes).
+- **Duas clínicas convidando, no mesmo instante, o mesmo e-mail novo** (medido em Postgres): uma é aceita e a outra recebe `409 email_already_registered`, mas a secretarIA **já tinha criado** o cadastro de agenda
+  da segunda: sobra um cadastro de médico sem ninguém por trás naquela clínica. **Já era assim antes desta tarefa** (o convite cria o cadastro na secretarIA e só depois grava a pessoa; conferido no commit-base
+  `ddd830d`); rara (mesmo instante) e não medida na caminhada aleatória. Limpar (desligar o cadastro órfão quando o 409 sai) seria uma tarefa à parte.
+- **Escolher a senha no instante em que o convite é cancelado**: vence quem pegar a conta primeiro. Se foi a senha, a conta fica ativa e **sem clínica** (login `200` com lista vazia, como quem foi removido e só
+  tinha aquela clínica); se foi o cancelamento, o login dá `401` e a senha provisória já está morta. Nunca fica estado pela metade.
 - `GET /doctor/team` devolve os convidados (nome e função, sem e-mail) também à secretária; esconder "Convites aguardando" dela é papel do Portal (feito: só gestor).
 - Cancelar um convite **não devolve** o limite diário de convites (20 por pessoa, 40 por clínica; `429 team_invite_rate_limit`). Já era assim; convidar e cancelar em ciclo pode travar o gestor até o dia seguinte.
 - Remover não toca o vínculo com o PreCheck nem sessões que o PreCheck já emitiu (igual a revogar hoje): vivem no prazo dele. A pessoa removida não abre novo acesso ao PreCheck pelo brain-api.
@@ -120,5 +131,8 @@ a recusa de um `200` que diz o contrário do pedido, revisão R2),
 Testador independente (122 testes, dados inventados, sem rede): `tests/test_tester_world.py` (auxiliar), `test_tester_team_journeys.py` (60: convidar/cancelar, revogar/devolver, duas clínicas, proteções, falha
 fechada, autorização), `test_tester_team_invisibility.py` (11: ninguém removido aparece em lista, contagem ou leitura interna), `test_tester_migration_0050.py` (4), `test_tester_secretaria_client.py` (38: o
 cliente real contra HTTP simulado) e `test_tester_random_walk.py` (9: caminhada aleatória com invariantes). Levam ~3,5 min; relatório em `tasks/TASK-124/results/tester-brain-api.md`.
+Ensaio em Postgres de verdade (**opt-in**): `tests/test_team_removal_postgres.py` (48; pula inteiro sem `STAFF_TEST_POSTGRES_URL`; só aceita host local e banco `task057_*`; não faz TRUNCATE; **não rodar junto**
+de `test_staff_account_postgres.py` nem de `test_team_restore_postgres.py` no mesmo banco, que fazem TRUNCATE): 46 passam + 2 `xfail(strict)` (D1); leva 40–75 s; relatório em
+`tasks/TASK-124/results/postgres-rehearsal.md`.
 Comando: `.\.venv\Scripts\python.exe -m pytest <arquivos> -p no:cacheprovider -q`; lint só nos arquivos tocados (`ruff check`, nunca `ruff format .`).
 Rodada inteira e falhas já existentes na base: `tasks/TASK-124/results/baseline.md` e `final-validation.md`.

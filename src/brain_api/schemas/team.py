@@ -43,6 +43,13 @@ class TeamMember(BaseModel):
     access_status: Literal["pending_first_access", "active", "revoked"]
     delivery_status: DeliveryStatus
     access_version: int
+    # TASK-124: False until the person entered the Portal and created the password - the Equipe
+    # screen lists such an invitee apart ("Convites aguardando"), not among the team.
+    has_entered: bool = True
+    # Only the answer of `POST .../restore`: the access came back but the doctor's agenda record
+    # was NOT switched back on - "refused" (the clinic's plan has no seat) or "unavailable"
+    # (secretarIA could not be reached). None everywhere else.
+    professional_reactivation: Literal["refused", "unavailable"] | None = None
 
 
 class TeamInviteResult(BaseModel):

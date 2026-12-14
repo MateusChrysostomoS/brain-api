@@ -34,6 +34,23 @@ def can_manage_team(user: User) -> bool:
     )
 
 
+def has_entered(user: User) -> bool:
+    """The person went through the Portal's first access in THIS clinic: no temporary password
+    to change, no membership invitation to accept, no legacy invite link left (TASK-124). Until
+    then the Equipe screen lists them apart, as a pending invitation, not as part of the team."""
+    return not (user.requires_password_change or user.membership_pending or user.invite_token_hash)
+
+
+def removed_email(user_id: UUID) -> str:
+    """What a removed person's row carries in place of their e-mail (TASK-124).
+
+    Syntactically valid for `EmailStr` (every response model that could list the row accepts
+    it), on the reserved `example.com` domain (mail to it is never delivered), and unique per row
+    (so `uq_users_tenant_email` and `uq_users_unlinked_email` keep holding). The real address is
+    free for a new invitation the moment the row is removed."""
+    return f"removed-{user_id}@example.com"
+
+
 def member_out(user: User, *, reveal_contact: bool = True) -> TeamMember:
     """`reveal_contact=False` (the secretary's read, TASK-123) hides the login e-mail and whether a
     first-access mail went out; names, roles and the access state stay."""
@@ -57,6 +74,7 @@ def member_out(user: User, *, reveal_contact: bool = True) -> TeamMember:
         access_status=state,
         delivery_status=user.invite_delivery_status if reveal_contact else "not_requested",
         access_version=user.credential_version,
+        has_entered=has_entered(user),
     )
 
 

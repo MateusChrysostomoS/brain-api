@@ -114,6 +114,20 @@ class User(Base):
     access_revoked_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # TASK-124 (migration 0050). The person was removed from THIS clinic: the row is kept as a
+    # tombstone for the history (name, role, the link to the agenda record, dates) while the
+    # identity is freed - `email` swapped for `services.team.removed_email`, `account_id` and the
+    # credentials dropped. A tombstone is invisible to every list, count and lookup of the clinic.
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Set when revoking this doctor's access ALSO switched an active agenda record off in
+    # secretarIA, so giving the access back knows to switch it on again. NULL otherwise: nothing
+    # was hidden by the revocation (or the clinic had already turned the record off by choice).
+    professional_hidden_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # Did the INVITATION create the agenda record (secretarIA's `created`)? Only such a record is
+    # switched off when the invitation is cancelled. NULL = a row written before the column.
+    professional_created_by_invite: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     membership_pending: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=text("false")
     )

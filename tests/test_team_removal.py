@@ -8,6 +8,7 @@ SQLite, no network); the secretarIA call that hides/shows an agenda record is th
 
 import pathlib
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
@@ -20,6 +21,7 @@ from fastapi import HTTPException
 from pydantic import EmailStr, TypeAdapter
 from sqlalchemy import func, select
 
+import brain_api.api.internal as internal_api
 from brain_api.core.security import hash_password, verify_password
 from brain_api.models import StaffAccount, StaffMembershipInvite, Tenant, User
 from brain_api.services import secretaria_provisioning
@@ -1355,3 +1357,117 @@ async def test_removed_person_with_no_other_clinic_gets_a_clean_refusal(
     assert body["selection_state"] == "selection_required"
     for email in ("legacy@example.com", "invited@example.com"):
         assert answers[(email, "/auth/account/login")] == (401, {"detail": "Credenciais inválidas"})
+
+
+# --- B2.7: notices and internal reads skip the revoked and the removed ------------------------
+
+
+def pair_key(monkeypatch):
+    """Let the test call the secretarIA-only routes: the pair key is the internal gate."""
+    fake = SimpleNamespace(SECRETARIA_API_KEY="pair-key", SECRETARIA_API_KEY_PREVIOUS="")
+    monkeypatch.setattr(internal_api, "get_settings", lambda: fake)
+    return {"X-Internal-Api-Key": "pair-key"}
+
+
+async def test_professional_emails_skip_revoked_and_removed(team_client, monkeypatch):
+    c, owner, db, headers, _ = team_client
+    key = pair_key(monkeypatch)
+    await add_member(db, owner, email="active@example.com")
+    await add_member(db, owner, email="revoked@example.com", access_revoked_at=datetime.now(UTC))
+    gone = await add_tombstone(db, owner)
+    ghost = await add_tombstone(db, owner, revoked=False)  # removed, but not revoked
+    # Someone who has not entered yet is still somebody secretarIA may mail: as before.
+    await add_member(
+        db, owner, email="invitee@example.com", password=None, requires_password_change=True
+    )
+
+    response = await c.get(f"/internal/tenants/{owner.tenant_id}/professional-emails", headers=key)
+
+    assert response.status_code == 200, response.text
+    assert {item["email"] for item in response.json()["items"]} == {
+        "active@example.com",
+        "invitee@example.com",
+    }
+    for row in (gone, ghost):
+        assert removed_email(row.id) not in response.text
+        assert str(row.professional_id) not in response.text
+
+
+async def test_staff_roles_and_active_managers_ignore_removed(team_client, monkeypatch):
+    from brain_api.services import team as team_service
+
+    c, owner, db, headers, _ = team_client
+    key = pair_key(monkeypatch)
+    # Not revoked on purpose: only `removed_at` keeps these two out.
+    await add_tombstone(db, owner, revoked=False, role="secretary", professional_id=None)
+    ghost_manager = await add_tombstone(db, owner, revoked=False, role="manager", is_manager=True)
+
+    roles = await team_service.active_staff_roles(db, owner.tenant_id)
+    managers = await team_service.active_managers(db, owner.tenant_id)
+    answer = await c.get(f"/internal/tenants/{owner.tenant_id}/staff-roles", headers=key)
+
+    assert roles == ["doctor"]
+    assert [m.id for m in managers] == [owner.id]
+    assert ghost_manager.id not in [m.id for m in managers]
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["roles"] == ["doctor"]
+
+
+async def test_removed_row_is_invisible_to_every_listing(team_client, monkeypatch):
+    """The audit: every route that lists people, with one removed row that is ALSO revoked (what
+    `remove_member` leaves) and one that is removed only. Neither may show up anywhere."""
+    c, owner, db, headers, _ = team_client
+    key = pair_key(monkeypatch)
+    admin = await admin_headers(c, db)
+    await add_member(db, owner, password=None, name="Pessoa Que Fica Sintetica")
+    await add_member(
+        db, owner, password=None, role="secretary", professional_id=None, name="Secretaria Fica"
+    )
+    account = StaffAccount(
+        email="ghost-account@example.com", name="Conta Fantasma", password_hash="!"
+    )
+    db.add(account)
+    await db.flush()
+    gone = await add_tombstone(db, owner, name="Lapide Sintetica Sumida")
+    gone_desk = await add_tombstone(
+        db, owner, role="secretary", professional_id=None, name="Lapide Secretaria Sumida"
+    )
+    ghost = await add_tombstone(
+        db, owner, revoked=False, account_id=account.id, name="Fantasma Sintetico Sumido"
+    )
+    await _roster(
+        monkeypatch,
+        {"id": str(gone.professional_id), "name": "Lapide Sintetica Sumida", "is_active": False},
+        {"id": str(ghost.professional_id), "name": "Fantasma Sintetico Sumido", "is_active": False},
+    )
+    tenant_id = owner.tenant_id
+    routes = {
+        "team": ("/doctor/team", headers),
+        "professionals": ("/doctor/professionals?include_inactive=true", headers),
+        "secretaries": ("/doctor/secretaries", headers),
+        "professional-emails": (f"/internal/tenants/{tenant_id}/professional-emails", key),
+        "professional-accounts": (f"/internal/tenants/{tenant_id}/professional-accounts", key),
+        "staff-roles": (f"/internal/tenants/{tenant_id}/staff-roles", key),
+        "admin-tenant": (f"/admin/tenants/{tenant_id}", admin),
+        "admin-tenants": ("/admin/tenants", admin),
+        "admin-users": ("/admin/users?limit=100", admin),
+    }
+    needles = [
+        "Lapide Sintetica Sumida",
+        "Lapide Secretaria Sumida",
+        "Fantasma Sintetico Sumido",
+        "ghost-account@example.com",
+        "Conta Fantasma",
+    ]
+    for row in (gone, gone_desk, ghost):
+        needles += [removed_email(row.id), str(row.id)]
+    needles += [str(gone.professional_id), str(ghost.professional_id), str(account.id)]
+
+    for name, (path, route_headers) in routes.items():
+        response = await c.get(path, headers=route_headers)
+        assert response.status_code == 200, (name, response.text)
+        for needle in needles:
+            assert needle not in response.text, (name, needle)
+    # The live people are there: the audit is not passing on empty answers.
+    assert "Pessoa Que Fica Sintetica" in (await c.get("/doctor/team", headers=headers)).text
+    assert "Secretaria Fica" in (await c.get("/doctor/secretaries", headers=headers)).text

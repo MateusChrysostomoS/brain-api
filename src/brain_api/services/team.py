@@ -855,12 +855,13 @@ async def active_staff_roles(session: AsyncSession, tenant_id: UUID) -> list[str
 
 def _live_member_conditions(tenant_id: UUID) -> tuple:
     """WHERE clauses of "a member of this clinic who can act now" (needs the outer join on
-    `StaffAccount`): not revoked, no pending first access, invite or membership, and a
-    linked personal account neither disabled nor waiting for its first password. Shared by
-    `active_staff_roles` and `active_managers` so both read the same rule."""
+    `StaffAccount`): not revoked, not removed (TASK-124), no pending first access, invite or
+    membership, and a linked personal account neither disabled nor waiting for its first
+    password. Shared by `active_staff_roles` and `active_managers` so both read the same rule."""
     return (
         User.tenant_id == tenant_id,
         User.access_revoked_at.is_(None),
+        User.removed_at.is_(None),
         User.requires_password_change.is_(False),
         User.membership_pending.is_(False),
         User.invite_token_hash.is_(None),

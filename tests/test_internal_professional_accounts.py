@@ -285,3 +285,33 @@ async def test_an_accepted_membership_is_returned_in_each_clinic(world, monkeypa
     assert (await _get(world, clinic_b.id)).json() == [
         {"professional_id": str(pro_b), "account_id": str(shared.id)}
     ]
+
+
+async def test_professional_accounts_ignore_removed(world, monkeypatch):
+    """TASK-124: a person removed from the clinic is no professional of it any more, whatever
+    their row still says. `remove_member` drops `account_id`, but the read must not depend on it:
+    a removed row that still carries an account answers nothing."""
+    _set_pair_key(monkeypatch)
+    live_pro, removed_pro = uuid4(), uuid4()
+    tenant, seeded = await _tenant(world, ("new", live_pro))
+    async with world.sessionmaker() as session, session.begin():
+        account = await _account(session)
+        session.add(
+            User(
+                tenant_id=tenant.id,
+                account_id=account.id,
+                email=f"{uuid4().hex[:10]}@clinica.example",
+                name="Pessoa Removida Sintetica",
+                password_hash="!removed",
+                role="doctor",
+                professional_id=removed_pro,
+                removed_at=datetime.now(UTC),
+            )
+        )
+
+    resp = await _get(world, tenant.id)
+
+    assert resp.status_code == 200
+    assert resp.json() == seeded
+    assert str(removed_pro) not in resp.text
+    assert str(account.id) not in resp.text

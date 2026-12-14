@@ -333,6 +333,10 @@ async def internal_professional_emails(
     ABSENT from `items` rather than present with a null: the answer is "who can
     we reach", not "who exists". Users with no `professional_id` — a
     `secretary`, or an owner before linkage — are excluded by the same filter.
+
+    Someone whose access was revoked, or who was removed from the clinic
+    (TASK-124), is not reachable either: they are no longer told about bookings.
+    A person who was invited and has not entered yet still is, as before.
     """
     rows = (
         await session.execute(
@@ -340,6 +344,8 @@ async def internal_professional_emails(
                 User.tenant_id == tenant_id,
                 User.professional_id.is_not(None),
                 User.email.is_not(None),
+                User.access_revoked_at.is_(None),
+                User.removed_at.is_(None),
             )
         )
     ).all()
@@ -378,10 +384,11 @@ async def internal_professional_accounts(
     Only a membership the PERSON accepted and still holds is returned: not
     `membership_pending` (inviting an existing e-mail writes the user row with the
     person's `account_id` before he accepts — `services/staff_invitations.invite_existing`),
-    not revoked (`access_revoked_at`), and the personal account not disabled. Otherwise a
-    clinic could join another clinic's doctor's agenda just by typing his e-mail
-    (TASK-083 final wave C1). A member who drops out of this list is unlinked by
-    secretarIA's next reconciliation.
+    not revoked (`access_revoked_at`), not removed (`removed_at`, TASK-124: a removed row
+    also loses its `account_id`, but this read does not depend on that), and the personal
+    account not disabled. Otherwise a clinic could join another clinic's doctor's agenda
+    just by typing his e-mail (TASK-083 final wave C1). A member who drops out of this list
+    is unlinked by secretarIA's next reconciliation.
     """
     rows = (
         await session.execute(
@@ -393,6 +400,7 @@ async def internal_professional_accounts(
                 User.account_id.is_not(None),
                 User.membership_pending.is_(False),
                 User.access_revoked_at.is_(None),
+                User.removed_at.is_(None),
                 StaffAccount.disabled_at.is_(None),
             )
         )

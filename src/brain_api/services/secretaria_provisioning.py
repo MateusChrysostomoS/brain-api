@@ -234,6 +234,21 @@ _PROFESSIONAL_PLAN_REFUSALS = ("multi_professional_not_entitled", "professional_
 _UNKNOWN_PROFESSIONAL = "Unknown professional"
 
 
+def _answer_matches_request(
+    is_active: bool, *, active: bool, only_if_unconfigured_invitee: bool
+) -> bool:
+    """Does a 200 answer agree with what was asked?
+
+    A 200 that says the record is in the OPPOSITE state of the one requested is not a success:
+    revoking or removing would go on with the doctor still offered to patients, which is exactly
+    what failing closed exists to prevent. The one legitimate mismatch is the guarded OFF
+    (`only_if_unconfigured_invitee`): it leaves a configured record untouched and says so
+    (`is_active` true, `changed` false)."""
+    if active:
+        return is_active
+    return only_if_unconfigured_invitee or not is_active
+
+
 @dataclass(frozen=True)
 class ProfessionalActiveResult:
     """Tagged outcome of `set_professional_active`. `refusal` is set only for `REFUSED`; the three
@@ -288,6 +303,11 @@ async def set_professional_active(
         status == 200
         and isinstance(body, dict)
         and all(isinstance(body.get(key), bool) for key in ("was_active", "is_active", "changed"))
+        and _answer_matches_request(
+            body["is_active"],
+            active=active,
+            only_if_unconfigured_invitee=only_if_unconfigured_invitee,
+        )
     ):
         return ProfessionalActiveResult(
             ACTIVE_OK,

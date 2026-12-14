@@ -167,6 +167,56 @@ async def test_a_200_the_caller_cannot_read_is_unavailable(monkeypatch, body):
     assert (await _call()).outcome == ACTIVE_UNAVAILABLE
 
 
+@pytest.mark.parametrize(
+    ("active", "only_if_unconfigured_invitee", "body"),
+    [
+        # Asked to hide him, the answer says he is still shown: he would stay offered to patients.
+        (False, False, {"was_active": True, "is_active": True, "changed": False}),
+        (False, False, {"was_active": True, "is_active": True, "changed": True}),
+        # Asked to show him, the answer says he is still hidden.
+        (True, False, {"was_active": False, "is_active": False, "changed": False}),
+        (True, True, {"was_active": False, "is_active": False, "changed": False}),
+    ],
+)
+async def test_a_200_that_contradicts_the_request_is_unavailable(
+    monkeypatch, active, only_if_unconfigured_invitee, body
+):
+    """Review R2: a well-formed 200 that says the record is in the OPPOSITE state of the one asked
+    for must not be read as a success. The caller fails closed (502, nothing recorded) instead of
+    confirming a revoke or a removal while the doctor is still offered to patients."""
+    _install_fake_provisioning_httpx(
+        monkeypatch, response=_FakeResponse(200, {"professional_id": "p", **body})
+    )
+
+    result = await real_set_professional_active(
+        uuid4(),
+        uuid4(),
+        active=active,
+        only_if_unconfigured_invitee=only_if_unconfigured_invitee,
+    )
+
+    assert result.outcome == ACTIVE_UNAVAILABLE
+
+
+async def test_the_guarded_off_may_answer_that_the_record_stays_active(monkeypatch):
+    """`only_if_unconfigured_invitee` leaves a configured doctor untouched and says so
+    (`is_active` true, `changed` false). That is a real answer, not a contradiction: the caller
+    reads "still active" and decides (a removal then detaches the link instead)."""
+    _install_fake_provisioning_httpx(
+        monkeypatch,
+        response=_FakeResponse(
+            200, {"professional_id": "p", "was_active": True, "is_active": True, "changed": False}
+        ),
+    )
+
+    result = await real_set_professional_active(
+        uuid4(), uuid4(), active=False, only_if_unconfigured_invitee=True
+    )
+
+    assert result.outcome == ACTIVE_OK
+    assert (result.was_active, result.is_active, result.changed) == (True, True, False)
+
+
 async def test_a_refusal_with_an_html_body_is_unavailable(monkeypatch):
     response = _FakeResponse(409, {})
 

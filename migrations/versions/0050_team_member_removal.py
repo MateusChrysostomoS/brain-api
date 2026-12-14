@@ -12,9 +12,12 @@
   `created`). NULL on every row written before this column: those use the "unconfigured invitee
   shell" rule when the invitation is cancelled.
 
-Purely additive and nullable (no default): the previous brain-api neither maps nor reads them, so a
-code rollback is safe. Must run BEFORE the brain-api that maps them (the ORM selects every column
-on each users read). Existing rows read NULL, which is the right reading for all three.
+Purely additive and nullable (no default): the previous brain-api neither maps nor reads them, so
+the SCHEMA never blocks a code rollback. The previous CODE does not know tombstones, though: once
+somebody was removed it would list that row as a revoked member with a placeholder e-mail, so roll
+the code back before the first removal or clean those rows by hand. Must run BEFORE the brain-api
+that maps the columns (the ORM selects every column on each users read). Existing rows read NULL,
+which is the right reading for all three.
 
 Deploy order: this migration FIRST, then the secretarIA API (new internal endpoint
 `PUT /internal/tenants/{id}/professionals/{id}/active`), then the brain-api. A brain-api that comes

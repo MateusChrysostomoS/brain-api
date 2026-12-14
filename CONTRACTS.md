@@ -611,6 +611,9 @@ for `updated_at`). Conventions exactly mirror `secretarIA` models.
 | `invite_token_expires_at` | DateTime(tz) | nullable; `INVITE_TOKEN_EXPIRE_HOURS` from mint, §16.3 |
 | `reset_token_hash` | String(64) | nullable, indexed; sha256 of a password-reset token (`hash_refresh_token`), single-use, §2.6. Deliberately mirrors `invite_token_hash` above — same scheme, no separate table. Added by migration `0014_password_reset` |
 | `reset_token_expires_at` | DateTime(tz) | nullable; `PASSWORD_RESET_TOKEN_EXPIRE_MINUTES` (default 15) from mint, §2.6. Minted only by a correct e-mailed code (TASK-056); one pending per user |
+| `removed_at` | DateTime(tz) | nullable; TASK-124, migration `0050`. The person was removed from THIS clinic: the row stays as a tombstone (name, role, dates, `professional_id` unless detached) while `email` becomes `removed-<id>@example.com`, `account_id` NULL, `password_hash` `!removed`; every list, count and lookup of the clinic ignores it |
+| `professional_hidden_at` | DateTime(tz) | nullable; TASK-124. Revoking this doctor's access ALSO switched an ACTIVE agenda record off in secretarIA; "Devolver acesso" switches it back on only when this is set (a record the clinic had turned off by choice stays off) |
+| `professional_created_by_invite` | Boolean | nullable; TASK-124. The invitation CREATED the agenda record (secretarIA `created`); only such a record is switched off when the invitation is cancelled. NULL = a row written before the column (the safe "unconfigured invitee" rule applies) |
 
 ### 6.2a `staff_password_reset_codes` (e-mailed reset code — §2.6, migration `0030`)
 
@@ -2337,6 +2340,8 @@ One more endpoint on the same pair-key-gated `api/internal.py` router (§12.1's
 | `GET` | `/internal/tenants/{tenant_id}/staff-roles` | `{roles: [...]}` — distinct `users.role` values (sorted) of the tenant's ACTIVE members: not revoked, no pending first access / invite token / membership, and a linked personal account (if any) neither disabled nor waiting for its first password (`services/team.active_staff_roles`, read live). Only roles, never a person. Unknown tenant → `404 tenant_not_found` (deliberately unlike `professional-emails`: the caller treats "no secretary" and "unknown" differently). Consumer: secretarIA `services/brain_staff.fetch_has_secretary` at the release of a PAID slot (TASK-052 Task 16 — the patient's deadline follows the clinic's closing when `"secretary"` is present, else the doctor's; any failure → doctor's). TASK-067 s06, LOCAL |
 | `GET` | `/internal/tenants/{tenant_id}/professional-accounts` | **Bare list** (not `{items}`): `[{professional_id, account_id}]`, both UUID strings. `professional_id` = `users.professional_id` (this tenant membership, secretarIA-side id); `account_id` = `users.account_id` -> `staff_accounts.id`, the person key: the SAME in every clinic where one person works, with a different `professional_id` per clinic. Same tenant scope and `professional_id IS NOT NULL` filter as `professional-emails`, additionally restricted to users with a personal account (no account = no person key) AND to a membership the person ACCEPTED and still holds: `membership_pending = false`, `access_revoked_at IS NULL`, and the `staff_accounts` row not disabled (`disabled_at IS NULL`). Inviting an existing e-mail writes the user row with the person's `account_id` before he accepts, so a pending invite / revoked member / disabled account is ABSENT — otherwise a clinic could join another clinic's doctor's agenda by typing his e-mail (TASK-083 final wave C1, overturning the earlier "pending/revoked stay listed" ruling). Dropping out of this list is what makes secretarIA's reconciliation unlink that professional. Never an e-mail, name or user id — the agenda link is keyed on the person, not on anything typed. Unknown tenant or nobody linked -> `200 []`; 401/403 as the rest of this table. No new table or column (§6 unchanged). Consumer: secretarIA `services/brain_professionals.py` / `services/agenda_linking.py` (shared agenda across clinics, TASK-083). LOCAL |
 
+**TASK-124 (local):** `professional-emails` also skips revoked and removed people (appointment notices stop), and `professional-accounts` and `staff-roles` skip removed rows; see the TASK-124 section at the end of this file.
+
 **Why an endpoint and not a column on secretaria's `professionals`.** brain-api is the
 single writer of identity (§12.1's premise, and the reason `linked_user_email` is
 resolved here rather than mirrored). A `professionals.email` copy in secretarIA would
@@ -2425,3 +2430,39 @@ All three are Bearer + tenant-scoped (`require_tenant`) and always answer 200.
 - `GET /notices` -> `{notices: [{code, level: "urgent"|"info", params, title, body}]}`. Codes:
   `precheck_credits_exhausted` (`params.quota`, `params.renews_at`), `operator_message` (carries its
   own `title`/`body`). Clients MUST ignore codes they do not know.
+
+## TASK-124 — Team: remove from the clinic, invitations apart, doctor hidden from patients (local, not deployed)
+
+Migration `0050_team_member_removal` (additive, nullable: `users.removed_at`, `users.professional_hidden_at`,
+`users.professional_created_by_invite`; §6.2) goes **before** the code. Deploy order: migration -> secretarIA API ->
+brain-api -> Portal. Design: `tasks/TASK-124/SPEC.md`; behaviour, limits and tests: `docs/CHECKPOINT_equipe_remocao.md`.
+
+`TeamMember` (every `/doctor/team` answer) gains `has_entered: bool` (default `true`; `false` until the person went
+through THIS clinic's first access: temporary password, membership invitation or legacy invite link) and
+`professional_reactivation: "refused" | "unavailable" | null` (only the answer to `POST .../restore`: the access came
+back but the doctor's agenda record was not switched on again; `null` everywhere else).
+
+| Route | Change |
+|---|---|
+| `GET /doctor/team` | no removed rows; `has_entered` on every row |
+| `POST /doctor/team/{id}/revoke` | switches the doctor's agenda record off in secretarIA BEFORE writing; `502 secretaria_unavailable` with nothing changed if it cannot (network, key, 5xx, plan refusal, route missing); `professional_hidden_at` is set only when this call switched an ACTIVE record off |
+| `POST /doctor/team/{id}/restore` | access comes back as before (`409 team_member_changed` etc. unchanged); then switches the record back on only if `professional_hidden_at` is set; the outcome is `professional_reactivation` |
+| `DELETE /doctor/team/{id}` | **new**, manager only (`403 team_manager_required` otherwise): removes the person from this clinic, or cancels a pending invitation. `204` (again `204` when already removed). `404 Team member not found` (another clinic or unknown), `409 clinic_owner_protected`, `409 cannot_remove_self`, `409 last_manager_protected`, `502 secretaria_unavailable` (nothing changed) |
+| `POST /doctor/team/invites` | stores `professional_created_by_invite`; an e-mail whose personal account never got past its temporary password and has no clinic is invited the first-access way (new 72 h temporary password, the old one dies) |
+| `GET /doctor/professionals`, `GET /doctor/secretaries` | no removed people; an inactive agenda record of a removed person is dropped from the roster |
+| `GET /internal/tenants/{id}/professional-emails` | also skips REVOKED people (appointment notices stop) and removed ones (§16.6) |
+| `GET /internal/tenants/{id}/professional-accounts`, `.../staff-roles` | skip removed rows (revoked ones already were skipped) |
+| `/admin/tenants`, `/admin/tenants/{id}`, `/admin/users` | counts and lists ignore removed rows; deleting a clinic still deletes them all |
+
+Consumes from secretarIA (internal, key-gated): `PUT /internal/tenants/{tenant_id}/professionals/{professional_id}/active`,
+body `{active, only_if_unconfigured_invitee}` -> `200 {professional_id, is_active, was_active, changed}`; on
+`active=true` the plan may refuse with `403 multi_professional_not_entitled` / `409 professional_limit_reached`; its own
+`404` carries the detail `Unknown professional`. brain-api reads the answer as `ok | refused | not_found | unavailable`
+(`services/secretaria_provisioning.set_professional_active`); every other answer, including a `404` without that exact
+detail, is `unavailable` (fail closed). Response bodies are never logged: ids and status only.
+
+A removed person who signs in (SPEC §9.13): `POST /auth/account/login` answers `200` with `memberships: []`,
+`preferred_user_id: null`, `selection_state: "selection_required"`, `clinical_session: null` (the personal account and
+the person's other clinics are untouched); a person without a personal account, or invited and never entered, gets
+`401 Credenciais inválidas` on `/auth/account/login` and `/auth/token`. `/auth/account/select` for the removed clinic
+answers `404 membership_not_found`.

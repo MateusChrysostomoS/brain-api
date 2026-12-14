@@ -2,6 +2,9 @@
 
 Estado: FASE 2 IMPLEMENTADA E VALIDADA LOCALMENTE, não commitada, não integrada, não publicada. Aceite visual conjunto aguarda fase 3. Base: snapshot da TASK-057 revisada READY, HEAD 176c541 + alterações locais listadas em tasks/TASK-058/base-snapshot.json. Worktree C:/TECH/BRAIN-worktrees/TASK-058/brain-api. Somente um agente; nenhum subagente.
 
+> **TASK-124 (2026-12-14, LOCAL):** "Devolver acesso" também liga de novo o cadastro de agenda do médico quando a revogação o desligou (`professional_hidden_at`), e responde `professional_reactivation`
+> (`"refused"` / `"unavailable"` / `null`); o acesso volta em todos os casos. Ver [CHECKPOINT_equipe_remocao.md](CHECKPOINT_equipe_remocao.md).
+
 ## Contrato e estados
 
 [Contrato aditivo de restauro](TEAM_RESTORE_CONTRACT.md). Não altera o contrato pessoal congelado da fase 1 nem os fluxos de recuperação TASK-056.

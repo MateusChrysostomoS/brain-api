@@ -2,7 +2,7 @@
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -39,10 +39,13 @@ async def list_team(
 @router.post("/invites", response_model=TeamInviteResult, status_code=201)
 async def invite(
     payload: TeamInviteInput,
+    background: BackgroundTasks,
     principal: Principal = Depends(require_team_manager),
     session: AsyncSession = Depends(get_session),
 ):
-    return await team.invite_team_member(session, principal, payload)
+    """Creates the person and answers; the e-mail leaves right after the answer (TASK-125), so
+    `delivery_status` is `queued` here and `sent` / `failed` on the next read of the team."""
+    return await team.invite_team_member(session, principal, payload, defer=background.add_task)
 
 
 @router.patch("/{user_id}/management", response_model=TeamMember)
@@ -58,10 +61,14 @@ async def management(
 @router.post("/{user_id}/first-access/resend", response_model=TeamInviteResult)
 async def resend(
     user_id: UUID,
+    background: BackgroundTasks,
     principal: Principal = Depends(require_team_manager),
     session: AsyncSession = Depends(get_session),
 ):
-    return await team.resend_member_first_access(session, principal, user_id)
+    """Same as the invite: the new access is created before the answer, the e-mail after it."""
+    return await team.resend_member_first_access(
+        session, principal, user_id, defer=background.add_task
+    )
 
 
 @router.post("/{user_id}/revoke", response_model=TeamMember)

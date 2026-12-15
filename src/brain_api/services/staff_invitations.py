@@ -10,7 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from brain_api.core.security import hash_refresh_token
 from brain_api.models import StaffAccount, StaffMembershipInvite, Tenant, User
 from brain_api.schemas.team import TeamInviteInput, TeamInviteResult
-from brain_api.services import mailer
+from brain_api.services import invite_delivery, mailer
+from brain_api.services.invite_delivery import Defer
 
 
 async def invite_existing(
@@ -22,6 +23,7 @@ async def invite_existing(
     url: str,
     *,
     professional_created: bool | None = None,
+    defer: Defer | None = None,
 ) -> TeamInviteResult:
     if account.disabled_at:
         raise HTTPException(409, "email_already_registered")
@@ -55,10 +57,62 @@ async def invite_existing(
     )
     session.add(invitation)
     await session.commit()
-    return await deliver_invitation(session, user, invitation, tenant, raw, url)
+    return await deliver_invitation(session, user, invitation, tenant, raw, url, defer=defer)
 
 
-async def deliver_invitation(session, user, invitation, tenant, raw, url):
+async def _queue_invitation(session, user, invitation, tenant, raw, url, defer):
+    """Answer first, e-mail after (TASK-125): mark user and invitation `queued`, commit, and hand
+    the send to `defer`. The job (`services/invite_delivery.py`) records `sent` / `failed` itself
+    and skips an invitation that a resend, a cancel or an acceptance already replaced."""
+    from brain_api.services.team import member_out
+
+    token_hash = hash_refresh_token(raw)
+    invitation_id = invitation.id
+    version = invitation.membership_version
+    queued = await session.execute(
+        update(User)
+        .where(
+            User.id == user.id,
+            User.credential_version == version,
+            User.membership_pending.is_(True),
+            User.invite_delivery_status == "not_requested",
+        )
+        .values(invite_delivery_status="queued")
+    )
+    await session.execute(
+        update(StaffMembershipInvite)
+        .where(
+            StaffMembershipInvite.id == invitation_id,
+            StaffMembershipInvite.token_hash == token_hash,
+            StaffMembershipInvite.delivery_status == "not_requested",
+        )
+        .values(delivery_status="queued")
+    )
+    # Refresh BEFORE the commit (see `_queue_first_access`): no transaction may be left open when
+    # the answer leaves, or the route's session holds a connection through the SMTP conversation.
+    await session.refresh(user)
+    await session.commit()
+    if queued.rowcount == 1:
+        defer(
+            invite_delivery.send_membership_invite,
+            invite_delivery.session_factory_of(session),
+            user_id=user.id,
+            invitation_id=invitation_id,
+            token_hash=token_hash,
+            version=version,
+            to=user.email,
+            variables={
+                "name": user.name,
+                "clinic_name": tenant.clinic_name,
+                "link": f"{url}?invite={raw}",
+            },
+        )
+    return TeamInviteResult(member=member_out(user), delivery_status=user.invite_delivery_status)
+
+
+async def deliver_invitation(session, user, invitation, tenant, raw, url, *, defer=None):
+    if defer is not None:
+        return await _queue_invitation(session, user, invitation, tenant, raw, url, defer)
     sent = await mailer.send_email(
         user.email,
         "staff_membership_invite",
@@ -93,7 +147,7 @@ async def deliver_invitation(session, user, invitation, tenant, raw, url):
     return TeamInviteResult(member=member_out(user), delivery_status=user.invite_delivery_status)
 
 
-async def resend_invitation(session, user, tenant, url):
+async def resend_invitation(session, user, tenant, url, *, defer=None):
     invitation = await session.scalar(
         select(StaffMembershipInvite)
         .where(
@@ -112,7 +166,7 @@ async def resend_invitation(session, user, tenant, url):
     invitation.delivery_status = "not_requested"
     user.invite_delivery_status = "not_requested"
     await session.commit()
-    return await deliver_invitation(session, user, invitation, tenant, raw, url)
+    return await deliver_invitation(session, user, invitation, tenant, raw, url, defer=defer)
 
 
 async def accept_invitation(

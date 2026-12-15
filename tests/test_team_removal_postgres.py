@@ -174,7 +174,7 @@ class SlowSecretaria(AgendaSpy):
             ACTIVE_OK, was_active=was, is_active=active, changed=was != active
         )
 
-    async def create(self, tenant_id, *, name, specialty, about, interactive=False):
+    async def create(self, tenant_id, *, name, specialty, about, interactive=False, **_):
         self.mark("create:enter")
         self.create_entered.set()
         await asyncio.sleep(self.create_delay)

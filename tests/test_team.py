@@ -323,7 +323,11 @@ async def test_mail_failure_does_not_claim_sent_or_duplicate_user(team_client, m
     data = {"name": "Desk", "email": "desk@example.com", "role": "secretary"}
     response = await c.post("/doctor/team/invites", headers=headers, json=data)
     assert response.status_code == 201
-    assert response.json()["delivery_status"] == "failed"
+    # TASK-125: the answer leaves before the e-mail does, so it never claims "sent" (nor "failed");
+    # the outcome is on the next read of the team.
+    assert response.json()["delivery_status"] == "queued"
+    listed = (await c.get("/doctor/team", headers=headers)).json()
+    assert [m["delivery_status"] for m in listed if m["email"] == "desk@example.com"] == ["failed"]
     assert (await c.post("/doctor/team/invites", headers=headers, json=data)).status_code == 409
 
 
@@ -354,7 +358,9 @@ async def test_first_access_mail_goes_through_brain_api_mailer(team_client, mail
         json={"name": "Desk", "email": "desk@example.com", "role": "secretary"},
     )
     assert response.status_code == 201
-    assert response.json()["delivery_status"] == "sent"
+    assert response.json()["delivery_status"] == "queued"  # TASK-125: e-mail after the answer
+    listed = (await c.get("/doctor/team", headers=headers)).json()
+    assert [m["delivery_status"] for m in listed if m["email"] == "desk@example.com"] == ["sent"]
     ((to, _template, variables),) = mail_spy.of("staff_temporary_password")
     assert to == "desk@example.com"
     assert set(variables) == {"name", "clinic_name", "email", "temporary_password", "login_url"}

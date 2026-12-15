@@ -43,6 +43,14 @@ def password_from_last_mail():
     return found.group(1)
 
 
+def wait_for_mails(count, seconds=15):
+    """TASK-125: invite and resend answer first and e-mail after, so wait for the mail to land."""
+    deadline = time.time() + seconds
+    while len(captured.MAILS) < count and time.time() < deadline:
+        time.sleep(0.1)
+    return len(captured.MAILS) >= count
+
+
 def main():
     asyncio.run(seed())
     sink = start_smtp()
@@ -81,12 +89,17 @@ def main():
                 headers = bearer(owner.json()["access_token"])
                 for delivered in (True, False):
                     address = f"pending-auto-{int(delivered)}@example.com"
+                    mails_before_invite = len(captured.MAILS)
                     invite = api.post(
                         "/doctor/team/invites",
                         headers=headers,
                         json={"name": "Pending fixture", "email": address, "role": "secretary"},
                     )
                     check("pending invitation real API", invite.status_code == 201)
+                    check(
+                        "first-access e-mail follows the answer",
+                        wait_for_mails(mails_before_invite + 1),
+                    )
                     uid = invite.json()["member"]["user_id"]
                     first_mail = captured.MAILS[-1]
                     old_password = password_from_last_mail()
@@ -161,13 +174,15 @@ def main():
                     )
                     if not delivered:
                         sink = start_smtp()
+                        mails_before_resend = len(captured.MAILS)
                         resend = api.post(
                             f"/doctor/team/{uid}/first-access/resend", headers=headers
                         )
                         check(
                             "explicit retry after actual SMTP failure",
                             resend.status_code == 200
-                            and resend.json()["delivery_status"] == "sent",
+                            and resend.json()["delivery_status"] in ("queued", "sent")
+                            and wait_for_mails(mails_before_resend + 1),
                         )
                     password = password_from_last_mail()
                     check("new temporary password issued", password != old_password)

@@ -1,5 +1,6 @@
 """Tenant-locked team mutations; no platform-wide admin surface or shared passwords."""
 
+import asyncio
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -23,7 +24,14 @@ from brain_api.models import (
     User,
 )
 from brain_api.schemas.team import TeamInviteInput, TeamInviteResult, TeamMember
-from brain_api.services import mailer, onboarding_sync, secretaria_provisioning, staff_rate_limits
+from brain_api.services import (
+    invite_delivery,
+    mailer,
+    onboarding_sync,
+    secretaria_provisioning,
+    staff_rate_limits,
+)
+from brain_api.services.invite_delivery import Defer
 from brain_api.services.secretaria_provisioning import (
     ACTIVE_OK,
     ACTIVE_REFUSED,
@@ -243,22 +251,67 @@ async def require_remaining_manager(session: AsyncSession, tenant_id: UUID, targ
         raise HTTPException(409, "last_manager_protected")
 
 
-async def deliver_first_access(
-    session: AsyncSession, user: User, tenant: Tenant, password: str, url: str
+async def _hash(password: str) -> str:
+    """bcrypt costs ~0.25 s of CPU: run it in a thread so the event loop keeps answering other
+    requests meanwhile (TASK-125)."""
+    return await asyncio.to_thread(hash_password, password)
+
+
+async def _queue_first_access(
+    session: AsyncSession, user: User, variables: dict[str, str], defer: Defer
 ) -> TeamInviteResult:
+    """Answer first, e-mail after (TASK-125): mark the row `queued` at its current credential
+    version, commit, and hand the send to `defer`. The job (`services/invite_delivery.py`) records
+    `sent` / `failed` itself and skips a version that a resend or a cancel already replaced."""
+    version = user.credential_version
+    queued = await session.execute(
+        update(User)
+        .where(
+            User.id == user.id,
+            User.credential_version == version,
+            User.invite_delivery_status == "not_requested",
+        )
+        .values(invite_delivery_status="queued")
+    )
+    # Read the row back INSIDE the transaction that wrote it, then commit: a refresh after the
+    # commit would open a new transaction, and a route's session is closed only after its
+    # background tasks - i.e. a pooled connection would sit "idle in transaction" for the whole
+    # SMTP conversation (and the commit does not expire anything: expire_on_commit is off).
+    await session.refresh(user)
+    await session.commit()
+    if queued.rowcount == 1:
+        defer(
+            invite_delivery.send_first_access,
+            invite_delivery.session_factory_of(session),
+            user_id=user.id,
+            version=version,
+            to=user.email,
+            variables=variables,
+        )
+    return TeamInviteResult(member=member_out(user), delivery_status=user.invite_delivery_status)
+
+
+async def deliver_first_access(
+    session: AsyncSession,
+    user: User,
+    tenant: Tenant,
+    password: str,
+    url: str,
+    *,
+    defer: Defer | None = None,
+) -> TeamInviteResult:
+    variables = {
+        "name": user.name,
+        "clinic_name": tenant.clinic_name,
+        "email": user.email,
+        "temporary_password": password,
+        "login_url": url,
+    }
+    if defer is not None:
+        return await _queue_first_access(session, user, variables, defer)
     version = user.credential_version
     try:
-        sent = await mailer.send_email(
-            user.email,
-            "staff_temporary_password",
-            {
-                "name": user.name,
-                "clinic_name": tenant.clinic_name,
-                "email": user.email,
-                "temporary_password": password,
-                "login_url": url,
-            },
-        )
+        sent = await mailer.send_email(user.email, "staff_temporary_password", variables)
     except Exception:
         # A dependency failure must not expose request bodies or the generated password.
         sent = False
@@ -287,6 +340,7 @@ async def _invite_never_activated_account(
     professional_id: UUID | None,
     professional_created: bool | None,
     url: str,
+    defer: Defer | None = None,
 ) -> TeamInviteResult | None:
     """First-access invitation of a personal account that never got past its temporary password
     and is linked to no clinic (TASK-124): a new row of this clinic on that same account, a fresh
@@ -309,7 +363,7 @@ async def _invite_never_activated_account(
     ):
         return None
     password = generate_temporary_password()
-    password_hash = hash_password(password)
+    password_hash = await _hash(password)
     expires_at = datetime.now(UTC) + timedelta(hours=72)
     user = User(
         tenant_id=tenant.id,
@@ -332,12 +386,22 @@ async def _invite_never_activated_account(
     await session.commit()
     await session.refresh(user)
     onboarding_sync.invalidate_config_status(tenant.id)
-    return await deliver_first_access(session, user, tenant, password, url)
+    return await deliver_first_access(session, user, tenant, password, url, defer=defer)
 
 
 async def invite_team_member(
-    session: AsyncSession, principal: Principal, payload: TeamInviteInput
+    session: AsyncSession,
+    principal: Principal,
+    payload: TeamInviteInput,
+    *,
+    defer: Defer | None = None,
 ) -> TeamInviteResult:
+    """Invite a person to the clinic.
+
+    `defer` (a route's `BackgroundTasks.add_task`, TASK-125) means "answer as soon as the person
+    is created": the e-mail leaves right after the answer, the row is `queued` until it does, and
+    secretarIA is asked to do its best-effort follow-ups (Google calendar, agenda link) after
+    ITS answer too. Without `defer` (onboarding) everything happens before the answer, as before."""
     url = staff_login_url()  # fail before remote or local creation
     tenant = await lock_clinic(session, principal)
     await authorize_invitation(session, principal, tenant, creates_pending=True)
@@ -364,7 +428,12 @@ async def invite_team_member(
     professional_created: bool | None = None
     if payload.role == "doctor":
         remote = await secretaria_provisioning.create_professional(
-            tenant.id, name=payload.name, specialty=payload.specialty, about=None, interactive=True
+            tenant.id,
+            name=payload.name,
+            specialty=payload.specialty,
+            about=None,
+            interactive=True,
+            **({"defer_followups": True} if defer is not None else {}),
         )
         if not remote or not remote.get("professional_id"):
             raise HTTPException(502, "secretaria_unavailable")
@@ -392,7 +461,14 @@ async def invite_team_member(
                 # membership invitation - it has no password of its own yet. Invite it the
                 # first-access way, on the same account.
                 first_access = await _invite_never_activated_account(
-                    session, account, tenant, payload, professional_id, professional_created, url
+                    session,
+                    account,
+                    tenant,
+                    payload,
+                    professional_id,
+                    professional_created,
+                    url,
+                    defer,
                 )
                 if first_access is not None:
                     return first_access
@@ -404,11 +480,13 @@ async def invite_team_member(
                 professional_id,
                 url,
                 professional_created=professional_created,
+                defer=defer,
             )
         except IntegrityError:
             await session.rollback()
             raise HTTPException(409, "email_already_registered") from None
     password = generate_temporary_password()
+    password_hash = await _hash(password)
     user = User(
         tenant_id=tenant.id,
         name=payload.name,
@@ -417,7 +495,7 @@ async def invite_team_member(
         is_manager=payload.is_manager,
         professional_id=professional_id,
         professional_created_by_invite=professional_created,
-        password_hash=hash_password(password),
+        password_hash=password_hash,
         requires_password_change=True,
         temporary_password_expires_at=datetime.now(UTC) + timedelta(hours=72),
     )
@@ -433,7 +511,7 @@ async def invite_team_member(
         raise HTTPException(409, "email_already_registered") from None
     await session.refresh(user)
     onboarding_sync.invalidate_config_status(tenant.id)
-    return await deliver_first_access(session, user, tenant, password, url)
+    return await deliver_first_access(session, user, tenant, password, url, defer=defer)
 
 
 async def set_member_management(
@@ -452,15 +530,23 @@ async def set_member_management(
             await require_remaining_manager(session, tenant.id, user)
         user.is_manager = enabled
         user.credential_version += 1
-        if user.membership_pending:
+        if user.membership_pending or user.invite_delivery_status == "queued":
+            # The version moved, so a queued e-mail job (TASK-125) will no longer send: settle the
+            # row instead of leaving it "queued" forever; "Reenviar" sends a fresh one.
             user.invite_delivery_status = "not_requested"
         await session.commit()
     return member_out(user)
 
 
 async def resend_member_first_access(
-    session: AsyncSession, principal: Principal, user_id: UUID
+    session: AsyncSession,
+    principal: Principal,
+    user_id: UUID,
+    *,
+    defer: Defer | None = None,
 ) -> TeamInviteResult:
+    """Send the first access again. `defer` as in `invite_team_member` (TASK-125): the new
+    password / link is created and committed here, the e-mail leaves after the answer."""
     url = staff_login_url()
     before = await session.scalar(
         select(User).where(User.id == user_id, User.tenant_id == principal.tenant_id)
@@ -478,28 +564,29 @@ async def resend_member_first_access(
     if user.account_id and user.account_id != locked_account_id:
         # Adoption crossed the initial read; restart before writing with account -> user locks.
         await session.commit()
-        return await resend_member_first_access(session, principal, user_id)
+        return await resend_member_first_access(session, principal, user_id, defer=defer)
     if user.access_revoked_at:
         raise HTTPException(409, "first_access_not_pending")
     if user.membership_pending:
         from brain_api.services.staff_invitations import resend_invitation
 
         await authorize_invitation(session, principal, tenant)
-        return await resend_invitation(session, user, tenant, url)
+        return await resend_invitation(session, user, tenant, url, defer=defer)
     if user.access_revoked_at or (not user.requires_password_change and not user.invite_token_hash):
         raise HTTPException(409, "first_access_not_pending")
     await authorize_invitation(session, principal, tenant)
     password = generate_temporary_password()
+    password_hash = await _hash(password)  # once: the account and the user share it
     if user.account_id:
         account = await session.scalar(
             select(StaffAccount).where(StaffAccount.id == user.account_id).with_for_update()
         )
         if not account or not account.requires_password_change:
             raise HTTPException(409, "first_access_not_pending")
-        account.password_hash = hash_password(password)
+        account.password_hash = password_hash
         account.temporary_password_expires_at = datetime.now(UTC) + timedelta(hours=72)
         account.credential_version += 1
-    user.password_hash = hash_password(password)
+    user.password_hash = password_hash
     user.requires_password_change = True
     user.temporary_password_expires_at = datetime.now(UTC) + timedelta(hours=72)
     user.credential_version += 1
@@ -512,7 +599,7 @@ async def resend_member_first_access(
         .values(revoked_at=datetime.now(UTC))
     )
     await session.commit()
-    return await deliver_first_access(session, user, tenant, password, url)
+    return await deliver_first_access(session, user, tenant, password, url, defer=defer)
 
 
 async def revoke_member_access(

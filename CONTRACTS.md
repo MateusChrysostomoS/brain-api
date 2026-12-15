@@ -2466,3 +2466,26 @@ A removed person who signs in (SPEC §9.13): `POST /auth/account/login` answers 
 the person's other clinics are untouched); a person without a personal account, or invited and never entered, gets
 `401 Credenciais inválidas` on `/auth/account/login` and `/auth/token`. `/auth/account/select` for the removed clinic
 answers `404 membership_not_found`.
+
+## TASK-125 — Team invite: the answer leaves before the e-mail does (local, not deployed)
+
+No migration, no new setting. Deploy order (any order works): secretarIA API -> brain-api -> Portal. Behaviour, limits and
+tests: `docs/CHECKPOINT_convite_rapido.md`.
+
+| Route | Change |
+|---|---|
+| `POST /doctor/team/invites` | answers `delivery_status: "queued"` (it used to wait for the SMTP delivery and say `sent` / `failed`); the first-access e-mail (temporary password) or the membership invitation leaves right AFTER the answer and the row ends `sent` or `failed`. The final state is read from `GET /doctor/team` (`delivery_status`) |
+| `POST /doctor/team/{id}/first-access/resend` | same: `queued` first, then `sent` / `failed` |
+| `POST /doctor/team/{id}/restore` | **unchanged** (still delivers inline) |
+
+`queued` is a value the contract already had (`not_requested`, `queued`, `sent`, `failed`). The job only sends, and only
+records its result, while the invitation it was queued for still stands: same `credential_version`, still `queued`, not
+revoked or removed, temporary password not expired (membership invitation: still pending, same token, not accepted, not
+expired); a resend, cancel, revoke, removal or change of management in between wins and the old job does nothing (a change
+of management also settles a still-`queued` first access back to `not_requested`). A server restart between the
+answer and the job leaves the row `queued` until "Reenviar". Neither the temporary password, the link nor the address
+is ever written to a log.
+
+Sends to secretarIA (internal): `POST /internal/tenants/{tenant_id}/professionals` gains the optional body field
+`defer_followups: true`, sent only for an Equipe doctor invite; a secretarIA that does not know it ignores it (the invite is
+then slow as before, never wrong).

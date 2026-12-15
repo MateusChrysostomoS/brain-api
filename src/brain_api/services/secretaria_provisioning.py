@@ -188,12 +188,17 @@ async def create_professional(
     specialty: str | None,
     about: str | None,
     interactive: bool = False,
+    defer_followups: bool = False,
 ) -> dict[str, Any] | None:
     """`POST /internal/tenants/{id}/professionals` (attach-by-name, idempotent on
     secretaria's side: a case-insensitive match on an existing active professional
     returns it with `created=false`). `None` on any failure — the caller (the
     invite/self-bind routes) maps that to a clean 502, since these are foreground writes
-    the doctor is waiting on, unlike this module's other fail-soft callers."""
+    the doctor is waiting on, unlike this module's other fail-soft callers.
+
+    `defer_followups` (TASK-125) asks secretaria to answer as soon as the record exists and to do
+    its best-effort follow-ups (the Google calendar, the agenda link) after the answer. The field
+    is sent only when asked, and an older secretaria simply ignores it."""
     resp = await _request(
         "POST",
         f"/internal/tenants/{tenant_id}/professionals",
@@ -202,6 +207,7 @@ async def create_professional(
             "specialty": specialty,
             "about": about,
             **({"interactive": True} if interactive else {}),
+            **({"defer_followups": True} if defer_followups else {}),
         },
         preserve_professional_refusals=interactive,
     )

@@ -1,6 +1,6 @@
 # CHECKPOINT — Convite da Equipe mais rápido: e-mail depois da resposta (TASK-125, brain-api)
 
-Estado em 2026-12-15: **LOCAL** — branch `task/TASK-125-convite-rapido` (a partir de `16e9225`), sem push, sem deploy. Registro da tarefa: `tasks/TASK-125/TASK.md` (workspace BRAIN).
+Estado em 2026-12-15: **no `main`** (commit `31cd12d`, a partir de `16e9225`; enviado a pedido do dono), **sem deploy** — o deploy é do dono. Registro da tarefa: `tasks/TASK-125/TASK.md` (workspace BRAIN).
 Achado de origem: A2 da validação em produção da TASK-124 — convidar levava 6–7,5 s e reenviar ~3 s (`tasks/TASK-124/results/production-validation.md`, §5).
 
 ## Ordem de deploy (só com autorização do dono)

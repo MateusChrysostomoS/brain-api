@@ -2467,7 +2467,7 @@ the person's other clinics are untouched); a person without a personal account, 
 `401 Credenciais inválidas` on `/auth/account/login` and `/auth/token`. `/auth/account/select` for the removed clinic
 answers `404 membership_not_found`.
 
-## TASK-125 — Team invite: the answer leaves before the e-mail does (local, not deployed)
+## TASK-125 — Team invite: the answer leaves before the e-mail does (on main, not deployed)
 
 No migration, no new setting. Deploy order (any order works): secretarIA API -> brain-api -> Portal. Behaviour, limits and
 tests: `docs/CHECKPOINT_convite_rapido.md`.

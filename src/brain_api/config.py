@@ -108,6 +108,9 @@ class Settings(BaseSettings):
     # /public/* signup one: a pre-launch pricing-page form must never be able to eat the
     # budget the real checkout funnel depends on once PRODUCT_LAUNCHED flips to true.
     WAITLIST_RATE_LIMIT_PER_MIN: int = 5
+    # Max POST /public/demo-visits per client IP per minute (TASK-126); its own bucket. One run
+    # of the demo sends about four.
+    DEMO_VISIT_RATE_LIMIT_PER_MIN: int = 12
 
     # --- Cold signup anti-spam (public checkout -> auto-provisioning, services/signup.py) ---
     # Max requests per client IP per minute across the three /public/* signup routes

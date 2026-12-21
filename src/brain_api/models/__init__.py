@@ -6,6 +6,7 @@ autogenerate and the migrations env rely on.
 
 from brain_api.models.courtesy_coupon import CourtesyCoupon
 from brain_api.models.demo_request import DemoRequest
+from brain_api.models.demo_visit import DemoVisit
 from brain_api.models.entitlement import Entitlement
 from brain_api.models.inbound_lead import InboundLead
 from brain_api.models.patient_access import (
@@ -47,6 +48,7 @@ from brain_api.models.waitlist_lead import WaitlistLead
 __all__ = [
     "CourtesyCoupon",
     "DemoRequest",
+    "DemoVisit",
     "Entitlement",
     "InboundLead",
     "MessagePatient",

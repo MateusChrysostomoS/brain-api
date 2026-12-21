@@ -40,9 +40,11 @@ from brain_api.schemas.admin import (
     ProfessionalCapacityIn,
     ProfessionalCapacityOut,
 )
+from brain_api.schemas.demo_visit import AdminDemoVisitOut
 from brain_api.schemas.secretaria import SecretariaResetIn
 from brain_api.services import (
     admin as admin_service,
+    demo_visits,
     inbound_leads,
     precheck_client,
     professional_capacity,
@@ -423,6 +425,43 @@ async def delete_inbound_lead(
     await inbound_leads.delete_lead(session, lead_id)
     logger.warning(
         "admin_inbound_lead_deleted", actor_user_id=principal.user_id, lead_id=str(lead_id)
+    )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# --- Who used the public demo (TASK-126) ------------------------------------
+
+
+@router.get(
+    "/demo-visits", response_model=Page[AdminDemoVisitOut], summary="List who used the demo"
+)
+async def list_demo_visits(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=100),
+    session: AsyncSession = Depends(get_session),
+) -> Page[AdminDemoVisitOut]:
+    """Runs of the public demo, most recent activity first."""
+    rows, total = await demo_visits.list_visits(session, skip, limit)
+    items = [AdminDemoVisitOut.model_validate(row) for row in rows]
+    return Page(items=items, total=total, skip=skip, limit=limit)
+
+
+@router.delete(
+    "/demo-visits/{visit_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_class=Response,
+    summary="Delete a demo visit",
+    responses={404: {"description": "`demo_visit_not_found`."}},
+)
+async def delete_demo_visit(
+    visit_id: UUID,
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    """Permanently remove the row (IRREVERSIBLE). Logged with ids only."""
+    await demo_visits.delete_visit(session, visit_id)
+    logger.warning(
+        "admin_demo_visit_deleted", actor_user_id=principal.user_id, visit_id=str(visit_id)
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 

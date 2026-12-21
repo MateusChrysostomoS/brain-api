@@ -538,6 +538,16 @@ response never reveals whether the address was already on the list.
 deliberately NOT validated against `services/catalog.py`. See
 `docs/CHECKPOINT_launch_waitlist.md`.
 
+### 4.3 `POST /public/demo-visits` — who used the public demo (public, TASK-126)
+
+Called by the Portal's `/demo`. Body `{visit_id, clinic_name, visitor_name?, stage?,
+clicked_buy?}` (`extra=forbid`; names up to 80 characters; `visit_id` a random v4 UUID made by
+the browser for one run; `stage ∈ {configuring, conversation, complete}`) → always an empty
+`204`. Repeating a `visit_id` moves the SAME row forward: the stage never goes back,
+`clicked_buy` never returns to false and the names stay as first typed. `422` invalid body,
+`429` rate limited. **What the visitor configured in the demo is never sent nor stored.**
+Honeypot `website` as in §4.1. Names are never logged. Table: §6.4b.
+
 ---
 
 ## 5. Anti-spam / rate limiting (basic)
@@ -555,6 +565,8 @@ deliberately NOT validated against `services/catalog.py`. See
   (`WAITLIST_RATE_LIMIT_PER_MIN`, default 5/min) — deliberately NOT the `/public/*` signup
   bucket, so a pre-launch marketing form can never eat the budget the real checkout funnel
   depends on. One limiter instance per protected surface is the rule here.
+- `POST /public/demo-visits` (§4.3): its OWN bucket (`DEMO_VISIT_RATE_LIMIT_PER_MIN`,
+  default 12/min).
 
 The in-process limits fail open. Password checks depend on a successfully persisted
 attempt. Invitation budgets use the same database enforcement (§16.3).
@@ -722,6 +734,20 @@ WHERE stripe_status = 'pending'`; the `stripe_*` columns and `occurred_at` come 
 
 No FKs: like `demo_requests`, this is isolated lead capture and references no
 tenant/user/entitlement.
+
+### 6.4b `demo_visits` (TASK-126 — added in migration `0051`)
+| column | type | notes |
+|---|---|---|
+| `id` | UUID | PK; the browser's random `visit_id` |
+| `clinic_name` | String(80) | not null |
+| `visitor_name` | String(80) | nullable |
+| `stage` | String(20) | not null, server_default `'configuring'`; `configuring` \| `conversation` \| `complete`, forward only |
+| `clicked_buy` | Boolean | not null, server_default false; pressed "Quero a minha secretarIA" |
+| `created_at` | DateTime(tz) | server_default now() |
+| `last_seen_at` | DateTime(tz) | server_default now(), indexed |
+
+No FKs and no column for the demo's configuration. Migration **`0051_demo_visits`** (revises
+`0050_team_member_removal`) is additive and must run BEFORE the brain-api that writes visits.
 
 ### 6.5 `precheck_account_links` (SSO identity map — added in migration `0002`)
 Maps a brain user (UUID) to their PreCheck user (integer). One row per brain user; it is
@@ -1050,6 +1076,8 @@ whitelisted `*Out` schemas (never `password_hash` / `*_encrypted`). List endpoin
 | `GET` | `/admin/inbound-leads` | **(TASK-115)** `Page` of `AdminInboundLeadOut` (§11.5), most recent `last_activity_at` first. Query `stage ∈ {verified, checkout_started, subscribed, paid, lost}` (anything else `422`), `abandoned` (bool), `skip>=0`, `1<=limit<=100` |
 | `PATCH` | `/admin/inbound-leads/{lead_id}` | **(TASK-115)** body `{contact_status ∈ {new, contacted, converted, dismissed}}`, `extra=forbid` (the funnel `stage` is never editable by hand); returns the updated `AdminInboundLeadOut`; `404 inbound_lead_not_found`, `422` other value or field |
 | `DELETE` | `/admin/inbound-leads/{lead_id}` | **(TASK-115)** `204`, IRREVERSIBLE; removes only the lead row (§11.5); `404 inbound_lead_not_found` |
+| `GET` | `/admin/demo-visits` | **(TASK-126)** `Page` of `{id, clinic_name, visitor_name, stage, clicked_buy, created_at, last_seen_at}`, most recent `last_seen_at` first. Query `skip>=0`, `1<=limit<=100` |
+| `DELETE` | `/admin/demo-visits/{visit_id}` | **(TASK-126)** `204`, IRREVERSIBLE; `404 demo_visit_not_found` |
 | `GET` | `/admin/anamneses` | **proxy** → PreCheck `GET /api/v1/admin/anamneses` (§11.1), cross-tenant. Query `skip>=0`, `1<=limit<=100`. Unconfigured `PRECHECK_BASE_URL` ⇒ empty page `{items:[], total:0, skip, limit, "stub":true}` |
 | `GET` | `/admin/anamneses/{id}` | **proxy** → PreCheck `GET /api/v1/admin/anamneses/{id}` (§11.1); returns PreCheck's payload verbatim. **No fallback**: unconfigured `PRECHECK_BASE_URL` ⇒ `503 precheck_not_configured` |
 | `GET` | `/admin/metrics` | **proxy** → PreCheck `GET /api/v1/admin/metrics` (§11.1). Query `days` (default 30, `1<=days<=3650`), `all` (bool, default false). Unconfigured `PRECHECK_BASE_URL` ⇒ stub `{"stub": true}` (not a `Page` — this endpoint isn't a list) |

@@ -24,6 +24,7 @@ from brain_api.api import (
     internal_precheck,
     onboarding,
     privacy,
+    public_demo,
     public_signup,
     public_waitlist,
     sso,
@@ -99,6 +100,7 @@ def create_app() -> FastAPI:
     app.include_router(demo.router, tags=["demo"])
     app.include_router(public_signup.router, tags=["public"])
     app.include_router(public_waitlist.router, tags=["public"])
+    app.include_router(public_demo.router, tags=["public"])
     app.include_router(admin.router, tags=["admin"])
     app.include_router(privacy.router, tags=["admin", "privacy"])
     app.include_router(tenant_patient_cleanup.router)

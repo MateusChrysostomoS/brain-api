@@ -49,13 +49,13 @@ def columns_of(conn) -> dict[str, dict]:
     return {c["name"]: c for c in sa.inspect(conn).get_columns("users")}
 
 
-def test_the_revision_follows_0049_and_is_the_only_head():
+def test_the_revision_follows_0049_and_there_is_one_head():
     module = load()
     assert module.revision == "0050_team_member_removal"
     assert module.down_revision == "0049_staff_email_change_codes"
     assert len(module.revision) <= 32  # alembic_version.version_num is VARCHAR(32)
     directory = script()
-    assert directory.get_heads() == ["0050_team_member_removal"]
+    assert directory.get_heads() == ["0051_demo_visits"]
     assert directory.get_revision("0050_team_member_removal").down_revision == (
         "0049_staff_email_change_codes"
     )

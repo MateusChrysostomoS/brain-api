@@ -158,13 +158,13 @@ def _migration():
     return module
 
 
-def test_migration_0050_is_the_single_head():
+def test_migration_0050_follows_0049_and_there_is_one_head():
     module = _migration()
 
     assert module.revision == "0050_team_member_removal"
     assert module.down_revision == "0049_staff_email_change_codes"
     assert len(module.revision) <= 32  # alembic_version.version_num is VARCHAR(32)
-    assert _script().get_heads() == ["0050_team_member_removal"]
+    assert _script().get_heads() == ["0051_demo_visits"]
 
 
 def test_migration_0050_is_additive_nullable_and_reversible():

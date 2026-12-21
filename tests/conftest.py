@@ -29,6 +29,8 @@ os.environ.setdefault("SIGNUP_CODE_IP_MAX_PER_DAY", "0")
 # same route many times from one fake IP); its rate-limit test monkeypatches the limiter
 # instance directly instead of relying on this setting.
 os.environ.setdefault("WAITLIST_RATE_LIMIT_PER_MIN", "0")
+# Same for the demo history (tests/test_demo_visits.py swaps the limiter itself).
+os.environ.setdefault("DEMO_VISIT_RATE_LIMIT_PER_MIN", "0")
 # Same reasoning for the four Brain-Message patient-access buckets
 # (tests/test_patient_access.py logs a patient in dozens of times from one fake IP and
 # one address, and confirms sibling clinics many times more); the dedicated rate-limit

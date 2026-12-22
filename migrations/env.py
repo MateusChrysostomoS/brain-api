@@ -1,4 +1,9 @@
-"""Alembic environment — async (asyncpg) configuration."""
+"""Alembic environment of brain-api — async (asyncpg) configuration.
+
+Keep this file's size different from secretarIA's migrations/env.py. On 2026-12-21 both had
+1989 bytes and the same commit second, and the deployed brain-api image carried secretarIA's
+copy (the build cache most likely compares size and date, not content), so alembic failed.
+"""
 
 import asyncio
 from logging.config import fileConfig

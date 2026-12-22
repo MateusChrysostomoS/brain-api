@@ -411,7 +411,7 @@ TASK-082: rota do paciente para as listas longas do Portal (`POST .../messages/{
 
 TASK-093 (Plano 1): médico sem pagamento em dia continua entrando (token do hub não trava mais por pagamento; só PreCheck segue recusado), `GET /entitlements` com `payment_state`/`can_manage_billing`/`secretaria_access` e e-mail ao gestor no atraso/cancelamento. LOCAL na branch `task/TASK-093-pagamento-portal`, sem push/deploy: `docs/CHECKPOINT_pagamento_sem_bloqueio_portal.md`.
 
-TASK-112: a clínica cadastra o paciente por e-mail e código dito por ele, com lista de pendentes, e busca os pacientes cadastrados (migração 0043 antes do código; conflita em `down_revision` com a 0042 da TASK-109): `docs/CHECKPOINT_cadastro_paciente_pela_clinica.md`. Local, não deployado.
+TASK-112: a clínica cadastra o paciente por e-mail e código dito por ele, com lista de pendentes, e busca os pacientes cadastrados (migração 0043 antes do código): `docs/CHECKPOINT_cadastro_paciente_pela_clinica.md`. Local, não deployado.
 
 TASK-119: crédito avulso de pré-consulta permanente (R$ 3, mínimo 1, gasto só depois da franquia; migração 0048 antes do código), `GET /billing/secretaria/usage` e `GET /notices`. LOCAL na branch `task/TASK-119-cobranca-creditos`, sem push/deploy: `docs/CHECKPOINT_creditos_permanentes_avisos.md`.
 

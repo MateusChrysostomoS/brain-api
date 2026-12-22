@@ -79,6 +79,7 @@ def _mesh(monkeypatch, *, state=None, merge=None, events=None):
         _MERGE_STATE: state if state is not None else _Reply(200, {"state": "none"}),
         # The greeting a new visit asks for in the background; answered so it does not time out.
         _OPEN: _Reply(202, {"status": "queued"}),
+        "/internal/brain-message/otp-silence": _Reply(200, {"paused": False}),
     }
 
     async def _fake(self, method, url, *, headers=None, json=None, params=None, **kw):

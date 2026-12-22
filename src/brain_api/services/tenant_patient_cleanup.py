@@ -32,6 +32,7 @@ from brain_api.models.privacy_request import PrivacyRequest
 from brain_api.models.staff_patient_registration import StaffPatientRegistration
 from brain_api.models.tenant import Tenant
 from brain_api.schemas.tenant_patient_cleanup import CleanupRequest, CleanupResult, ProductResult
+from brain_api.services.portal.pending_email import otp_address_key
 
 logger = get_logger(__name__)
 
@@ -101,6 +102,9 @@ async def _brain_scope(session: AsyncSession, tenant_id: UUID, *, lock_accounts:
         MessagePatientAccount.email.in_(orphan_emails),
         MessagePatientAccount.email.not_in(other_emails),
     )
+    # Both generations can exist during transition. Derive the opaque keys for exactly the
+    # same already-authorized set; a shared account's counters stay across its other clinics.
+    safe_otp_keys = [otp_address_key(email) for email in await session.scalars(safe_emails)]
     # Keep the login of accounts with other clinics, even if its pinned clinic is removed.
     session_scope = or_(
         MessagePatientSession.tenant_id == tenant_id,
@@ -120,8 +124,14 @@ async def _brain_scope(session: AsyncSession, tenant_id: UUID, *, lock_accounts:
             session_scope & ~shared_scope, MessagePatientSession.account_id.in_(orphans)
         ),
         MessagePatientAccountOtp: MessagePatientAccountOtp.email.in_(safe_emails),
-        MessagePatientOtpBudget: MessagePatientOtpBudget.email.in_(safe_emails),
-        MessagePatientScopedOtp: MessagePatientScopedOtp.email.in_(safe_emails),
+        MessagePatientOtpBudget: or_(
+            MessagePatientOtpBudget.email.in_(safe_emails),
+            MessagePatientOtpBudget.email.in_(safe_otp_keys),
+        ),
+        MessagePatientScopedOtp: or_(
+            MessagePatientScopedOtp.email.in_(safe_emails),
+            MessagePatientScopedOtp.email.in_(safe_otp_keys),
+        ),
         MessagePatient: MessagePatient.tenant_id == tenant_id,
         MessagePatientAccount: MessagePatientAccount.id.in_(orphans),
     }

@@ -16,10 +16,11 @@ from types import SimpleNamespace
 import pytest
 
 import brain_api.api.auth as auth_api
-from brain_api.api.portal import internal as internal_mod, patient_access as router_mod
+from brain_api.api.portal import patient_access as router_mod
 from brain_api.config import get_settings
 from brain_api.core import idempotency
 from brain_api.core.ratelimit import client_ip
+from brain_api.services.portal import patient_access
 from tests.test_patient_access import (
     PATIENT_EMAIL,
     _bearer,
@@ -44,8 +45,8 @@ def _roomy_in_memory_limiters(monkeypatch):
         router_mod._pending_limiter,
         router_mod._message_limiter,
         router_mod._pending_message_limiter,
-        internal_mod._pending_otp_request_limiter,
-        internal_mod._pending_otp_verify_limiter,
+        patient_access.pending_otp_request_limiter,
+        patient_access.pending_otp_verify_limiter,
         auth_api._limiter,
     )
     for limiter in limiters:

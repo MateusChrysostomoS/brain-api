@@ -14,6 +14,7 @@ Behaviour against the owner's spec, not the implementation. Complements (does no
 """
 
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import httpx
@@ -38,7 +39,7 @@ from brain_api.models.patient_access import (
     MessagePendingSession,
 )
 from brain_api.services import message_switchboard
-from brain_api.services.portal import visit_retention
+from brain_api.services.portal import pending_email, visit_retention
 from tests.test_patient_access import (  # noqa: F401 - pclient is a pytest fixture
     PATIENT_EMAIL,
     _bearer,
@@ -600,7 +601,8 @@ async def test_i_a_typo_then_the_corrected_email_overwrites_on_the_same_visit(
     assert await _count(sessionmaker, MessagePatient) == 1
     async with sessionmaker() as session:
         row = await session.scalar(select(MessagePendingSession))
-    assert row.email == TYPED
+    assert row.email is None
+    assert await pending_email.read(row) == TYPED
     assert row.claimed_at is not None
     assert str(row.patient_id) == ref
 
@@ -621,6 +623,7 @@ async def test_h_a_typed_email_without_a_valid_code_hands_out_no_account_or_cook
     """(h) Claimed e-mail, then: no code / wrong code. Nothing issues an account token or cookie."""
     client, sessionmaker, seed = pclient
     _configure_mesh(monkeypatch)
+    monkeypatch.setattr(message_switchboard, "pending_otp_is_paused", AsyncMock(return_value=False))
     opened = (await _open(client, sessionmaker, seed.both)).json()
     token = opened["pending_token"]
     claim = await _claim(client, monkeypatch, seed.both, opened["patient_ref"], email=PATIENT_EMAIL)
@@ -679,6 +682,7 @@ async def test_h_the_internal_claim_alone_never_verifies_even_for_a_known_accoun
     """Claiming an address that ALREADY has an account must not log the visit in either."""
     client, sessionmaker, seed = pclient
     _configure_mesh(monkeypatch)
+    monkeypatch.setattr(message_switchboard, "pending_otp_is_paused", AsyncMock(return_value=False))
     first = (await _open(client, sessionmaker, seed.both)).json()
     await _claim(client, monkeypatch, seed.both, first["patient_ref"])
     asked = await client.post(

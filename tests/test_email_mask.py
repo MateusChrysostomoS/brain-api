@@ -158,3 +158,8 @@ def test_mask_never_contains_the_local_part_middle() -> None:
     masked = mask_email("mariaaparecida@provedor.com.br")
     assert "ariaaparecid" not in masked
     assert masked == "m***a@provedor.com.br"
+
+
+@pytest.mark.parametrize("address", ("m***a@example.com", "*****@example.com", "á***b@example.com"))
+def test_mask_uses_a_placeholder_when_the_result_would_echo_the_address(address: str) -> None:
+    assert mask_email(address) == MASKED_PLACEHOLDER

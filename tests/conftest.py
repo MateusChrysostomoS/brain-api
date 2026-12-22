@@ -6,7 +6,6 @@ test values — letting the test modules use ordinary top-level imports.
 """
 
 import os
-from time import monotonic
 
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -61,8 +60,6 @@ for _mesh_var in (
     "SECRETARIA_API_KEY",
     "SECRETARIA_API_KEY_PREVIOUS",
     "SECRETARIA_ADMIN_TOKEN",
-    "PATIENT_PENDING_EMAIL_REDIS_URL",
-    "PORTAL_OTP_PRESENTATION_KEY",
 ):
     os.environ[_mesh_var] = ""
 
@@ -178,38 +175,6 @@ def _billing_excluded_list_reset(monkeypatch):
     from brain_api.config import get_settings
 
     monkeypatch.setattr(get_settings(), "APPOINTMENT_BILLING_EXCLUDED_TENANT_IDS", "")
-
-
-@pytest.fixture(autouse=True)
-def pending_email_redis(monkeypatch):
-    """The real store encrypts/decrypts against an isolated ephemeral test transport."""
-    from brain_api.services.portal import pending_email
-
-    class MemoryRedis:
-        values: dict[str, tuple[bytes, float]]
-
-        def __init__(self):
-            self.values = {}
-
-        async def get(self, key):
-            row = self.values.get(key)
-            if row is None:
-                return None
-            if row[1] <= monotonic():
-                self.values.pop(key)
-                return None
-            return row[0]
-
-        async def set(self, key, value, *, ex):
-            self.values[key] = value, monotonic() + ex
-            return True
-
-        async def delete(self, key):
-            self.values.pop(key, None)
-
-    store = MemoryRedis()
-    monkeypatch.setattr(pending_email, "_redis", lambda: store)
-    return store
 
 
 @pytest.fixture

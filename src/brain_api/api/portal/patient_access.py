@@ -123,7 +123,7 @@ from brain_api.schemas.portal.patient_access import (
 )
 from brain_api.services import mailer, message_switchboard
 from brain_api.services.entitlements import resolve_entitlement
-from brain_api.services.portal import patient_access, pending_email, visit_merge_reconcile
+from brain_api.services.portal import patient_access, visit_merge_reconcile
 
 logger = get_logger(__name__)
 
@@ -1547,7 +1547,6 @@ def _require_pending_secretaria_origin(request: Request) -> None:
     },
 )
 async def poll_thread_messages(
-    response: Response,
     product: str = Path(description="secretaria | precheck."),
     since: str | None = Query(
         default=None,
@@ -1597,8 +1596,6 @@ async def poll_thread_messages(
         before=before,
         limit=limit,
     )
-    if product == message_switchboard.PRODUCT_SECRETARIA:
-        response.headers["Cache-Control"] = "private, no-store"
     return RelayOut(product=product, payload=result, at=datetime.now(UTC))
 
 
@@ -2381,14 +2378,6 @@ async def open_pending(
 
     # The clinic and whether this was a resume — never the handle, never the address.
     logger.info("patient_pending_opened", tenant_id=str(clinic.id), resumed=resumed)
-    try:
-        email_claimed = (
-            pending.verified_at is not None or await pending_email.read(pending) is not None
-        )
-    except pending_email.EmailStoreUnavailable:
-        # Resuming must not depend on the address store: the row still says an address was
-        # given. Asking for or checking a code keeps failing closed.
-        email_claimed = pending.email_fingerprint is not None
     return PendingSessionOut(
         session_kind="pending",
         pending_token=create_patient_pending_token(
@@ -2399,7 +2388,7 @@ async def open_pending(
         clinic_name=clinic.clinic_name,
         patient_ref=patient.id,
         products=products,
-        email_claimed=email_claimed,
+        email_claimed=pending.email is not None,
     )
 
 
@@ -2420,13 +2409,11 @@ async def pending_status(
     """
     _, pending = visit
     if pending.verified_at is None:
-        await session.close()
-        with patient_access.protect_pending_otp_storage(pending.tenant_id):
-            if await pending_email.read(pending) is None:
-                return PendingProgressOut(state="pending_unclaimed")
         if patient_access.pending_otp_is_active(pending):
             return PendingProgressOut(state="otp_sent")
-        return PendingProgressOut(state="pending_claimed")
+        if pending.email is not None:
+            return PendingProgressOut(state="pending_claimed")
+        return PendingProgressOut(state="pending_unclaimed")
     if pending.superseded_by is None or pending.superseded_by == pending.patient_id:
         return PendingProgressOut(state="verified")
     # Read before releasing the connection, which must not be held through the upstream hop
@@ -2526,7 +2513,7 @@ async def _pending_otp_is_paused(session: AsyncSession, pending: MessagePendingS
     response_model=MessageOut,
     summary="E-mail the code to the address THIS conversation captured",
     description=(
-        "Takes no address: the one used was captured by "
+        "Takes no address: the one used is `message_pending_sessions.email`, written by "
         "secretarIA over the internal leg when the patient typed it in the chat. Always the "
         "same 200 body once the visit has one."
     ),
@@ -2563,9 +2550,8 @@ async def request_pending_otp(
             return MessageOut(detail=_OTP_REQUEST_MESSAGE)
         if await _pending_otp_is_paused(session, pending):
             return MessageOut(detail=_OTP_REQUEST_MESSAGE)
-    with patient_access.protect_pending_otp_storage(pending.tenant_id):
-        if await pending_email.read(pending) is None:
-            raise HTTPException(status.HTTP_409_CONFLICT, _PENDING_EMAIL_MISSING)
+    if pending.email is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, _PENDING_EMAIL_MISSING)
 
     try:
         with patient_access.protect_pending_otp_storage(pending.tenant_id, "request"):
@@ -2636,9 +2622,9 @@ async def verify_pending_otp(
         if await _pending_otp_is_paused(session, pending):
             raise HTTPException(status.HTTP_400_BAD_REQUEST, _OTP_INVALID)
     if pending.verified_at is None:
+        if pending.email is None:
+            raise HTTPException(status.HTTP_409_CONFLICT, _PENDING_EMAIL_MISSING)
         with patient_access.protect_pending_otp_storage(pending.tenant_id, "verify"):
-            if await pending_email.read(pending) is None:
-                raise HTTPException(status.HTTP_409_CONFLICT, _PENDING_EMAIL_MISSING)
             verified = await patient_access.verify_pending_identity(session, pending, payload.code)
         if verified is None:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, _OTP_INVALID)

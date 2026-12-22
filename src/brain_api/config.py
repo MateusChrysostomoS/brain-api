@@ -3,7 +3,6 @@
 import json
 from functools import lru_cache
 
-from pydantic import PositiveInt, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -510,14 +509,6 @@ class Settings(BaseSettings):
     # in which a stolen device resumes someone else's conversation; lowering it below a few
     # hours starts dropping real bookings mid-flow.
     PATIENT_PENDING_EXPIRE_HOURS: int = 24
-    # The address remains transient until the code proves it. Missing Redis refuses new claims.
-    PATIENT_PENDING_EMAIL_REDIS_URL: SecretStr = SecretStr("")
-    # As long as the visit itself (PATIENT_PENDING_EXPIRE_HOURS; the store also caps it by the
-    # visit's own expiry): an address that vanished mid-visit would let the booking go through
-    # without asking for the code.
-    PATIENT_PENDING_EMAIL_TTL_SECONDS: PositiveInt = 86_400
-    # Dedicated Fernet key shared with secretarIA for the authenticated recovery of its card copy.
-    PORTAL_OTP_PRESENTATION_KEY: SecretStr = SecretStr("")
     # --- Retention of EMPTY visits (TASK-042, owner 2026-10-09) ---------------------------
     # A visit that only opened the link (no e-mail typed, not verified, secretarIA confirms
     # no patient message) is deleted on both sides after VISIT_RETENTION_HOURS. A visit with

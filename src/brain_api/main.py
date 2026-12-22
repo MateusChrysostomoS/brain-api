@@ -39,7 +39,6 @@ from brain_api.config import get_settings
 from brain_api.core.database import async_session_factory
 from brain_api.core.logging import get_logger, setup_logging
 from brain_api.services import mailer
-from brain_api.services.portal import pending_email
 from brain_api.services.portal.patient_access import PendingOtpUnavailable, otp_expiry_loop
 
 setup_logging()
@@ -74,7 +73,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         for task in maintenance:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
-        await pending_email.close()
         logger.info("api_stopped")
 
 

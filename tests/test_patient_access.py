@@ -61,7 +61,7 @@ from brain_api.models.patient_access import (
     MessagePatientSession,
     PatientConsentEvent,
 )
-from brain_api.services.portal import patient_access, pending_email
+from brain_api.services.portal import patient_access
 
 PATIENT_EMAIL = "paciente@exemplo.com"
 
@@ -288,9 +288,7 @@ async def test_wrong_code_is_rejected_and_costs_an_attempt(pclient):
 
     async with sessionmaker() as session:
         row = await session.scalar(
-            select(MessagePatientScopedOtp).where(
-                MessagePatientScopedOtp.email == pending_email.otp_address_key(PATIENT_EMAIL)
-            )
+            select(MessagePatientScopedOtp).where(MessagePatientScopedOtp.email == PATIENT_EMAIL)
         )
         assert row.attempts == 1, "a failed guess that is not counted is not rate-limited"
         # And no identity was minted for a failed verification.
@@ -307,9 +305,7 @@ async def test_expired_code_is_rejected(pclient):
     code = await _peek_code(sessionmaker, seed.both)
     async with sessionmaker() as session, session.begin():
         row = await session.scalar(
-            select(MessagePatientScopedOtp).where(
-                MessagePatientScopedOtp.email == pending_email.otp_address_key(PATIENT_EMAIL)
-            )
+            select(MessagePatientScopedOtp).where(MessagePatientScopedOtp.email == PATIENT_EMAIL)
         )
         row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
 

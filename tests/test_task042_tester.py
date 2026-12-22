@@ -39,7 +39,7 @@ from brain_api.models.patient_access import (
     MessagePendingSession,
 )
 from brain_api.services import message_switchboard
-from brain_api.services.portal import pending_email, visit_retention
+from brain_api.services.portal import visit_retention
 from tests.test_patient_access import (  # noqa: F401 - pclient is a pytest fixture
     PATIENT_EMAIL,
     _bearer,
@@ -601,8 +601,7 @@ async def test_i_a_typo_then_the_corrected_email_overwrites_on_the_same_visit(
     assert await _count(sessionmaker, MessagePatient) == 1
     async with sessionmaker() as session:
         row = await session.scalar(select(MessagePendingSession))
-    assert row.email is None
-    assert await pending_email.read(row) == TYPED
+    assert row.email == TYPED
     assert row.claimed_at is not None
     assert str(row.patient_id) == ref
 

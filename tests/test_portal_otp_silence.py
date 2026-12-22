@@ -130,7 +130,6 @@ async def test_switchboard_preserves_the_pause_in_send_and_thread_poll(pclient, 
     poll = await client.get(path, headers=headers)
     assert poll.status_code == 200
     assert poll.json()["payload"] == payload
-    assert poll.headers.get("cache-control") == "private, no-store"
 
     _spy_transport(monkeypatch, status_code=202, payload={"status": "paused"})
     send = await client.post(path, headers=headers, json={"text": "Posso voltar?"})

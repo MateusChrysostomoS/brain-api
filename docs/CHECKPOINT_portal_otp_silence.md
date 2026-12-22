@@ -35,47 +35,21 @@ in-process limiter and is omitted from the log and the service hop.
 
 ## Rollout and evidence
 
-Apply additive migration `0052_pending_email_fingerprint` to the brain-api database before
-starting the new brain-api (the ORM reads the new field). Point `PATIENT_PENDING_EMAIL_REDIS_URL`
-at a private Redis instance and provision the same dedicated `PORTAL_OTP_PRESENTATION_KEY` in
-both services. Deploy the secretarIA API and worker with the pause route before brain-api,
-then roll out the Portal. Older secretarIA versions ignore the presentation endpoint and the
-new worker continues using its local copy if the brain-api endpoint is not present during rollout.
+No migration, no new store, no new key. Deploy the secretarIA API and worker with the pause route
+before brain-api: a configured secretarIA without that route makes the legacy code routes answer
+503. Confirm `TRUSTED_PROXY_CIDRS` (above). Rolling brain-api back needs no data step.
 
-Replace the old brain-api writers together. Once an address is stored in Redis, a pre-TASK-109
-brain-api cannot read it or honor the newly keyed budgets. Keep the migration applied and roll
-back to a Redis-compatible release if it is necessary to revert UI or behavior. An old release
-requires a planned interruption and visitors with new pending claims would need to type the
-address and request a code again.
+## The typed address stays on the visit (owner, 2026-12-22)
 
-## Pending address storage
+TASK-109 first moved an unproven address out of PostgreSQL into an encrypted 24-hour store. The
+owner refused it: whoever talks to a clinic keeps the conversation, address included. The address is
+`message_pending_sessions.email`, as before the task, and it is not cleared by the proof or by the
+visit's expiry. It is still claimed, never proven, and grants nothing until the code.
 
-An unverified address lives under a clinic- and visit-scoped Redis key encrypted with Fernet.
-The TTL is `PATIENT_PENDING_EMAIL_TTL_SECONDS` (24 hours, the life of a visit, capped by
-what remains of it), so a visitor who pauses mid-booking is still asked for the code.
-If the store is down, an existing visit still opens; code requests and checks fail closed.
-An accepted resend refreshes that window and verification ends it. If it expired, the browser
-reports an unclaimed visit and the chat can solicit the address again. The pending SQL row
-stores a keyed fingerprint and the time the address was first claimed. That time continues to
-exclude the conversation from empty-visit retention. Email on the account itself is written
-only after a correct code. Logout still finds pending sessions for the address by fingerprint.
+The proof of the code, the account, the clinic link and the Terms are written in one transaction
+(`services/portal/patient_access.py::verify_pending_identity`), against the same claim the code was
+sent to. Database errors on these routes answer a generic 503 and log only the error type.
 
-Every new scoped challenge and send budget uses a separate keyed digest. Existing rows using
-the old key remain valid. A new request transfers any existing budget or challenge counters
-before using the derived key. The normal OTP expiry job ages out older challenges and budgets.
-Tenant patient cleanup removes both generations for orphaned accounts and preserves accounts
-shared with another clinic. Legacy pending records remain usable during their original visit
-lifetime and are cleared when a new request replaces their address or a code proves it. For a
-separate authorized cleanup of historical addresses, inventory legacy rows by expiration and
-count first, exclude live visits, and preserve `claimed_at` so retention cannot remove the chat.
-The deployment and migration above run no historical cleanup.
-
-The address-recovery GET route is service-authenticated, bound to one clinic and visit, and
-returns only a sealed envelope for the help card. The consumer validates its scope and
-60-second age before caching a new encrypted presentation copy. Both the endpoint and the
-patient's secretarIA transcript use `Cache-Control: private, no-store`.
-
-Use `tests/test_portal_otp_silence.py` for pause, storage-error redaction, the relay payload,
-shared limits, proxy trust, and a PreCheck-only clinic. `tests/test_pending_email_privacy.py`
-covers new visits, predeployment code compatibility, the authenticated sealed envelope and
-existing send budgets.
+Use `tests/test_portal_otp_silence.py` for pause, storage-error redaction, the relay payload, shared
+limits, proxy trust and a PreCheck-only clinic, and `tests/test_task130_email_flows.py` for the kept
+address and the single transaction.

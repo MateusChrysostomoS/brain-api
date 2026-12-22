@@ -5,7 +5,7 @@
 coluna) antes do código.**
 Registro completo: `C:\TECH\BRAIN\tasks\TASK-112\TASK.md`.
 
-> A 0043 parte da `0041`. A migração da TASK-109 entrou depois, como `0052_pending_email_fingerprint` (TASK-130).
+> A 0043 parte da `0041`. A `0042` da TASK-109 não existe mais: o e-mail continua na visita (TASK-130).
 
 ## Rotas (`api/portal/staff_patients.py`; a clínica sai sempre do token da equipe)
 

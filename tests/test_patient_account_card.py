@@ -32,7 +32,6 @@ from brain_api.models.patient_access import (
 )
 from brain_api.services import message_switchboard
 from brain_api.services.portal import patient_access
-from brain_api.services.portal.pending_email import otp_address_key
 from tests.test_patient_access import (
     OTHER_EMAIL,
     PATIENT_EMAIL,
@@ -386,9 +385,7 @@ async def test_wrong_expired_or_unissued_code_is_400_and_changes_nothing(pclient
 
     async with sessionmaker() as session, session.begin():
         row = await session.scalar(
-            select(MessagePatientScopedOtp).where(
-                MessagePatientScopedOtp.email == otp_address_key(_NEW_EMAIL)
-            )
+            select(MessagePatientScopedOtp).where(MessagePatientScopedOtp.email == _NEW_EMAIL)
         )
         row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
     expired = await _change(client, account_token, real)

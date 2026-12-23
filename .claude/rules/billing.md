@@ -1,0 +1,11 @@
+---
+paths:
+  - "src/brain_api/services/billing.py"
+  - "src/brain_api/services/catalog.py"
+  - "src/brain_api/api/billing.py"
+  - "src/brain_api/models/entitlement.py"
+---
+- Uma assinatura por família de produto; a segunda compra da mesma família recebe 409.
+- Crédito avulso de pré-consulta é permanente e gasto depois da franquia.
+- Consulta cobrada é a marcada pela secretária, contada depois do horário; cancelada não paga.
+- Clínicas que nunca pagam vêm de `APPOINTMENT_BILLING_EXCLUDED_TENANT_IDS`.

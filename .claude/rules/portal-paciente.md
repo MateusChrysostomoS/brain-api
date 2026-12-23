@@ -1,0 +1,13 @@
+---
+paths:
+  - "src/brain_api/api/portal/**"
+  - "src/brain_api/services/portal/**"
+  - "src/brain_api/services/message_switchboard.py"
+  - "src/brain_api/models/patient_access.py"
+---
+- Sessão de conta ativa abre clínica nova sem pedir e-mail nem código.
+- A visita pendente mantém o mesmo id depois do código.
+- Visita vazia é apagada na retenção; e-mail digitado, nunca.
+- O refresh do paciente gira no lugar, com 90 dias deslizantes.
+- Anexo: tipo pelos primeiros bytes, até 20 MiB, sem URL assinada no navegador.
+- `confirm_sibling` é rota de transição; não construir sobre ela.
